@@ -3,7 +3,7 @@
 **Standalone industry planning application for EVE Online**
 
 Stack: Python · Flask · SQLite · SciPy · Jinja2
-Status: v1.31.0 built and live (Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
+Status: v1.32.0 built and live (the Net Worth tab — a whole-account snapshot on every ESI update, valued at Jita sell, graphed over time, with a jEveAssets history import; planning is its own ▶ Re-plan button and an ESI update never re-plans; the 2026-12-05 review's fixes; Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
 loop iterated to convergence, alchemy — landed route comparison,
 lag-based costing, capital + structure pricing, Upwell structures /
 rigs / components in scope, two-venue buying (Jita vs C-J6 landed) with
@@ -31,7 +31,7 @@ the installer is still buildable), native WebView2 window,
 shared-client-id PKCE login in the user's own browser, versioned schema
 with pre-migration backups, portable zip self-heals the Mark of the Web
 on first launch)
-Last updated: 2026-10-31
+Last updated: 2026-12-06
 
 ---
 
@@ -3685,7 +3685,7 @@ confirmed open item (2026-08-20).
 | Market prices | Done — public ESI adjusted prices + cached regional orders + the structure market's best prices and sell ladders (`market.py`) |
 | Web UI | **Done** — dashboard, pipelines (bulk Excel paste incl. per-ship ME/TE), settings (globals + per-class build settings + tracked systems), characters (in-app SSO), index runs with buy/build/reaction lists, Multibuy export, wallet-vs-buy-total check, per-run Profit tab (lagged, on executed runs) + current-prices Profit page (v1.5) |
 | ESI guideline compliance | Done — central `esi_request`: descriptive User-Agent, error-limit backoff (X-ESI-Error-Limit / 420 / Retry-After), 5xx retry. Per-endpoint cache-expiry honoring deferred (snapshot volume is one pull per cycle) |
-| Test suite | 1354 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration) |
+| Test suite | 1520 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration) |
 
 First live index run (2026-08-15, Hulk ×8 pipeline): 78 items, 68 already
 covered by stock + 129 in-progress corp jobs, 0 builds (all slots occupied —
@@ -5006,6 +5006,93 @@ Tests 555 → 560 (`test_pinned_type_lets_another_ore_cover_the_rest`,
 `test_a_row_the_market_cannot_fill_is_dropped_not_under_costed`,
 `test_a_partly_wanted_batch_is_bought_only_when_it_beats_direct`,
 `test_thin_structure_book_splits_the_multibuy_like_the_venue_cell`).
+
+### v1.32.0 (2026-12-06): the Net Worth tab; planning is its own button — an ESI update never re-plans; the 2026-12-05 review's fixes — commit bf032a7
+
+The user asked (2026-12-03) for jEveAssets' net worth graph inside
+Magoo, then (2026-12-04) to "decouple the index run update from the ESI
+update" and make it "a separate button on the index run page". A
+whole-codebase review on 2026-12-05 (ten readers, each finding re-read
+by a skeptic: 34 findings, 25 confirmed, 6 plausible, 3 refuted)
+followed, and everything that survived was fixed with a regression
+test before this stamp.
+
+**Net Worth tab (§2 feature 21; schema 15, one-way).** Every ⟳ Update
+from ESI ends by recording one snapshot of every character and
+corporation whose **Count net worth** toggle (ESI tab, default on) is
+set: wallet, every asset wherever it sits, sell orders, buy-order
+escrow, the output of running manufacturing and reaction jobs, the
+items inside outstanding contracts and courier collateral. Everything
+is valued at **Jita 4-4's cheapest sell** (user ruling: "jita sell for
+everything. Not average price"); a type Jita does not sell takes the
+structure market's cheapest sell ("Keep the fallback"); unrefined
+reaction products and compressed ore, moon ore, ice and gas are valued
+at what they refine into at the Settings yields (user ruling
+2026-12-05), and only when every output is quoted. A stored quote
+prices a type for at most 7 days from its own fetch; after that the
+type is listed as unpriced. A snapshot is whole or not written — a
+403 is a recorded gap, any other feed or price failure records nothing
+— and the capture reuses what the update already pulled: assets, jobs
+and wallets from the snapshot step, open orders and contracts from the
+Ledger's sales step. An owner switched off is carried forward at its
+last value and hidden, so a toggle never draws a cliff. The page: a
+uPlot graph (the one sanctioned chart library — DESIGN.md) with one
+dot per update, zoom by buttons or Ctrl + wheel, drag to pan and a
+readout of every line; the latest snapshot by owner; the 25 largest
+holdings; the unpriced list. jEveAssets' `tracker.json` can be
+imported by file picker (offered on the tab on first use, then under
+Settings › Net Worth) for the owners Magoo knows by name, up to
+Magoo's own first snapshot, at jEveAssets' valuation; a re-import that
+would write nothing leaves the earlier import in place.
+
+**One view drop-down on the Ledger and Net Worth** — 1 day / 7 days /
+30 days / 1 year / All, **1 year the default** (user ruling
+2026-12-06) — in place of the Ledger's tabs; the Ledger's 1-day view is
+the last 24 hours to the second. Both tabs show ISK at four
+significant figures, the full figure on hover.
+
+**Planning is its own button (user ruling 2026-12-04, replacing v1.29
+revision 6's R1).** ⟳ Update from ESI pulls the snapshot, sales,
+prices and purchases and records net worth; it never calls the engine.
+▶ Re-plan run N (▶ Plan index run when none is open) is on the Index
+Runs list, the open run's Industry Jobs and Buy tabs and the dashboard,
+all drawn by one macro; the pages say when the plan is behind the
+newest update, and the update's flash names the button. Between an
+update and the next re-plan the Buy tab's Remaining can list units
+already in the hangar, and a for-sale hold is created or resized only
+at a re-plan (sales still settle on every update). A planning failure
+flashes and keeps the previous plan.
+
+**Review 2026-12-05 — what changed in behaviour.** Planner: the
+quantity × yield floors share one float guard (a yield such as 0.57
+dropped a unit); the alchemy savings comparison skips a route with an
+unpriced bought input, as the for-sale route already did; a new run is
+refused inside its INSERT while another is open (two Plan presses at
+once made two runs); a saturating reaction denied its job may buy the
+cheap rungs its whole-job clamp declined. Ledger: an open order past
+`issued + duration` is no longer read as a listing, and an ok pull
+closes it as expired; a 429 on an orders call stops the remaining
+owners of that kind; a spent rate budget is a `partial` family, never
+an aborted pull; the all-off note is decided from the toggles; a small
+stacked bar no longer takes a negative height. Profit tab: Null Sec
+Market Share counts the structure share of a compressed-covered raw's
+landed cost (no cost figure moved). Start-up and safety: the
+pre-upgrade backup is written to a temp name and renamed, so a failed
+backup cannot stand in for a real one; an interrupted SDE download
+removes its `.part` file and stale ones are swept; the launcher's
+health probe bypasses the system proxy; a damaged `secret_key` is
+regenerated; the cross-site POST guard also compares the port; the
+update check takes the highest release in the feed and ignores
+pre-releases; the ESI update's sales and price guards roll back before
+saying "unchanged".
+
+**Upgrading.** The first launch migrates the database from schema 14
+to 15 and writes `backups/magoo-pre-1.32.0-s14.sqlite` first; an older
+Magoo.exe then refuses the database. The first net worth point appears
+after the first ESI update on this build, which also pulls Jita's
+whole sell book once (a few hundred requests).
+
+1520 tests.
 
 ### v1.31.0 (2026-10-31): Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales; the Ledger and the Profit tab book what it earned — commit d2e214f
 
