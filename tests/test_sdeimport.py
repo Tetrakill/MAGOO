@@ -212,7 +212,9 @@ def test_successful_import_prunes_the_zip_cache_to_current_plus_one(
     cache.mkdir()
     for build in (100, 200, 300):
         (cache / f"eve-online-static-data-{build}-jsonl.zip").write_bytes(b"x")
-    (cache / "eve-online-static-data-150-jsonl.zip.4242.part").write_bytes(b"x")
+    # The name download_sde_zip really writes: with_suffix REPLACES .zip
+    # (review 2026-12-05 corrected the fixture).
+    (cache / "eve-online-static-data-150-jsonl.4242.part").write_bytes(b"x")
     (cache / "notes.txt").write_text("keep")
     assert _run_import_offline(
         monkeypatch, tmp_path, 400, list(config.SDE_DATASETS)
@@ -220,7 +222,7 @@ def test_successful_import_prunes_the_zip_cache_to_current_plus_one(
     assert sorted(p.name for p in cache.iterdir()) == sorted([
         "eve-online-static-data-300-jsonl.zip",
         "eve-online-static-data-400-jsonl.zip",
-        "eve-online-static-data-150-jsonl.zip.4242.part",
+        "eve-online-static-data-150-jsonl.4242.part",
         "notes.txt",
     ])
 

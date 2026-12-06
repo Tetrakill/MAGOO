@@ -182,7 +182,9 @@ def build_chart(
 
     def bar(i: int, column: int, y_top: float, y_bot: float, label: str, tone: str) -> Bar:
         bx = group_x + i * slot + column * w + gap / 2
-        return Bar(_r(bx), _r(y_top), _r(max(w - gap, 1.0)), _r(y_bot - y_top), label, tone)
+        # never a negative height: an SVG rect with one is an error and is
+        # not drawn, tooltip included (2026-12-05 review)
+        return Bar(_r(bx), _r(y_top), _r(max(w - gap, 1.0)), _r(max(y_bot - y_top, 0.0)), label, tone)
 
     out: list[Series] = []
     levels = [0.0] * n
@@ -206,8 +208,12 @@ def build_chart(
                 base, levels[i] = levels[i], levels[i] + v
                 y_top, y_bot = y_of(max(base, levels[i])), y_of(min(base, levels[i]))
                 # the surface gap sits under the next segment, so the
-                # stack's top edge stays exact
+                # stack's top edge stays exact. It takes at most half of a
+                # thin segment: a full gap off a segment under 1 unit tall
+                # gave the rect a negative height and the mark vanished
+                # with its tooltip (2026-12-05 review).
                 trim = gap if any(vals[i] for j, vals in stacks if j > k) else 0.0
+                trim = min(trim, (y_bot - y_top) / 2)
                 bars.append(bar(i, n_bar, y_top + trim, y_bot, label, tone_i))
         if kind == "bar":
             column += 1

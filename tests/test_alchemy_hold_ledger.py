@@ -172,11 +172,15 @@ def _contract(conn, cid, items, price, issued, completed=None, *, status="finish
 
 def _order(conn, order_id, owner_id, type_id, remain, state="open", *, total=None):
     """One sell order of `owner_id`: `remain` units still on the book of
-    `total` listed (every unit, unless given — a partly filled order)."""
+    `total` listed (every unit, unless given — a partly filled order).
+    Duration 0 (unknown): listed_units and holds.bites read the listings
+    by the wall clock, and a real 90 days on this fixed issue date would
+    lapse the order from 2026-12-30 on (ledger._order_lapsed, 2026-12-05
+    review) — the expiry rule has its own tests with an explicit now."""
     conn.execute(
         "INSERT INTO sale_order (order_id, owner_kind, owner_id, source_feed, type_id, price, "
         "volume_total, volume_remain, location_id, duration, issued, state, first_seen_at, last_seen_at) "
-        "VALUES (?, 'character', ?, 'character', ?, 30000.0, ?, ?, ?, 90, '2026-10-01T00:00:00Z', ?, "
+        "VALUES (?, 'character', ?, 'character', ?, 30000.0, ?, ?, ?, 0, '2026-10-01T00:00:00Z', ?, "
         "'2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
         (order_id, owner_id, type_id, total if total is not None else remain, remain, STATION, state),
     )

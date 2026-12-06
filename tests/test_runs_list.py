@@ -417,7 +417,10 @@ def test_an_esi_update_with_the_purchases_landed_leaves_the_lists_buy_total_froz
 
     resp = seeded_client.post("/esi/refresh", follow_redirects=True)
     assert resp.status_code == 200
-    assert " re-planned: " in resp.get_data(as_text=True)  # the update's re-plan clause
+    # User ruling 2026-12-04: the update does not re-plan — ▶ Re-plan does.
+    assert "applies this update" in resp.get_data(as_text=True)
+    resp = seeded_client.post("/run", follow_redirects=True)
+    assert "index run 1 re-planned in place" in resp.get_data(as_text=True)
 
     tr = _row(seeded_client.get("/runs").get_data(as_text=True), 1)
     assert _title_isk(tr, 4) == list_before

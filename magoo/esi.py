@@ -16,6 +16,8 @@ CLI:
 """
 
 import base64
+import contextlib
+import contextvars
 import hashlib
 import os
 import secrets
@@ -835,6 +837,41 @@ def assets_by_system(conn, character_id: int) -> dict[int, dict[int, int]]:
 # State refresh (Phase 1) — persisted; planning reads the stored snapshot
 # ---------------------------------------------------------------------------
 
+# Net Worth (schema 15): the capture that follows an ESI update values the
+# very payloads refresh_state just pulled, so it does not pull every asset
+# page twice. Inside `with raw_capture() as raw:` refresh_state files what
+# it fetched under ("corp_of", character_id), ("corp_assets" / "corp_jobs" /
+# "corp_wallet", corporation_id) and ("char_assets" / "char_jobs" /
+# "char_wallet", character_id) — only the feeds it actually read (its own
+# toggles gate them; networth fetches whatever is missing). Review
+# 2026-12-05: the block also spans the Ledger's sales pull, which files the
+# open orders and contracts listings it read whole (ledger._file_listing:
+# "char_orders" / "char_contracts" by character, "corp_orders" /
+# "corp_contracts" / "corp_contracts_via" by corporation), so the capture
+# does not ask the same rate-limited endpoints twice in one update. A
+# ContextVar, not an argument: the tests' refresh_state and pull_sales
+# stand-ins keep their (conn, ref) signature, and concurrent requests never
+# share a dict.
+_RAW: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "magoo_esi_raw", default=None
+)
+
+
+@contextlib.contextmanager
+def raw_capture():
+    raw: dict = {}
+    token = _RAW.set(raw)
+    try:
+        yield raw
+    finally:
+        _RAW.reset(token)
+
+
+def _remember(kind: str, owner_id: int, payload) -> None:
+    raw = _RAW.get()
+    if raw is not None:
+        raw[(kind, owner_id)] = payload
+
 
 def refresh_state(conn, ref) -> dict:
     """Pull assets, jobs, and wallets from ESI for the whole pool and persist
@@ -1070,6 +1107,7 @@ def refresh_state(conn, ref) -> dict:
     for character in pool:
         character_id = character["character_id"]
         corporation_id = character_corporation_id(character_id)
+        _remember("corp_of", character_id, corporation_id)
         if corporation_id < 2_000_000:
             continue  # NPC corp
         record = corp_records.setdefault(
@@ -1093,6 +1131,7 @@ def refresh_state(conn, ref) -> dict:
         if corporation_id not in assets_done and counts["assets"]:
             corp_assets = fetch_corp_assets(conn, character_id, corporation_id)
             if corp_assets is not None:
+                _remember("corp_assets", corporation_id, corp_assets)
                 assets_done.add(corporation_id)
                 record["assets_via"] = character_id
                 record["asset_rows"] = len(corp_assets)
@@ -1111,6 +1150,7 @@ def refresh_state(conn, ref) -> dict:
                 conn, character_id, corporation_id
             )
             if corp_jobs is not None:
+                _remember("corp_jobs", corporation_id, corp_jobs)
                 jobs_done.add(corporation_id)
                 record["jobs_via"] = character_id
                 # Live jobs only: the feed now carries up to 90 days of
@@ -1124,6 +1164,7 @@ def refresh_state(conn, ref) -> dict:
         if corporation_id not in wallets_done and counts["wallet"]:
             corp_isk = fetch_corp_wallets(conn, character_id, corporation_id)
             if corp_isk is not None:
+                _remember("corp_wallet", corporation_id, corp_isk)
                 wallets_done.add(corporation_id)
                 record["wallet_via"] = character_id
                 corporation_isk += corp_isk
@@ -1137,19 +1178,25 @@ def refresh_state(conn, ref) -> dict:
     for character in pool:
         character_id = character["character_id"]
         if character["include_assets"]:
-            character_isk += fetch_character_wallet(conn, character_id)
+            wallet = fetch_character_wallet(conn, character_id)
+            _remember("char_wallet", character_id, wallet)
+            character_isk += wallet
         if character["count_assets"]:
+            personal_assets = fetch_assets(conn, character_id)
+            _remember("char_assets", character_id, personal_assets)
             add_stock(
                 _aggregate_by_system(
                     conn,
                     character_id,
-                    fetch_assets(conn, character_id),
+                    personal_assets,
                     location_memo,
                     count_fitted=count_fitted,
                     ref=ref,
                 )
             )
-        add_jobs(fetch_industry_jobs(conn, character_id), character_id)
+        personal_jobs = fetch_industry_jobs(conn, character_id)
+        _remember("char_jobs", character_id, personal_jobs)
+        add_jobs(personal_jobs, character_id)
 
     # The durable job record first (schema 13), then the snapshot: a
     # snapshot is superseded by the next pull, the record is for good.

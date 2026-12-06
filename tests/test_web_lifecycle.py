@@ -723,6 +723,15 @@ def _spy_plans(monkeypatch, calls):
     monkeypatch.setattr(engine, "plan_index_run", spy)
 
 
+def _update_then_replan(client) -> str:
+    """⟳ Update from ESI, then ▶ Re-plan — the two presses that move the
+    open run since the user's ruling of 2026-12-04 (the update alone no
+    longer re-plans). Returns the re-plan's page."""
+    update = client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
+    assert "applies this update" in update
+    return client.post("/run", follow_redirects=True).get_data(as_text=True)
+
+
 def _row(c, run_id, type_id):
     return c.execute(
         "SELECT * FROM index_run_item WHERE index_run_id = ? AND type_id = ?",
@@ -769,15 +778,19 @@ def test_the_plan_button_replans_the_open_run_and_creates_after_execution(
     c.close()
 
 
-def test_the_esi_update_replans_the_open_run_in_place(
+def test_the_esi_update_leaves_the_plan_and_replan_applies_it(
     seeded_client, monkeypatch, ref,
 ):
-    """R1 / §3 / A4: the update re-plans the open run AFTER the prices and
-    BEFORE matching — same id and run number, planned_start moved, its
-    purchases kept — from the stock it just pulled: 5,000 Tritanium on
-    hand now lowers the Tritanium buy, and the Buy tab's Remaining is the
-    re-plan's own recommended_buy_qty + compressed_covered_qty (nothing
-    subtracted for purchases, contract review A16)."""
+    """User ruling 2026-12-04 (replacing R1's "every update re-plans"):
+    ⟳ Update from ESI pulls, prices and matches but does NOT plan — the
+    open run keeps its rows and planned_start, the flash and the Index
+    Runs page say it is behind the update, and the page carries the
+    ▶ Re-plan button. Pressing it re-plans in place — same id and run
+    number, planned_start moved, purchases kept — from the stock the
+    update stored: 5,000 Tritanium on hand now lowers the Tritanium buy,
+    and the Buy tab's Remaining is the re-plan's own recommended_buy_qty
+    + compressed_covered_qty (nothing subtracted for purchases, contract
+    review A16)."""
     from magoo import buying
 
     trit = ref.type_id("Tritanium")
@@ -804,8 +817,35 @@ def test_the_esi_update_replans_the_open_run_in_place(
     monkeypatch.setattr(buying, "summary_line", lambda summary: "purchases: ok")
     resp = seeded_client.post("/esi/refresh", follow_redirects=True)
     html = resp.get_data(as_text=True)
-    assert calls == ["snapshot", "sales", "prices", ("replan", run_id), "assign"]
-    assert "run 1 re-planned: " in html and " jobs" in html
+    assert calls == ["snapshot", "sales", "prices", "assign"]
+    assert (
+        "run 1 not re-planned — ▶ Re-plan run 1 on Index Runs applies this "
+        "update"
+    ) in html_mod.unescape(html)
+    untouched = c.execute("SELECT * FROM index_run").fetchone()
+    assert untouched["planned_start"] == "2026-01-01 00:00:00"
+    assert dict(_row(c, run_id, trit)) == dict(before)
+    newest = c.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
+    listing = " ".join(html_mod.unescape(
+        seeded_client.get("/runs").get_data(as_text=True)
+    ).split())
+    assert f"the ESI update of {newest} UTC is newer" in listing
+    assert "▶ Re-plan run 1</button>" in listing
+    for view in ("", "?view=buy"):
+        page = " ".join(html_mod.unescape(
+            seeded_client.get(f"/runs/{run_id}{view}").get_data(as_text=True)
+        ).split())
+        assert "▶ Re-plan run 1</button>" in page, view
+        assert f"ESI update of {newest} UTC is newer" in page, view
+
+    calls.clear()
+    html = seeded_client.post("/run", follow_redirects=True).get_data(as_text=True)
+    assert calls == [("replan", run_id), "assign"]
+    assert "index run 1 re-planned in place" in html
+    listing = " ".join(html_mod.unescape(
+        seeded_client.get("/runs").get_data(as_text=True)
+    ).split())
+    assert "is newer" not in listing and "▶ Re-plan run 1</button>" in listing
     runs = c.execute("SELECT * FROM index_run").fetchall()
     assert [r["index_run_id"] for r in runs] == [run_id]
     assert runs[0]["run_number"] == 1 and runs[0]["status"] == "planned"
@@ -829,18 +869,22 @@ def test_the_esi_update_replans_the_open_run_in_place(
     c.close()
 
 
-def test_the_esi_update_skips_the_replan_with_a_note(seeded_client, monkeypatch):
-    """A4: no open run (after Mark executed), or a snapshot step that did
-    not succeed in this request, skips the re-plan with a clause — and the
-    later steps still run."""
+def test_the_esi_update_never_plans(seeded_client, monkeypatch):
+    """User ruling 2026-12-04: no state makes the update plan — no run
+    yet, a failed snapshot step, an executed newest run — and it names
+    the open run as not re-planned only when it pulled a fresh snapshot
+    with a run open. The later steps still run. With no run open the
+    Index Runs page offers ▶ Plan index run."""
     import httpx
 
     calls = []
     _refresh_world(monkeypatch, calls)
     _spy_plans(monkeypatch, calls)
     html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "no open run to re-plan — ▶ Plan index run plans the first cycle" in html
+    assert "re-plan" not in html.lower()
     assert calls == ["snapshot", "sales", "prices"]
+    listing = seeded_client.get("/runs").get_data(as_text=True)
+    assert "▶ Plan index run</button>" in " ".join(listing.split())
     run_id = _plan(seeded_client)
     calls.clear()
     c = _state()
@@ -857,10 +901,7 @@ def test_the_esi_update_skips_the_replan_with_a_note(seeded_client, monkeypatch)
         ),
     )
     html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert (
-        "run 1 not re-planned — the ESI snapshot did not refresh, so it "
-        "keeps its previous plan"
-    ) in html
+    assert "applies this update" not in html
     assert ("replan", run_id) not in calls and "prices" in calls
     assert c.execute("SELECT planned_start FROM index_run").fetchone()[0] == (
         "2026-01-01 00:00:00"
@@ -869,10 +910,7 @@ def test_the_esi_update_skips_the_replan_with_a_note(seeded_client, monkeypatch)
     calls.clear()
     _refresh_world(monkeypatch, calls)
     html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert (
-        "no open run to re-plan — the newest run is executed; ▶ Plan index "
-        "run opens the next cycle"
-    ) in html
+    assert "applies this update" not in html
     assert all(not (isinstance(x, tuple) and x[0] == "replan") for x in calls)
     c.close()
 
@@ -935,12 +973,12 @@ def _installed_badge(row):
     return html_mod.unescape(found.group(1)), found.group(2)
 
 
-def test_the_esi_update_replans_while_the_final_jobs_install(
+def test_a_replan_is_allowed_while_the_final_jobs_install(
     seeded_client, monkeypatch, ref,
 ):
-    """The stop rule is gone (contract §4, user ruling 2026-09-29): an ESI
-    update re-plans the open run even with the cycle's Hulk jobs
-    installing, passing the run's buying-window cut. Jobs started after
+    """The stop rule is gone (contract §4, user ruling 2026-09-29): a
+    re-plan after an ESI update (its own button since 2026-12-04) goes
+    through even with the cycle's Hulk jobs installing, passing the run's buying-window cut. Jobs started after
     it are this cycle's wave: with 4 of the 8 installed the Hulk plans the
     other 4 (installed_qty 4 persisted); with all 8 it plans 0 runs. Every
     stage below the Hulk keeps its target and still builds — it is the
@@ -959,8 +997,8 @@ def test_the_esi_update_replans_while_the_final_jobs_install(
     _spy_cuts(monkeypatch, cuts)
     calls = []
     _refresh_world(monkeypatch, calls, job_starts={})
-    html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "run 1 re-planned: " in html
+    html = _update_then_replan(seeded_client)
+    assert "index run 1 re-planned in place" in html
     assert cuts == [datetime(2026, 1, 1, tzinfo=timezone.utc)]
     before = _plan_rows(c, run_id)
     assert before[hulk][2] == 8 and _row(c, run_id, hulk)["installed_qty"] == 0
@@ -972,8 +1010,8 @@ def test_the_esi_update_replans_while_the_final_jobs_install(
         monkeypatch, calls, in_progress={hulk: 4},
         job_starts={hulk: [["2026-02-01T00:00:00Z", 2], ["2026-02-01T01:00:00Z", 2]]},
     )
-    html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "run 1 re-planned: " in html and "not re-planned" not in html
+    html = _update_then_replan(seeded_client)
+    assert "index run 1 re-planned in place" in html and "not re-planned" not in html
     hulk_row = _row(c, run_id, hulk)
     assert hulk_row["installed_qty"] == 4
     assert hulk_row["runs_allocated"] == 4 and hulk_row["deficit_qty"] == 4
@@ -988,8 +1026,8 @@ def test_the_esi_update_replans_while_the_final_jobs_install(
         monkeypatch, calls, in_progress={hulk: 8},
         job_starts={hulk: [["2026-02-01T00:00:00Z", 4], ["2026-02-02T00:00:00Z", 4]]},
     )
-    html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "run 1 re-planned: " in html
+    html = _update_then_replan(seeded_client)
+    assert "index run 1 re-planned in place" in html
     hulk_row = _row(c, run_id, hulk)
     assert hulk_row["installed_qty"] == 8
     assert hulk_row["runs_allocated"] == 0 and hulk_row["deficit_qty"] == 0
@@ -1035,8 +1073,8 @@ def test_final_jobs_started_before_the_cut_are_the_previous_wave(
         calls.clear()
         _refresh_world(monkeypatch, calls, in_progress={hulk: 8},
                        job_starts=None if starts is None else {hulk: starts})
-        html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-        assert "run 1 re-planned: " in html, starts
+        html = _update_then_replan(seeded_client)
+        assert "index run 1 re-planned in place" in html, starts
         row = _row(c, run_id, hulk)
         assert row["installed_qty"] == installed, starts
         assert row["runs_allocated"] == 8 - installed, starts
@@ -1050,7 +1088,7 @@ def test_the_cycle_cut_comes_from_the_buying_windows(
     cycle plans its full wave); an open first run → its opened_at, which
     an in-place re-plan never moves; after Mark executed → that run's
     completed_at, both for ▶ Plan creating the next run and for that
-    run's own re-plans. The Plan button and the ESI update both pass it."""
+    run's own re-plans, after an ESI update too."""
     from magoo import web
 
     c = _state()
@@ -1080,8 +1118,8 @@ def test_the_cycle_cut_comes_from_the_buying_windows(
     assert web._cycle_cut(c) == done
     calls = []
     _refresh_world(monkeypatch, calls)
-    html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "run 2 re-planned: " in html and cuts[-1] == done
+    html = _update_then_replan(seeded_client)
+    assert "index run 2 re-planned in place" in html and cuts[-1] == done
     c.close()
 
 
@@ -1131,7 +1169,7 @@ def test_industry_jobs_says_how_much_of_the_wave_is_installed(
     calls = []
     _refresh_world(monkeypatch, calls, in_progress={hulk: 3},
                    job_starts={hulk: [["2026-02-01T00:00:00Z", 3]]})
-    seeded_client.post("/esi/refresh")
+    _update_then_replan(seeded_client)
     page = seeded_client.get(f"/runs/{run_id}").get_data(as_text=True)
     row = _job_row(page, "Hulk")
     title, text = _installed_badge(row)
@@ -1147,7 +1185,7 @@ def test_industry_jobs_says_how_much_of_the_wave_is_installed(
     calls.clear()
     _refresh_world(monkeypatch, calls, in_progress={hulk: 8},
                    job_starts={hulk: [["2026-02-01T00:00:00Z", 8]]})
-    seeded_client.post("/esi/refresh")
+    _update_then_replan(seeded_client)
     page = seeded_client.get(f"/runs/{run_id}").get_data(as_text=True)
     mfg = page[page.index('data-key="mfg"'):page.index('data-key="reactions"')]
     row = _job_row(mfg, "Hulk")
@@ -1200,7 +1238,7 @@ def test_a_whole_copy_finals_badge_counts_the_copies_it_was_planned_at(
         calls = []
         _refresh_world(monkeypatch, calls, in_progress={hulk: n},
                        job_starts={hulk: [["2026-02-01T00:00:00Z", n]]})
-        seeded_client.post("/esi/refresh")
+        _update_then_replan(seeded_client)
         page = seeded_client.get(f"/runs/{run_id}").get_data(as_text=True)
         mfg = page[page.index('data-key="mfg"'):page.index('data-key="reactions"')]
         return _job_row(mfg, "Hulk")
@@ -1326,12 +1364,14 @@ console.log(JSON.stringify(out));
     ]
 
 
-def test_the_esi_update_skips_when_there_is_nothing_to_plan_from(
+def test_nothing_to_plan_from_keeps_the_plan_and_disables_the_button(
     seeded_client, monkeypatch,
 ):
-    """A4: with no active pipeline the update's re-plan is skipped with
-    _plan_inputs' reason — never a plan against a None snapshot — the
-    run keeps its plan, and matching still runs."""
+    """A4, after the user's ruling of 2026-12-04: with no active pipeline
+    the update still matches and plans nothing; the ▶ Re-plan button is
+    disabled with the reason, and a POST /run anyway flashes
+    _plan_inputs' reason — never a plan against a None snapshot — and
+    the run keeps its plan."""
     from magoo import buying
 
     run_id = _plan(seeded_client)
@@ -1348,7 +1388,12 @@ def test_the_esi_update_skips_when_there_is_nothing_to_plan_from(
     )
     monkeypatch.setattr(buying, "summary_line", lambda summary: "purchases: ok")
     html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "run 1 not re-planned — no active pipelines — add one first" in html
+    assert all(not (isinstance(x, tuple) and x[0] == "replan") for x in calls)
+    assert calls[-1] == "assign"
+    listing = " ".join(seeded_client.get("/runs").get_data(as_text=True).split())
+    assert 'disabled title="add an active pipeline first"' in listing
+    html = seeded_client.post("/run", follow_redirects=True).get_data(as_text=True)
+    assert "no active pipelines — add one first" in html
     assert all(not (isinstance(x, tuple) and x[0] == "replan") for x in calls)
     assert calls[-1] == "assign"
     assert c.execute("SELECT planned_start FROM index_run").fetchone()[0] == (
@@ -1383,10 +1428,12 @@ def test_the_plan_button_dates_a_replan_at_the_stored_snapshot(seeded_client):
 def test_a_replan_failure_keeps_the_previous_plan_and_still_matches(
     seeded_client, monkeypatch,
 ):
-    """A4: the re-plan step is guarded like the others — an exception is
-    logged and rolled back, the flash names it and the run keeps its plan;
-    a ValueError (the run executed or superseded meanwhile) is a skip
-    note. Matching runs either way."""
+    """A4, after the user's ruling of 2026-12-04: the update never calls
+    the engine, so an engine that explodes cannot touch it — matching
+    still runs. ▶ Re-plan carries the guard instead: an exception is
+    logged and rolled back, the flash names it and the run keeps its
+    plan (no 500); a ValueError (the run executed or superseded
+    meanwhile) is a "nothing changed" note."""
     from magoo import buying, engine
 
     run_id = _plan(seeded_client)
@@ -1407,8 +1454,13 @@ def test_a_replan_failure_keeps_the_previous_plan_and_still_matches(
 
     monkeypatch.setattr(engine, "plan_index_run", boom)
     html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert "re-plan failed (engine exploded) — run 1 keeps its previous plan" in html
+    assert "exploded" not in html
     assert calls[-1] == "assign" and "purchases: ok" in html
+    resp = seeded_client.post("/run", follow_redirects=True)
+    assert resp.status_code == 200
+    assert (
+        "re-plan failed (engine exploded) — the open run keeps its previous plan"
+    ) in resp.get_data(as_text=True)
     assert c.execute(
         "SELECT COUNT(*) FROM index_run_item WHERE index_run_id = ?", (run_id,)
     ).fetchone()[0] == items_before
@@ -1417,16 +1469,16 @@ def test_a_replan_failure_keeps_the_previous_plan_and_still_matches(
         raise ValueError(f"run {kw['replace_index_run_id']} is executed")
 
     monkeypatch.setattr(engine, "plan_index_run", refused)
-    html = seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
-    assert f"run 1 not re-planned — run {run_id} is executed" in html
     resp = seeded_client.post("/run", follow_redirects=True)
-    assert "run not re-planned" in resp.get_data(as_text=True)
+    assert (
+        f"run not re-planned — run {run_id} is executed; nothing changed"
+    ) in resp.get_data(as_text=True)
     c.close()
 
 
 def test_reopening_the_newest_run_says_it_is_the_open_run_again(seeded_client):
     """Contract review A6: a reopened newest run is the open run again, so
-    the next ESI update re-plans it in place — the flash says so. Marking
+    the next ▶ Re-plan re-plans it in place — the flash says so. Marking
     executed says the next Plan opens the next cycle."""
     run_id = _plan(seeded_client)
     html = seeded_client.post(
@@ -1437,8 +1489,8 @@ def test_reopening_the_newest_run_says_it_is_the_open_run_again(seeded_client):
         f"/runs/{run_id}/reopen", follow_redirects=True
     ).get_data(as_text=True)
     assert (
-        "it is the open run again — the next ESI update re-plans it from "
-        "current stock"
+        "it is the open run again — ▶ Re-plan re-plans it from current "
+        "stock"
     ) in html
 
 
@@ -1461,3 +1513,231 @@ def test_the_slot_copy_no_longer_subtracts_running_jobs(seeded_client):
     assert "Count job slots" not in chars
     assert "Count active jobs</th>" in chars
     assert "planning always sizes jobs against the Settings slot pools" in chars
+
+
+# --- review 2026-12-05 --------------------------------------------------------
+
+
+def test_origin_guard_checks_the_port_too(seeded_client):
+    """#15: a page served from another loopback port is a different
+    origin — it passed the guard, which compared the hostname alone."""
+    here = "http://localhost:8765"
+    for origin in ("http://localhost:3000", "http://127.0.0.1:9999",
+                   "http://[::1]:4000", "http://localhost", "http://localhost:x"):
+        resp = seeded_client.post(
+            "/runs/999/complete", base_url=here, headers={"Origin": origin}
+        )
+        assert resp.status_code == 403, origin
+    # the same port passes whichever loopback name either side uses — the
+    # 404 is the route's — and so does a request with no Origin at all
+    for origin in ("http://localhost:8765", "http://127.0.0.1:8765", "http://[::1]:8765"):
+        resp = seeded_client.post(
+            "/runs/999/complete", base_url=here, headers={"Origin": origin}
+        )
+        assert resp.status_code == 404, origin
+    assert seeded_client.post("/runs/999/complete", base_url=here).status_code == 404
+
+
+def _probe_rows(c) -> list:
+    return [r[0] for r in c.execute(
+        "SELECT location_id FROM location_system WHERE location_id >= 990000000000"
+    )]
+
+
+def test_a_failed_update_step_rolls_its_half_written_rows_back(seeded_client, monkeypatch):
+    """#18: a sales or price step that raised with rows pending left them
+    on the request's connection, and the next step's commit stored them
+    under a flash saying "unchanged". Each guard now rolls back."""
+    from magoo import esi, ledger, market
+
+    calls = []
+    _refresh_world(monkeypatch, calls)
+
+    def half_written(location_id):
+        def step(conn, *args, **kwargs):
+            conn.execute(
+                "INSERT INTO location_system (location_id, solar_system_id) "
+                "VALUES (?, 30000142)", (location_id,),
+            )
+            raise KeyError("record_id")
+        return step
+
+    def update() -> str:
+        return html_mod.unescape(
+            seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True)
+        )
+
+    c = _state()
+    # One guard per update, so each rollback is the only thing between its
+    # step's pending row and a later step's commit.
+    # 1. The sales step. The settle that follows is stubbed out: with no
+    #    sale to match it rolls back itself, which would hide a missing
+    #    rollback here; the price step (store_adjusted_prices) commits.
+    monkeypatch.setattr(ledger, "pull_sales", half_written(990000000001))
+    monkeypatch.setattr(ledger, "settle_alchemy_holds", lambda *a, **k: 0)
+    html = update()
+    assert "sales pull failed ('record_id') — the stored ledger is unchanged" in html
+    assert "prices refreshed" in html
+    assert _probe_rows(c) == []
+    # 2. The price step; purchase matching commits after it.
+    monkeypatch.setattr(ledger, "pull_sales", lambda conn, ref: ledger.PullSummary())
+    monkeypatch.setattr(market, "refresh_prices", half_written(990000000002))
+    html = update()
+    assert "sales pull failed" not in html
+    assert "price refresh failed ('record_id') — cached prices are unchanged" in html
+    assert _probe_rows(c) == []
+    # 3. The structure-market guard inside the price step.
+    c.execute("UPDATE settings SET structure_buy_enabled = 1")
+    c.commit()
+    monkeypatch.setattr(market, "refresh_prices", lambda *a, **k: (0, 0, 0))
+    monkeypatch.setattr(esi, "character_with_scope", lambda conn, scope: 1)
+    monkeypatch.setattr(market, "refresh_structure_prices", half_written(990000000003))
+    html = update()
+    assert "price refresh failed" not in html
+    assert "structure market failed: 'record_id'" in html
+    assert _probe_rows(c) == []
+    c.close()
+
+
+def test_plan_button_says_run_an_esi_update_first(seeded_client):
+    """#29: _plan_action's third reason (game data and an active pipeline
+    are there, no snapshot is) — on the Index Runs list and, since the
+    dashboard draws the same macro (#24), there too."""
+    c = _state()
+    c.execute("DELETE FROM esi_snapshot")
+    c.commit()
+    c.close()
+    for path in ("/runs", "/"):
+        page = " ".join(seeded_client.get(path).get_data(as_text=True).split())
+        assert (
+            '<button class="primary" disabled title="run an ESI update first">'
+            in page
+        ), path
+        assert "▶ Plan index run</button>" in page, path
+
+
+def test_dashboard_plan_button_is_the_run_pages_button(seeded_client):
+    """#24: the dashboard's hand-rolled copy counted an INACTIVE pipeline
+    as plannable and never said the plan was behind the newest update."""
+    run_id = _plan(seeded_client)
+    c = _state()
+    _date_run(c, run_id, "2026-01-01 00:00:00")
+    newest = c.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
+    page = " ".join(html_mod.unescape(
+        seeded_client.get("/").get_data(as_text=True)
+    ).split())
+    assert "▶ Re-plan run 1</button>" in page
+    assert f"the ESI update of {newest} UTC is newer than its plan" in page
+    c.execute("UPDATE pipeline SET is_active = 0")
+    c.commit()
+    c.close()
+    page = " ".join(seeded_client.get("/").get_data(as_text=True).split())
+    assert '<button class="primary" disabled title="add an active pipeline first">' in page
+
+
+def test_planning_without_prices_flashes_and_changes_nothing(seeded_client):
+    """#29: the button is enabled without a price cache (_plan_action does
+    not read prices); the press is turned away by _plan_inputs."""
+    run_id = _plan(seeded_client)
+    c = _state()
+    before = (
+        [tuple(r) for r in c.execute("SELECT * FROM index_run")],
+        [tuple(r) for r in c.execute(
+            "SELECT * FROM index_run_item WHERE index_run_id = ? ORDER BY type_id",
+            (run_id,))],
+    )
+    c.execute("DELETE FROM market_price")
+    c.commit()
+    resp = seeded_client.post("/run")
+    assert resp.status_code == 302
+    assert "/runs" not in resp.headers["Location"]  # the dashboard
+    html = seeded_client.get(resp.headers["Location"]).get_data(as_text=True)
+    assert "no price data yet — run a price refresh first" in html_mod.unescape(html)
+    assert before == (
+        [tuple(r) for r in c.execute("SELECT * FROM index_run")],
+        [tuple(r) for r in c.execute(
+            "SELECT * FROM index_run_item WHERE index_run_id = ? ORDER BY type_id",
+            (run_id,))],
+    )
+    c.close()
+
+
+def test_a_superseded_unexecuted_run_carries_no_replan_button(seeded_client):
+    """#29: ▶ Re-plan re-plans the OPEN run — on an older, never-executed
+    run's Industry Jobs / Buy / Stockpile tabs the button would silently
+    re-plan another run, so it is not drawn there."""
+    old = _plan(seeded_client)
+    c = _state()
+    _newer_run(c, 2)
+    c.close()
+    for view in ("", "?view=buy", "?view=chain"):
+        resp = seeded_client.get(f"/runs/{old}{view}")
+        assert resp.status_code == 200, view
+        page = " ".join(html_mod.unescape(resp.get_data(as_text=True)).split())
+        assert "superseded" in page, view
+        # the button markup, not the word: the captions name ▶ Re-plan
+        assert not re.search(r"▶ Re-plan run \d+\s*</button>", page), view
+        assert "▶ Plan index run</button>" not in page, view
+    # the list still offers it — for the open run, 2
+    listing = " ".join(seeded_client.get("/runs").get_data(as_text=True).split())
+    assert "▶ Re-plan run 2</button>" in listing
+
+
+def test_a_new_cycle_is_planned_only_while_no_run_is_open(seeded_client, monkeypatch):
+    """Review 2026-12-05: POST /run passes engine.plan_index_run's
+    require_no_open_run exactly when it found no open run (a NEW cycle);
+    an in-place re-plan does not. The engine's refusal — another press
+    opened a run meanwhile — is a flash and changes nothing."""
+    from magoo import engine
+
+    seen = []
+    real = engine.plan_index_run
+
+    def spy(conn, ref, snapshot, **kw):
+        seen.append((kw.get("replace_index_run_id"), kw.get("require_no_open_run")))
+        return real(conn, ref, snapshot, **kw)
+
+    monkeypatch.setattr(engine, "plan_index_run", spy)
+    run_id = _plan(seeded_client)
+    assert _plan(seeded_client) == run_id
+    assert seen == [(None, True), (run_id, False)]
+
+    def refused(conn, ref, snapshot, **kw):
+        raise ValueError("a run was planned meanwhile")
+
+    c = _state()
+    c.execute("UPDATE index_run SET status = 'complete', completed_at = datetime('now')")
+    c.commit()
+    monkeypatch.setattr(engine, "plan_index_run", refused)
+    html = seeded_client.post("/run", follow_redirects=True).get_data(as_text=True)
+    assert (
+        "run not planned — a run was planned meanwhile; nothing changed"
+        in html_mod.unescape(html)
+    )
+    assert c.execute("SELECT COUNT(*) FROM index_run").fetchone()[0] == 1
+    c.close()
+
+
+def test_two_presses_that_both_saw_no_open_run_plan_one_run(seeded_client, monkeypatch):
+    """The same end to end, through the real engine: a second run opened
+    while this press was planning (simulated by inserting one just before
+    the engine runs) leaves that run alone instead of adding a third."""
+    import inspect
+
+    from magoo import engine
+
+    if "require_no_open_run" not in inspect.signature(engine.plan_index_run).parameters:
+        pytest.skip("engine.plan_index_run has no require_no_open_run yet")
+    real = engine.plan_index_run
+
+    def raced(conn, ref, snapshot, **kw):
+        _newer_run(conn, 1)  # the other press's run lands first
+        return real(conn, ref, snapshot, **kw)
+
+    monkeypatch.setattr(engine, "plan_index_run", raced)
+    html = seeded_client.post("/run", follow_redirects=True).get_data(as_text=True)
+    assert "run not planned — " in html_mod.unescape(html)
+    assert "nothing changed" in html
+    c = _state()
+    assert [r["run_number"] for r in c.execute("SELECT run_number FROM index_run")] == [1]
+    c.close()

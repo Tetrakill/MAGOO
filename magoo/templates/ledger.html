@@ -26,13 +26,27 @@
   <h1>Ledger</h1>
   {% if view %}
   <span class="cap">Sales of pipeline finals from ESI wallet transactions and item-exchange contracts ·
-    {{ view.window.label }} (UTC, today included) ·
+    {# The 1-day view is a rolling 24 hours (review 2026-12-05); the
+       others start at a UTC midnight and include today. #}
+    {{ view.window.label }} {% if view.window.rolling %}(rolling, to now){% else %}(UTC, today included){% endif %} ·
     {% if view.sales_at %}sales pulled {{ view.sales_at|age }} ago{% else %}sales never pulled{% endif %} ·
     {{ view.owners_count }} owner{{ '' if view.owners_count == 1 else 's' }}</span>
   {% else %}
   <span class="cap">Sales of pipeline finals from ESI wallet transactions and item-exchange contracts.</span>
   {% endif %}
   <div class="actions">
+    {% if view %}
+    {# The view (2026-12-05: the Net Worth tab's drop-down, in place of
+       the tabs). A plain GET form that submits itself on change. #}
+    <form method="get" action="{{ url_for('ledger') }}" id="window-form">
+      <label for="window-pick" class="muted small">Show</label>
+      <select id="window-pick" name="window" onchange="this.form.submit()">
+        {% for key, text in view.windows %}<option value="{{ key }}" {% if key == window %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}{% if window == '90' %}<option value="90" selected>90 days</option>{% endif %}
+      </select>
+      <noscript><button class="mini">go</button></noscript>
+    </form>
+    {% endif %}
     <form method="post" action="{{ url_for('esi_refresh') }}">
       <input type="hidden" name="next" value="ledger">
       <input type="hidden" name="window" value="{{ window }}">
@@ -45,10 +59,6 @@
 <p class="muted">Download the game data first — step 1 of setup on the
 <a href="{{ url_for('dashboard') }}">dashboard</a>; the Ledger names its products and prices against it.</p>
 {% else %}
-<div class="subnav">
-  {% for w in view.windows %}<a href="{{ url_for('ledger', window=w) }}" {% if window == w|string %}aria-current="page" class="active"{% endif %}>{{ w }} days</a>
-  {% endfor %}<a href="{{ url_for('ledger', window='all') }}" {% if window == 'all' %}aria-current="page" class="active"{% endif %}>All</a>
-</div>
 {% if view.notes %}
 <div class="panel alert-warn">
   <h2><span class="badge fill warn">partial data</span> some sales are not being read</h2>
@@ -122,16 +132,16 @@ version need a re-login for the new scopes.</p>
 <div class="totals">
   <div class="stat">
     <span class="label">Revenue</span>
-    <span class="value" title="{{ t.revenue|isk }} ISK — realized price × units sold, every product">{{ t.revenue|isk_short }}</span>
+    <span class="value" title="{{ t.revenue|isk }} ISK — realized price × units sold, every product">{{ t.revenue|isk4 }}</span>
   </div>
   <div class="stat">
     <span class="label">Cost of goods sold</span>
-    <span class="value" title="{{ t.cost|isk }} ISK — each priced unit sold at the cost basis of the latest run executed before its sale, products with an executed run">{{ t.cost|isk_short }}</span>
+    <span class="value" title="{{ t.cost|isk }} ISK — each priced unit sold at the cost basis of the latest run executed before its sale, products with an executed run">{{ t.cost|isk4 }}</span>
   </div>
   <div class="stat">
     <span class="label">Net income</span>
     <span class="value {% if t.profit < 0 %}bad{% elif t.profit > 0 %}good{% endif %}"
-          title="{{ t.profit|isk }} ISK — revenue after the estimated sell fees ({{ t.net_basis|isk }} ISK) minus cost of goods sold, products with a cost basis">{{ t.profit|isk_short }}</span>
+          title="{{ t.profit|isk }} ISK — revenue after the estimated sell fees ({{ t.net_basis|isk }} ISK) minus cost of goods sold, products with a cost basis">{{ t.profit|isk4 }}</span>
   </div>
   <div class="stat">
     <span class="label">Margin</span>
@@ -142,7 +152,7 @@ version need a re-login for the new scopes.</p>
   <div class="stat">
     <span class="label">Unrealized revenue</span>
     <span class="value"
-          title="{% if u.revenue is not none %}{{ u.revenue|isk }} ISK — {{ u.units|qty }} hulls on {{ u.orders }} open sell order{{ '' if u.orders == 1 else 's' }} at their listed price and in {{ u.contracts }} outstanding contract{{ '' if u.contracts == 1 else 's' }} at their price, before fees, like Revenue{% if u.units_unpriced %}; {{ u.units_unpriced|qty }} contract units left out: no attributable price{% endif %}. Hangar stock is not included; not bound by the window{% else %}nothing of yours is listed for sale{% if u.units_unpriced %} with a price ({{ u.units_unpriced|qty }} contract units left out){% endif %}{% endif %}">{{ u.revenue|isk_short }}</span>
+          title="{% if u.revenue is not none %}{{ u.revenue|isk }} ISK — {{ u.units|qty }} hulls on {{ u.orders }} open sell order{{ '' if u.orders == 1 else 's' }} at their listed price and in {{ u.contracts }} outstanding contract{{ '' if u.contracts == 1 else 's' }} at their price, before fees, like Revenue{% if u.units_unpriced %}; {{ u.units_unpriced|qty }} contract units left out: no attributable price{% endif %}. Hangar stock is not included; not bound by the window{% else %}nothing of yours is listed for sale{% if u.units_unpriced %} with a price ({{ u.units_unpriced|qty }} contract units left out){% endif %}{% endif %}">{{ u.revenue|isk4 }}</span>
   </div>
   <div class="stat">
     <span class="label">Units sold</span>
@@ -172,21 +182,21 @@ version need a re-login for the new scopes.</p>
   <div class="panel">
     <h3 class="subhead">Top 10 by margin</h3>
     {% if view.top.margin %}<ol class="toplist">
-      {% for p in view.top.margin %}<li><span class="line">{{ p.name }}<span class="fig">{{ "%.1f"|format(p.margin_pct) }}%</span><span class="sub" title="{{ p.profit|isk }} ISK">{{ p.profit|isk_short }} profit</span></span></li>
+      {% for p in view.top.margin %}<li><span class="line">{{ p.name }}<span class="fig">{{ "%.1f"|format(p.margin_pct) }}%</span><span class="sub" title="{{ p.profit|isk }} ISK">{{ p.profit|isk4 }} profit</span></span></li>
       {% endfor %}</ol>
     {% else %}<p class="muted">No product with a cost basis sold in this window.</p>{% endif %}
   </div>
   <div class="panel">
     <h3 class="subhead">Top 10 by quantity</h3>
     {% if view.top.quantity %}<ol class="toplist">
-      {% for p in view.top.quantity %}<li><span class="line">{{ p.name }}<span class="fig">{{ p.units_sold|qty }} units</span><span class="sub" title="{{ p.revenue|isk }} ISK">{{ p.revenue|isk_short }} revenue</span></span></li>
+      {% for p in view.top.quantity %}<li><span class="line">{{ p.name }}<span class="fig">{{ p.units_sold|qty }} units</span><span class="sub" title="{{ p.revenue|isk }} ISK">{{ p.revenue|isk4 }} revenue</span></span></li>
       {% endfor %}</ol>
     {% else %}<p class="muted">Nothing sold in this window.</p>{% endif %}
   </div>
   <div class="panel">
     <h3 class="subhead">Top 10 by net income</h3>
     {% if view.top.profit %}<ol class="toplist">
-      {% for p in view.top.profit %}<li><span class="line">{{ p.name }}<span class="fig" title="{{ p.profit|isk }} ISK">{{ p.profit|isk_short }}</span><span class="sub">{{ p.units_sold|qty }} units</span></span></li>
+      {% for p in view.top.profit %}<li><span class="line">{{ p.name }}<span class="fig" title="{{ p.profit|isk }} ISK">{{ p.profit|isk4 }}</span><span class="sub">{{ p.units_sold|qty }} units</span></span></li>
       {% endfor %}</ol>
     {% else %}<p class="muted">No product with a cost basis sold in this window.</p>{% endif %}
   </div>
@@ -218,16 +228,16 @@ version need a re-login for the new scopes.</p>
   <tr class="{% if neg %}neg{% elif top %}top{% endif %}">
     <td>{{ p.name }}</td>
     <td class="num" title="{{ p.sales_count }} sale{{ '' if p.sales_count == 1 else 's' }}{% if p.contract_units %} · {{ p.contract_units }} by contract{% endif %}{% if p.unpriced_units %} · {{ p.unpriced_units }} not priced{% endif %}">{{ p.units_sold|qty }}</td>
-    <td class="num" title="{% if p.avg_price is not none %}{{ p.avg_price|isk }} ISK — revenue ÷ priced units{% else %}no priced sale{% endif %}">{{ p.avg_price|isk_short }}</td>
+    <td class="num" title="{% if p.avg_price is not none %}{{ p.avg_price|isk }} ISK — revenue ÷ priced units{% else %}no priced sale{% endif %}">{{ p.avg_price|isk4 }}</td>
     <td class="num" title="{% if not p.quote %}no cached quote — refresh prices{% elif not p.quote_sell_side %}the cached hub figure is the best BUY order of {{ p.quote|isk }} ISK (Max Buy basis — not comparable with a realized sell price){% else %}average realized price against the cached best sell of {{ p.quote|isk }} ISK{% if p.quote_age %} (quotes from {{ p.quote_age }}){% endif %}{% endif %}">{% if p.vs_quote_pct is not none %}{{ "%+.1f"|format(p.vs_quote_pct) }}%{% else %}—{% endif %}</td>
-    <td class="num" title="{{ p.revenue|isk }} ISK">{{ p.revenue|isk_short }}</td>
-    <td class="num" title="{{ p.net|isk }} ISK — after the estimated sell fees">{{ p.net|isk_short }}</td>
+    <td class="num" title="{{ p.revenue|isk }} ISK">{{ p.revenue|isk4 }}</td>
+    <td class="num" title="{{ p.net|isk }} ISK — after the estimated sell fees">{{ p.net|isk4 }}</td>
     {% set copies = p.basis.cost.subtotal('bpc') + p.basis.cost.subtotal('invention') if p.unit_cost is not none else 0 %}
-    <td class="num">{% if p.unit_cost is not none %}<span title="cost per unit now — lag-based cost as of run {{ p.basis.run_number }} (the latest executed), executed {{ p.basis.completed_at }}; each sale in the window is costed at the priced run executed before it, see Cost of goods sold · materials {{ p.basis.cost.subtotal('material')|isk_short }} · job fees {{ p.basis.cost.subtotal('install')|isk_short }} · freight {{ p.basis.cost.subtotal('freight_in')|isk_short }}{% if copies %} · BPC / invention {{ copies|isk_short }}{% endif %}">{{ p.unit_cost|isk_short }}</span>
+    <td class="num">{% if p.unit_cost is not none %}<span title="cost per unit now — lag-based cost as of run {{ p.basis.run_number }} (the latest executed), executed {{ p.basis.completed_at }}; each sale in the window is costed at the priced run executed before it, see Cost of goods sold · materials {{ p.basis.cost.subtotal('material')|isk4 }} · job fees {{ p.basis.cost.subtotal('install')|isk4 }} · freight {{ p.basis.cost.subtotal('freight_in')|isk4 }}{% if copies %} · BPC / invention {{ copies|isk4 }}{% endif %}">{{ p.unit_cost|isk4 }}</span>
       <a class="small" href="{{ url_for('run_detail', index_run_id=p.basis.index_run_id, view='profit') }}" title="the run this cost basis comes from">run {{ p.basis.run_number }} ↗</a>{% else %}—{% endif %}</td>
-    <td class="num" title="{% if p.cost_of_units is not none %}{{ p.cost_of_units|isk }} ISK — {{ p.cost_units|qty }} priced units, each at the cost basis of the latest run executed before its sale ({{ p.runs_label }}{% if p.pre_history_units %}; {{ p.pre_history_units|qty }} sold before any priced run had been executed, costed at the earliest priced run{% endif %}) — {{ p.avg_unit_cost|isk }} ISK per unit on average{% else %}no cost basis{% endif %}">{{ p.cost_of_units|isk_short }}</td>
-    <td class="num {% if neg %}bad{% elif p.profit %}good{% endif %}" title="{% if p.profit is not none %}{{ p.profit|isk }} ISK — net {{ p.net|isk_short }} − cost of units sold {{ p.cost_of_units|isk_short }}{% else %}no cost basis{% endif %}">{{ p.profit|isk_short }}</td>
-    <td class="num {% if neg %}bad{% elif p.profit %}good{% endif %}" title="{% if p.profit_per_unit is not none %}{{ p.profit_per_unit|isk }} ISK{% else %}no cost basis{% endif %}">{{ p.profit_per_unit|isk_short }}</td>
+    <td class="num" title="{% if p.cost_of_units is not none %}{{ p.cost_of_units|isk }} ISK — {{ p.cost_units|qty }} priced units, each at the cost basis of the latest run executed before its sale ({{ p.runs_label }}{% if p.pre_history_units %}; {{ p.pre_history_units|qty }} sold before any priced run had been executed, costed at the earliest priced run{% endif %}) — {{ p.avg_unit_cost|isk }} ISK per unit on average{% else %}no cost basis{% endif %}">{{ p.cost_of_units|isk4 }}</td>
+    <td class="num {% if neg %}bad{% elif p.profit %}good{% endif %}" title="{% if p.profit is not none %}{{ p.profit|isk }} ISK — net {{ p.net|isk4 }} − cost of units sold {{ p.cost_of_units|isk4 }}{% else %}no cost basis{% endif %}">{{ p.profit|isk4 }}</td>
+    <td class="num {% if neg %}bad{% elif p.profit %}good{% endif %}" title="{% if p.profit_per_unit is not none %}{{ p.profit_per_unit|isk }} ISK{% else %}no cost basis{% endif %}">{{ p.profit_per_unit|isk4 }}</td>
     <td class="num {% if neg %}bad{% elif p.profit %}good{% endif %}" title="profit ÷ cost of units sold">{% if p.margin_pct is not none %}{{ "%.1f"|format(p.margin_pct) }}%{% else %}—{% endif %}</td>
     <td class="tagcol"><span class="tags">{{ tags(p.badges) }}</span></td>
   </tr>
@@ -258,8 +268,8 @@ version need a re-login for the new scopes.</p>
   <tr>
     <td>{{ o.name }}</td>
     <td class="num">{{ o.volume_remain|qty }} / {{ o.volume_total|qty }}</td>
-    <td class="num" title="{{ o.price|isk }} ISK">{{ o.price|isk_short }}</td>
-    <td class="num" title="{% if o.quote is not none %}{{ o.quote|isk }} ISK — {{ o.quote_note or 'cached best sell' }}{% else %}no cached quote{% endif %}">{{ o.quote|isk_short }}{% if o.quote_note %} <span class="muted small">{{ o.quote_note }}</span>{% endif %}</td>
+    <td class="num" title="{{ o.price|isk }} ISK">{{ o.price|isk4 }}</td>
+    <td class="num" title="{% if o.quote is not none %}{{ o.quote|isk }} ISK — {{ o.quote_note or 'cached best sell' }}{% else %}no cached quote{% endif %}">{{ o.quote|isk4 }}{% if o.quote_note %} <span class="muted small">{{ o.quote_note }}</span>{% endif %}</td>
     <td class="muted">{{ o.issued[:16].replace('T', ' ') }}</td>
     <td class="{% if o.expires_soon %}warn{% else %}muted{% endif %}" title="issued + duration">{{ o.expires[:16].replace('T', ' ') if o.expires else '—' }}</td>
     <td>{{ o.owner }}</td>
@@ -279,7 +289,7 @@ version need a re-login for the new scopes.</p>
   <tr>
     <td>{{ c.products }}{% if c.title %} <span class="muted">“{{ c.title }}”</span>{% endif %}</td>
     <td class="num">{{ c.quantity|qty }}</td>
-    <td class="num" title="{{ c.price|isk }} ISK">{{ c.price|isk_short }}</td>
+    <td class="num" title="{{ c.price|isk }} ISK">{{ c.price|isk4 }}</td>
     <td class="muted">{{ c.issued[:16].replace('T', ' ') }}</td>
     <td class="muted">{{ c.expires[:16].replace('T', ' ') }}</td>
     <td>{{ c.owner }}</td>
@@ -315,10 +325,10 @@ version need a re-login for the new scopes.</p>
     <td class="muted" data-sort="{{ s.when[:19]|replace('-', '')|replace(':', '')|replace('T', '')|replace(' ', '') }}">{{ s.when[:16].replace('T', ' ') }}</td>
     <td>{{ s.name }}</td>
     <td class="num">{{ s.quantity|qty }}</td>
-    <td class="num" title="{% if s.unit_price is not none %}{{ s.unit_price|isk }} ISK{% else %}not attributable{% endif %}">{{ s.unit_price|isk_short }}</td>
-    <td class="num" title="{% if s.gross is not none %}{{ s.gross|isk }} ISK{% elif s.contract_price %}the contract's whole price, {{ s.contract_price|isk }} ISK, is not attributed to the hull{% else %}—{% endif %}">{% if s.gross is not none %}{{ s.gross|isk_short }}{% elif s.contract_price %}<span class="muted">({{ s.contract_price|isk_short }})</span>{% else %}—{% endif %}</td>
-    <td class="num" title="{% if s.net is not none %}{{ s.net|isk }} ISK — after the estimated sell fees at {{ s.venue_label }}{% else %}—{% endif %}">{{ s.net|isk_short }}</td>
-    <td class="num {% if s.profit is not none and s.profit < 0 %}bad{% elif s.profit %}good{% endif %}" title="{% if s.profit is not none %}{{ s.profit|isk }} ISK — net − qty × {{ s.unit_cost|isk }} ISK, the cost basis of run {{ s.basis_run }}{% if s.pre_history %}, the earliest priced run — no priced run had been executed by this sale{% else %}, the latest priced run executed before this sale{% endif %}{% else %}no cost basis or no attributable price{% endif %}">{{ s.profit|isk_short }}</td>
+    <td class="num" title="{% if s.unit_price is not none %}{{ s.unit_price|isk }} ISK{% else %}not attributable{% endif %}">{{ s.unit_price|isk4 }}</td>
+    <td class="num" title="{% if s.gross is not none %}{{ s.gross|isk }} ISK{% elif s.contract_price %}the contract's whole price, {{ s.contract_price|isk }} ISK, is not attributed to the hull{% else %}—{% endif %}">{% if s.gross is not none %}{{ s.gross|isk4 }}{% elif s.contract_price %}<span class="muted">({{ s.contract_price|isk4 }})</span>{% else %}—{% endif %}</td>
+    <td class="num" title="{% if s.net is not none %}{{ s.net|isk }} ISK — after the estimated sell fees at {{ s.venue_label }}{% else %}—{% endif %}">{{ s.net|isk4 }}</td>
+    <td class="num {% if s.profit is not none and s.profit < 0 %}bad{% elif s.profit %}good{% endif %}" title="{% if s.profit is not none %}{{ s.profit|isk }} ISK — net − qty × {{ s.unit_cost|isk }} ISK, the cost basis of run {{ s.basis_run }}{% if s.pre_history %}, the earliest priced run — no priced run had been executed by this sale{% else %}, the latest priced run executed before this sale{% endif %}{% else %}no cost basis or no attributable price{% endif %}">{{ s.profit|isk4 }}</td>
     <td>{% if s.system %}{{ s.system }}{% elif s.location_id %}<span class="muted" title="location {{ s.location_id }} unresolved — a structure the pulling character cannot dock at, retried daily">—</span>{% else %}<span class="muted" title="ESI reports no location for this contract">—</span>{% endif %}</td>
     <td title="{% if s.division %}corporation wallet division {{ s.division }}{% else %}{{ s.owner_kind }} {{ s.owner_id }}{% endif %}">{{ s.owner }}</td>
     <td>{% if s.source == 'contract' %}<span class="badge accent" title="item-exchange contract {{ s.ref_id }}{% if s.detail %} — {{ s.detail }}{% endif %}">contract</span>{% else %}<span class="badge" title="market transaction {{ s.ref_id }}">market</span>{% endif %}</td>
@@ -347,7 +357,7 @@ version need a re-login for the new scopes.</p>
   <tr>
     <td>{{ h.name }}</td>
     <td class="num">{{ h.sold|qty }} / {{ h.volume_total|qty }}</td>
-    <td class="num" title="{{ h.price|isk }} ISK">{{ h.price|isk_short }}</td>
+    <td class="num" title="{{ h.price|isk }} ISK">{{ h.price|isk4 }}</td>
     <td><span class="badge {% if h.outcome == 'filled' %}good{% elif h.outcome == 'partial' %}warn{% endif %}"
         title="{% if h.outcome == 'filled' %}every unit sold before the order closed{% elif h.outcome == 'partial' %}closed with units unsold{% else %}closed with nothing sold{% endif %} — units sold are counted from wallet transactions, never from here">{{ h.outcome }}</span></td>
     <td class="muted" title="ESI reports no close time — the order's expiry or when Magoo first saw it closed, whichever is earlier">{{ h.closed[:16].replace('T', ' ') if h.closed else '—' }}</td>
@@ -383,13 +393,13 @@ version need a re-login for the new scopes.</p>
   <div class="stat"><span class="label">Units sold</span>
     <span class="value" title="market and contract sales matched to the holds{% if alch.totals.manual_priced_units %}, plus {{ alch.totals.manual_priced_units|qty }} marked by hand at a price (the Profit tab counts those apart from Sold){% endif %}{% if alch.totals.unpriced_units %}; {{ alch.totals.unpriced_units|qty }} of them sold by contract without an attributable price{% endif %}">{{ alch.totals.units|qty }}{% if alch.totals.manual_units %}<span class="sub">+ {{ alch.totals.manual_units|qty }} by hand, no price</span>{% endif %}</span></div>
   <div class="stat"><span class="label">Net (est.)</span>
-    <span class="value" title="{{ alch.totals.net|isk }} ISK after sell fees and freight where each sold; by-hand prices as entered">{{ alch.totals.net|isk_short }}</span></div>
+    <span class="value" title="{{ alch.totals.net|isk }} ISK after sell fees and freight where each sold; by-hand prices as entered">{{ alch.totals.net|isk4 }}</span></div>
   <div class="stat"><span class="label">Route cost</span>
-    <span class="value" title="{{ alch.totals.cost|isk }} ISK — the route cost of the units with a net figure, so Net − Route cost = Net income{% if alch.totals.unpriced %}; the {{ alch.totals.unpriced_units|qty }} units sold without an attributable price are left out{% endif %}">{{ alch.totals.cost|isk_short }}</span></div>
+    <span class="value" title="{{ alch.totals.cost|isk }} ISK — the route cost of the units with a net figure, so Net − Route cost = Net income{% if alch.totals.unpriced %}; the {{ alch.totals.unpriced_units|qty }} units sold without an attributable price are left out{% endif %}">{{ alch.totals.cost|isk4 }}</span></div>
   <div class="stat"><span class="label">Net income (est.)</span>
-    <span class="value {% if alch.totals.profit < 0 %}bad{% elif alch.totals.profit > 0 %}good{% endif %}" title="{{ alch.totals.profit|isk }} ISK — net less route cost">{{ alch.totals.profit|isk_short }}</span></div>
+    <span class="value {% if alch.totals.profit < 0 %}bad{% elif alch.totals.profit > 0 %}good{% endif %}" title="{{ alch.totals.profit|isk }} ISK — net less route cost">{{ alch.totals.profit|isk4 }}</span></div>
   <div class="stat"><span class="label">Still held</span>
-    <span class="value" title="{% if alch.held_totals.units %}{{ alch.held_totals.value|isk }} ISK expected: units of live holds not yet sold, at today's Jita quote net of fees, less their route cost{% if alch.held_totals.unquoted %} ({{ alch.held_totals.unquoted }} composite(s) without a quote count 0){% endif %}{% else %}nothing held — every delivered unit is sold or its hold has ended{% endif %}">{{ alch.held_totals.units|qty }}{% if alch.held_totals.units %}<span class="sub">· ~{{ alch.held_totals.value|isk_short }}</span>{% endif %}</span></div>
+    <span class="value" title="{% if alch.held_totals.units %}{{ alch.held_totals.value|isk }} ISK expected: units of live holds not yet sold, at today's Jita quote net of fees, less their route cost{% if alch.held_totals.unquoted %} ({{ alch.held_totals.unquoted }} composite(s) without a quote count 0){% endif %}{% else %}nothing held — every delivered unit is sold or its hold has ended{% endif %}">{{ alch.held_totals.units|qty }}{% if alch.held_totals.units %}<span class="sub">· ~{{ alch.held_totals.value|isk4 }}</span>{% endif %}</span></div>
   {% if alch.totals.unpriced %}
   <div class="stat"><span class="label">&nbsp;</span>
     <span class="badge warn" title="{{ alch.totals.unpriced }} contract sale{{ 's' if alch.totals.unpriced != 1 }} whose price could not be attributed to the composite (bundled or swap contracts) — {{ alch.totals.unpriced_units|qty }} units counted, no net and no route cost">{{ alch.totals.unpriced }} unpriced · {{ alch.totals.unpriced_units|qty }} units</span></div>
@@ -409,10 +419,10 @@ version need a re-login for the new scopes.</p>
     <td class="muted" data-sort="{{ s.when[:19]|replace('-', '')|replace(':', '')|replace('T', '')|replace(' ', '') }}">{{ s.when[:16].replace('T', ' ') }}</td>
     <td>{{ s.name }}</td>
     <td class="num">{{ s.quantity|qty }}</td>
-    <td class="num" title="{% if s.unit_price is not none %}{{ s.unit_price|isk_unit }} ISK{% if s.manual %} — as entered — ISK received per unit, no fees deducted{% endif %}{% elif s.manual %}marked sold by hand — no price{% else %}not attributable (bundled or swap contract){% endif %}">{% if s.unit_price is not none %}{{ s.unit_price|isk_short }}{% else %}—{% endif %}</td>
-    <td class="num" title="{% if s.net is not none %}{{ s.net|isk }} ISK{% if s.manual %} — the price entered × qty, no fees deducted{% else %} after the estimated sell fees at {{ s.venue_label }}{% endif %}{% else %}—{% endif %}">{% if s.net is not none %}{{ s.net|isk_short }}{% else %}—{% endif %}</td>
-    <td class="num" title="{% if s.unit_cost is not none %}{{ s.unit_cost|isk_unit }} ISK — run {{ s.run_number }}'s route cost per unit when the sale was matched{% else %}no route cost recorded{% endif %}">{% if s.unit_cost is not none %}{{ s.unit_cost|isk_short }}{% else %}—{% endif %}</td>
-    <td class="num {% if s.profit is not none and s.profit < 0 %}bad{% elif s.profit %}good{% endif %}" title="{% if s.profit is not none %}{{ s.profit|isk }} ISK — net − qty × route cost{% elif s.manual %}no price entered — neither revenue nor cost{% else %}no attributable price — left out of the totals{% endif %}">{% if s.profit is not none %}{{ s.profit|isk_short }}{% else %}—{% endif %}</td>
+    <td class="num" title="{% if s.unit_price is not none %}{{ s.unit_price|isk_unit }} ISK{% if s.manual %} — as entered — ISK received per unit, no fees deducted{% endif %}{% elif s.manual %}marked sold by hand — no price{% else %}not attributable (bundled or swap contract){% endif %}">{% if s.unit_price is not none %}{{ s.unit_price|isk4 }}{% else %}—{% endif %}</td>
+    <td class="num" title="{% if s.net is not none %}{{ s.net|isk }} ISK{% if s.manual %} — the price entered × qty, no fees deducted{% else %} after the estimated sell fees at {{ s.venue_label }}{% endif %}{% else %}—{% endif %}">{% if s.net is not none %}{{ s.net|isk4 }}{% else %}—{% endif %}</td>
+    <td class="num" title="{% if s.unit_cost is not none %}{{ s.unit_cost|isk_unit }} ISK — run {{ s.run_number }}'s route cost per unit when the sale was matched{% else %}no route cost recorded{% endif %}">{% if s.unit_cost is not none %}{{ s.unit_cost|isk4 }}{% else %}—{% endif %}</td>
+    <td class="num {% if s.profit is not none and s.profit < 0 %}bad{% elif s.profit %}good{% endif %}" title="{% if s.profit is not none %}{{ s.profit|isk }} ISK — net − qty × route cost{% elif s.manual %}no price entered — neither revenue nor cost{% else %}no attributable price — left out of the totals{% endif %}">{% if s.profit is not none %}{{ s.profit|isk4 }}{% else %}—{% endif %}</td>
     <td>{% if s.system_name %}{{ s.system_name }}{% else %}<span class="muted" title="{% if s.manual %}a by-hand mark has no place{% else %}ESI gave no resolved location for this sale{% endif %}">—</span>{% endif %}</td>
     <td class="num" title="the run whose for-sale hold this sale is matched to">{{ s.run_number }}</td>
     <td>{% if s.manual %}<span class="badge" title="marked sold by hand on a run's Industry Jobs tab{% if s.priced %} with a price — revenue as entered{% else %} without a price — frees the stock, counts neither revenue nor cost{% endif %}">by hand</span>{% elif s.source == 'contract' %}<span class="badge accent" title="item-exchange contract {{ s.ref_id }}">contract</span>{% else %}<span class="badge" title="market transaction {{ s.ref_id }}">market</span>{% endif %}</td>
@@ -435,7 +445,7 @@ version need a re-login for the new scopes.</p>
     <td class="num" title="{% if h.plan_figure %}the plan's figure — the job record does not cover the run's buying window yet{% else %}composite units from the for-sale jobs ESI shows installed, after the reprocess{% endif %}">{{ h.planned|qty }}</td>
     <td class="num" title="market and contract sales matched to this hold, plus by-hand marks">{{ h.released|qty }}</td>
     <td class="num" title="{% if h.live %}hidden from the plan's stock{% else %}the hold ended — counts as ordinary stock{% endif %}">{{ h.remaining|qty }}</td>
-    <td class="num {% if h.expected_profit is not none and h.expected_profit > 0 %}good{% endif %}" title="{% if h.expected_profit is not none %}{{ h.expected_profit|isk }} ISK — {{ h.remaining|qty }} × ({{ h.net_unit|isk_unit }} net at today's Jita quote − {{ h.route_unit|isk_unit }} route cost){% elif not h.live %}the hold ended — its unsold units count as ordinary stock and carry no estimate (ruling c){% else %}no Jita quote cached{% endif %}">{% if h.expected_profit is not none %}{{ h.expected_profit|isk_short }}{% else %}—{% endif %}</td>
+    <td class="num {% if h.expected_profit is not none and h.expected_profit > 0 %}good{% endif %}" title="{% if h.expected_profit is not none %}{{ h.expected_profit|isk }} ISK — {{ h.remaining|qty }} × ({{ h.net_unit|isk_unit }} net at today's Jita quote − {{ h.route_unit|isk_unit }} route cost){% elif not h.live %}the hold ended — its unsold units count as ordinary stock and carry no estimate (ruling c){% else %}no Jita quote cached{% endif %}">{% if h.expected_profit is not none %}{{ h.expected_profit|isk4 }}{% else %}—{% endif %}</td>
     <td class="muted" title="{% if h.live %}a hold lives while its for-sale jobs run and for one full run after they deliver — the second Mark executed after delivery ends it{% else %}this hold has ended — its releases stay as history{% endif %}">{{ h.expiry_words }}</td>
   </tr>
   {% endfor %}

@@ -1,0 +1,409 @@
+{% extends "base.html" %}
+{% block title %}Net Worth{% endblock %}
+{% block content %}
+{# Net Worth (v1.32, schema 15): the whole account over time. Every figure
+   comes from networth.build_view — snapshots the ESI update recorded,
+   frozen at the Jita sell prices of that moment, summed over the owners
+   whose Count net worth is on. Abbreviated ISK carries the full figure on
+   hover (the Tooltip Ledger Rule). #}
+<div class="pagehead">
+  <h1>Net Worth</h1>
+  <span class="cap">Everything the counted characters and corporations own, at Jita sell
+    {%- if view and view.latest %} · recorded {{ view.latest.captured_at|age }} ago
+    · {{ view.owners_counted }} owner{{ '' if view.owners_counted == 1 else 's' }}
+    · {{ view.total_snapshots }} snapshot{{ '' if view.total_snapshots == 1 else 's' }}{% endif %}</span>
+  <div class="actions">
+    {% if view %}
+    {# The view: how far back the graph and the change figure reach. A
+       plain GET form — it submits itself on change, the button is for no
+       script — carrying the lines shown along. #}
+    <form method="get" action="{{ url_for('networth_tab') }}" id="window-form">
+      <label for="window-pick" class="muted small">Show</label>
+      <select id="window-pick" name="window" onchange="this.form.submit()">
+        {% for key, text in view.windows %}<option value="{{ key }}" {% if key == window %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}
+      </select>
+      {% if view.show_param %}<input type="hidden" name="show" value="{{ view.show_param }}">{% endif %}
+      <noscript><button class="mini">go</button></noscript>
+    </form>
+    {% endif %}
+    <form method="post" action="{{ url_for('esi_refresh') }}">
+      <input type="hidden" name="next" value="networth">
+      <input type="hidden" name="window" value="{{ window }}">
+      {% if view and view.show_param %}<input type="hidden" name="show" value="{{ view.show_param }}">{% endif %}
+      <button {% if not pool_size or not sde_build %}disabled
+        title="{% if not sde_build %}download the game data first — step 1 of setup{% else %}log in a character first — the ESI tab has the SSO button{% endif %}"{% endif %}>⟳ Update from ESI</button>
+    </form>
+  </div>
+</div>
+{% if not view %}
+<p class="muted">Download the game data first — step 1 of setup on the
+<a href="{{ url_for('dashboard') }}">dashboard</a>; the Net Worth tab names what you hold against it.</p>
+{% else %}
+<details class="muted" style="margin-bottom:.4rem">
+  <summary>How this is computed</summary>
+  <p style="margin:.3rem 0 0; max-width:80ch">Every ⟳ Update from ESI ends by
+  recording one snapshot of every character and corporation with <b>Count net
+  worth</b> on (<a href="{{ url_for('characters') }}">ESI tab</a>; independent
+  of the planning toggles). <b>Wallet</b> is ISK on hand. <b>Assets</b> is
+  every item wherever it sits — no tracked-system filter, fitted and deployed
+  items included. <b>Sell orders</b> are the units still listed,
+  <b>Buy orders</b> the ISK in escrow behind your bids, <b>Manufacturing</b>
+  the output of running manufacturing and reaction jobs, <b>Contracts</b> the
+  items inside outstanding item exchanges and auctions you issued, and
+  <b>Couriers</b> the collateral of couriers you issued (ESI lists no items
+  for a courier, so its collateral stands in for the goods) plus collateral
+  you posted on couriers you are hauling. Every item is valued at
+  <b>Jita 4-4's cheapest sell order</b> — sell orders too, not at their listed
+  price. A type Jita does not sell (capital hulls) takes
+  {{ settings.structure_market_label() }}'s cheapest sell; a type with a quote
+  on neither counts 0 and is listed below. A quote is kept for 7 days after
+  it was fetched, so a type whose last Jita order was bought out holds its
+  last known price for up to a week; after that the old quote no longer
+  counts and the type takes the structure's quote, or none.
+  <b>Unrefined</b> reaction products and <b>compressed</b> ore, moon ore, ice and gas
+  are valued at what they refine into — their outputs at Jita sell, at the
+  alchemy, ore and gas yields in Settings, ore less the reprocessing tax —
+  not at their own market price.
+  Blueprint copies count 0; skill points, implants and anything ESI does not
+  list are not counted. A snapshot is whole or not written: if a feed or the
+  price pull fails, that update records nothing rather than a partial sum.
+  Past points never move — they were frozen at that day's prices — and the
+  graph starts at the first update after this tab arrived: ESI has no
+  history to backfill. Switching an owner off removes it from the whole graph.</p>
+</details>
+
+{% if view.imported %}
+<p class="muted" style="margin:.2rem 0 .6rem">{{ view.imported }} point{{ '' if view.imported == 1 else 's' }} up to {{ view.imported_until[:10] }}
+  were imported from jEveAssets and keep <b>its</b> valuation (its own price settings, not Jita sell) — expect a step where Magoo's own snapshots begin.
+  Import again or remove them under <a href="{{ url_for('settings') }}#networth">Settings › Net Worth</a>.</p>
+{% elif view.import_prompt %}
+{# First use only: the first import, or "hide", ends the offer and the
+   import lives under Settings from then on (user request 2026-12-05). #}
+<div class="panel" id="jeve-offer">
+  <h2>Coming from jEveAssets? <span class="muted">— bring its net worth history along</span></h2>
+  <p class="muted" style="margin:.2rem 0 .6rem; max-width:80ch">Pick jEveAssets' <b>tracker.json</b> — it sits in the
+  <b>.jeveassets › data</b> folder inside your user folder unless you moved it. Magoo takes the history of the
+  characters and corporations logged in here (matched by name), up to its own first snapshot, at jEveAssets' own
+  valuation. You can remove it again, and this stays available under
+  <a href="{{ url_for('settings') }}#networth">Settings › Net Worth</a>.</p>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('networth_import_jeve') }}" class="addrow">
+    <input type="file" name="tracker" accept=".json,application/json" required aria-label="jEveAssets tracker.json">
+    <button>Import jEveAssets history</button>
+  </form>
+  <form method="post" action="{{ url_for('networth_import_jeve_hide') }}" style="margin-top:.4rem">
+    <input type="hidden" name="window" value="{{ window }}">
+    <button class="mini" title="stop offering this here — the import stays under Settings › Net Worth">hide this</button>
+  </form>
+</div>
+{% endif %}
+{% if not view.latest %}
+<p class="muted">{% if view.total_snapshots %}No snapshot in the last {{ view.window_label }} —
+<a href="{{ url_for('networth_tab', window='all') }}">show all</a>.{% elif not pool_size %}No snapshot yet — log a character in on the
+<a href="{{ url_for('characters') }}">ESI tab</a>, then ⟳ Update from ESI records the first one.{% else %}No snapshot yet — ⟳ Update from ESI records the first one. It reads every asset of every owner
+and one pull of Jita's whole sell book, so the update takes a little longer than before.{% endif %}</p>
+{% else %}
+{% set l = view.latest %}
+{% if view.notes %}
+<div class="panel alert-warn">
+  <h2><span class="badge fill warn">partial data</span> some holdings are not being read</h2>
+  <ul style="margin:.4rem 0 0">{% for n in view.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<div class="totals">
+  <div class="stat">
+    <span class="label">Net worth</span>
+    <span class="value" title="{{ l.total|isk }} ISK — every component below, counted owners, at the last snapshot">{{ l.total|isk4 }}</span>
+  </div>
+  <div class="stat">
+    <span class="label">Change since {{ l.since }}</span>
+    <span class="value {% if l.change is not none and l.change < 0 %}bad{% elif l.change %}good{% endif %}"
+          title="{% if l.change is not none %}{{ l.change|isk }} ISK — the last snapshot minus the first one in this window{% else %}one snapshot in this window — nothing to compare yet{% endif %}">
+      {%- if l.change is not none %}{{ '+' if l.change > 0 else '' }}{{ l.change|isk4 }}{% if l.change_pct is not none %}<span class="sub">{{ '%+.1f'|format(l.change_pct) }}%</span>{% endif %}{% else %}—{% endif %}</span>
+  </div>
+  {% for c in view.components %}
+  <div class="stat">
+    <span class="label">{{ c.label }}</span>
+    <span class="value" title="{{ c.value|isk }} ISK — {{ c.help }}">{{ c.value|isk4 }}</span>
+  </div>
+  {% endfor %}
+  {% if l.unpriced_types %}
+  <div class="stat">
+    <span class="label">&nbsp;</span>
+    <span class="tags"><span class="badge warn" title="item types held at the last snapshot with no sell order at Jita 4-4 or {{ settings.structure_market_label() }} seen in the last 7 days — valued 0, listed under Without a price">{{ l.unpriced_types }} type{{ '' if l.unpriced_types == 1 else 's' }} without a price</span></span>
+  </div>
+  {% endif %}
+</div>
+
+<div class="panel" style="margin-top:.8rem">
+  {# The legend is the line switch: each key is a real link (?show=, so it
+     works without script) that the script below takes over — it shows or
+     hides the line in place and keeps the address in step. #}
+  <ul class="legend keys" aria-label="lines shown">
+    {% set tl = view.total_line %}
+    <li><a href="{{ url_for('networth_tab', window=window, show=tl.toggle) }}" data-line="total" class="{{ '' if tl.shown else 'off' }}"
+           aria-pressed="{{ 'true' if tl.shown else 'false' }}"
+           title="the sum of every component — click to show or hide this line; hide it to read the smaller components at their own scale"><span class="swatch tone-accent"></span>Net worth<span class="fig">{{ l.total|isk4 }}</span></a></li>
+    {% for c in view.components %}
+    <li><a href="{{ url_for('networth_tab', window=window, show=c.toggle) }}" data-line="{{ c.key }}" class="{{ '' if c.shown else 'off' }}"
+           aria-pressed="{{ 'true' if c.shown else 'false' }}"
+           title="{{ c.help }} — click to show or hide this line; the scale follows what is shown"><span class="swatch tone-{{ c.tone }}"></span>{{ c.label }}<span class="fig">{{ c.value|isk4 }}</span></a></li>
+    {% endfor %}
+  </ul>
+  <p class="muted small" style="margin:0 0 .3rem">Net worth over time — one dot per ESI update{% if view.plot.imported %}, and per jEveAssets update before Magoo's own{% endif %} · times in UTC</p>
+  <div id="nw-plot" class="nwplot" role="img" aria-label="Net worth over time — the By owner table below carries the latest figures"></div>
+  <noscript><p class="muted">The graph needs JavaScript; the figures above and the tables below do not.</p></noscript>
+  <p class="muted small" style="margin:.3rem 0 0">
+    <button type="button" class="mini" id="zoom-in" title="zoom in on the middle of the view">＋ zoom in</button>
+    <button type="button" class="mini" id="zoom-out" title="zoom out" disabled>－ zoom out</button>
+    <button type="button" class="mini" id="zoom-reset" hidden>show all</button>
+    <span style="margin-left:.6rem">or hold <b>Ctrl</b> and scroll over the graph · drag to move along it · double-click to see it all again</span></p>
+</div>
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/uplot/uPlot.min.css') }}">
+<script src="{{ url_for('static', filename='vendor/uplot/uPlot.iife.min.js') }}"></script>
+<script type="application/json" id="nw-data">{{ view.plot|tojson }}</script>
+{# The graph (user ruling 2026-12-05: uPlot). The server sends the points
+   (networth.build_view → view.plot); this draws them with the page's
+   own tokens, and adds what uPlot leaves to plugins: wheel zoom about
+   the pointer, drag to pan, a readout of every shown line at the
+   pointer, and the legend keys as in-place line switches. The value
+   axis follows whatever is in view. #}
+<script>
+(function () {
+  const el = document.getElementById("nw-plot");
+  if (!el || !window.uPlot) return;
+  const D = JSON.parse(document.getElementById("nw-data").textContent);
+  const css = getComputedStyle(document.documentElement);
+  const tok = name => css.getPropertyValue(name).trim();
+  const TONE = { accent: "--accent", s1: "--series-1", s2: "--series-2", s3: "--series-3",
+                 s4: "--series-4", s5: "--series-5", s6: "--series-6", dim: "--dim" };
+  const FULL = D.t1 - D.t0, MIN_SPAN = Math.min(FULL, 6 * 3600);
+  const font = "11px " + (tok("--mono") || "monospace");
+
+  function isk(v) {                                   // web.isk_sig (the isk4 filter), client side
+    if (v == null) return "—";
+    const sign = v < 0 ? "−" : "";
+    let a = Math.abs(v);
+    if (a === 0) return "0";
+    a = Number(a.toPrecision(4));                     // four significant figures, rounded first
+    for (const [unit, div] of [["B", 1e9], ["M", 1e6], ["K", 1e3]]) {
+      if (a >= div) {
+        const n = a / div, dec = Math.max(0, 4 - String(Math.trunc(n + 1e-9)).length);
+        return sign + n.toLocaleString("en-US",
+          { minimumFractionDigits: dec, maximumFractionDigits: dec }) + unit;
+      }
+    }
+    return sign + Math.round(a).toLocaleString("en-US");
+  }
+  const when = ts => new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ");
+
+  // -- readout under the pointer ------------------------------------
+  const tip = document.createElement("div");
+  tip.className = "nwtip";
+  tip.hidden = true;
+  function readout(u) {
+    const i = u.cursor.idx;
+    if (i == null || u.cursor.left < 0) { tip.hidden = true; return; }
+    tip.textContent = "";
+    const head = document.createElement("div");
+    head.className = "when";
+    head.textContent = when(D.t[i]) + (i < D.imported ? " · jEveAssets" : "");
+    tip.appendChild(head);
+    D.lines.forEach(line => {
+      if (!line.shown) return;
+      const row = document.createElement("div"), sw = document.createElement("span"),
+            fig = document.createElement("span");
+      row.className = "row";
+      sw.className = "swatch tone-" + line.tone;
+      fig.className = "fig";
+      fig.textContent = isk(line.values[i]);
+      row.append(sw, line.label, fig);
+      tip.appendChild(row);
+    });
+    tip.hidden = false;
+    const box = u.over.getBoundingClientRect(), host = el.getBoundingClientRect();
+    const x = box.left - host.left + u.cursor.left, y = box.top - host.top + u.cursor.top;
+    const flip = x + tip.offsetWidth + 24 > host.width;
+    tip.style.left = (flip ? x - tip.offsetWidth - 14 : x + 14) + "px";
+    tip.style.top = Math.max(0, Math.min(y - 10, host.height - tip.offsetHeight)) + "px";
+  }
+
+  // -- zoom and pan ---------------------------------------------------
+  function view(u, min, max) {
+    let span = Math.max(MIN_SPAN, Math.min(FULL, max - min));
+    min = Math.max(D.t0, Math.min(min, D.t1 - span));
+    u.setScale("x", { min, max: min + span });
+  }
+  const reset = document.getElementById("zoom-reset");
+  const zoomOut = document.getElementById("zoom-out");
+  function navigation(u) {
+    const over = u.over;
+    // The plain wheel belongs to the page (user report 2026-12-05: zooming
+    // on every scroll fought with moving the page). Ctrl + wheel zooms —
+    // which is also what a trackpad pinch sends — and a sideways scroll
+    // moves along a zoomed view.
+    function zoom(factor, f) {
+      const { min, max } = u.scales.x, at = min + f * (max - min), span = (max - min) * factor;
+      view(u, at - f * span, at - f * span + span);
+    }
+    over.addEventListener("wheel", e => {
+      const { min, max } = u.scales.x, zoomed = max - min < FULL - 1;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const r = over.getBoundingClientRect();
+        zoom(e.deltaY < 0 ? 0.8 : 1.25, (e.clientX - r.left) / r.width);
+      } else if (zoomed && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        const shift = e.deltaX / over.getBoundingClientRect().width * (max - min);
+        view(u, min + shift, max + shift);
+      }
+    }, { passive: false });
+    document.getElementById("zoom-in").addEventListener("click", () => zoom(0.5, 0.5));
+    zoomOut.addEventListener("click", () => zoom(2, 0.5));
+    let drag = null;
+    over.addEventListener("mousedown", e => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, min: u.scales.x.min, max: u.scales.x.max };
+    });
+    window.addEventListener("mousemove", e => {
+      if (!drag) return;
+      const shift = (drag.x - e.clientX) / over.getBoundingClientRect().width * (drag.max - drag.min);
+      el.classList.add("panning");
+      view(u, drag.min + shift, drag.max + shift);
+    });
+    window.addEventListener("mouseup", () => { drag = null; el.classList.remove("panning"); });
+    const all = () => view(u, D.t0, D.t1);
+    over.addEventListener("dblclick", all);
+    reset.addEventListener("click", all);
+  }
+  function zoomState(u, key) {
+    if (key !== "x") return;
+    const zoomed = u.scales.x.max - u.scales.x.min < FULL - 1;
+    reset.hidden = !zoomed;
+    zoomOut.disabled = !zoomed;
+    el.classList.toggle("zoomed", zoomed);
+  }
+
+  // The value axis hugs what is in view (shown lines, visible stretch)
+  // with a tenth of headroom either side — never below zero for holdings
+  // that are all positive — so a zoom or a hidden line opens the scale up.
+  function fit(_u, min, max) {
+    if (min == null || max == null) return [0, 1];
+    const pad = ((max - min) || Math.abs(max) || 1) * 0.1;
+    return [min >= 0 ? Math.max(0, min - pad) : min - pad, max + pad];
+  }
+  const dot = D.t.length > 120 ? 3 : D.t.length > 40 ? 4 : 6;
+  const axis = { stroke: tok("--dim"), font, grid: { stroke: tok("--line"), width: 1 },
+                 ticks: { stroke: tok("--line"), width: 1 } };
+  const u = new uPlot({
+    width: Math.max(320, el.clientWidth),
+    height: 340,
+    tzDate: ts => uPlot.tzDate(new Date(ts * 1e3), "Etc/UTC"),
+    legend: { show: false },
+    cursor: { drag: { x: false, y: false }, bind: { dblclick: () => null },
+              points: { size: dot + 4 } },
+    scales: { x: { time: true, auto: false, min: D.t0, max: D.t1 }, y: { range: fit } },
+    axes: [axis, Object.assign({ size: 84, values: (_u, vals) => vals.map(isk) }, axis)],
+    series: [{}].concat(D.lines.map(line => {
+      const colour = tok(TONE[line.tone]);
+      return { label: line.label, show: line.shown, stroke: colour,
+               width: line.key === "total" ? 2.5 : 1.5,
+               points: { show: true, size: dot, fill: colour, stroke: colour } };
+    })),
+    hooks: { ready: [navigation], setCursor: [readout], setScale: [zoomState] },
+  }, [D.t].concat(D.lines.map(line => line.values)), el);
+  el.appendChild(tip);
+  new ResizeObserver(() => u.setSize({ width: Math.max(320, el.clientWidth), height: 340 })).observe(el);
+  el.addEventListener("mouseleave", () => { tip.hidden = true; });
+
+  // -- the legend keys switch lines in place --------------------------
+  function address() {
+    const shown = D.lines.filter(line => line.shown).map(line => line.key);
+    const value = shown.length === D.lines.length ? null : (shown.join(",") || "none");
+    const here = new URL(location.href);
+    value === null ? here.searchParams.delete("show") : here.searchParams.set("show", value);
+    history.replaceState(null, "", here);
+    // the view drop-down and the ESI update both carry it along
+    [document.getElementById("window-form"),
+     (document.querySelector('form input[name="next"][value="networth"]') || {}).form].forEach(form => {
+      if (!form) return;
+      let field = form.querySelector('input[name="show"]');
+      if (value === null) { if (field) field.remove(); return; }
+      if (!field) {
+        field = document.createElement("input");
+        field.type = "hidden"; field.name = "show";
+        form.appendChild(field);
+      }
+      field.value = value;
+    });
+  }
+  document.querySelectorAll(".legend.keys a[data-line]").forEach(key => {
+    key.addEventListener("click", e => {
+      e.preventDefault();
+      const index = D.lines.findIndex(line => line.key === key.dataset.line);
+      const line = D.lines[index];
+      line.shown = !line.shown;
+      u.setSeries(index + 1, { show: line.shown });
+      key.classList.toggle("off", !line.shown);
+      key.setAttribute("aria-pressed", String(line.shown));
+      address();
+    });
+  });
+  window.magooNetWorthPlot = u;                       // for the console and the tests' browser check
+})();
+</script>
+
+<h2>By owner <span class="muted">— the last snapshot</span></h2>
+{% if view.owners %}
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Owner</th>{% for c in view.components %}<th class="num" title="{{ c.help }}">{{ c.label }}</th>{% endfor %}<th class="num">Total</th></tr></thead>
+  {% for o in view.owners %}
+  <tr>
+    <td>{{ o.name }} <span class="muted">{{ o.kind }}</span></td>
+    {% for c in view.components %}{% set v = o['values'].get(c.key) %}<td class="num" {% if v %}title="{{ v|isk }} ISK"{% endif %}>{{ v|isk4 if v else '—' }}</td>{% endfor %}
+    <td class="num" title="{{ o.total|isk }} ISK">{{ o.total|isk4 }}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% else %}<p class="muted">No counted owner held anything at the last snapshot — the
+<a href="{{ url_for('characters') }}">ESI tab</a> has the Count net worth toggles.</p>{% endif %}
+
+<h2>Largest holdings <span class="muted">— the last snapshot, top {{ view.top|length }} of {{ view.holding_types }} item types{% if view.structure_priced %} · {{ view.structure_priced }} priced at {{ settings.structure_market_label() }}{% endif %}</span></h2>
+{% if view.top %}
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Item</th><th>Held as</th><th class="num">Units</th><th class="num">Price</th><th class="num">Value</th></tr></thead>
+  {% for e in view.top %}
+  <tr>
+    <td>{{ e.name }}</td>
+    <td class="muted">{{ e.where|join(' · ') }}</td>
+    <td class="num">{{ e.quantity|qty }}</td>
+    <td class="num" title="{{ e.price|isk_unit }} ISK — {{ 'Jita 4-4 cheapest sell' if e.source == 'jita' else 'what one unit refines into at your Settings yields, at Jita sell' if e.source == 'refined' else settings.structure_market_label() ~ ' cheapest sell (Jita has none)' }}">{{ e.price|isk4 if e.price >= 1000 else e.price|isk_unit }}{% if e.source == 'structure' %} <span class="badge" title="Jita 4-4 has no sell order for this type — priced at {{ settings.structure_market_label() }}'s cheapest sell">{{ settings.structure_market_label() }}</span>{% elif e.source == 'refined' %} <span class="badge" title="an unrefined or compressed item is valued at what it refines into — its outputs at Jita sell, at the alchemy / ore / gas yields in Settings (ore less the reprocessing tax) — not at its own market price">refined</span>{% endif %}</td>
+    <td class="num" title="{{ e.value|isk }} ISK">{{ e.value|isk4 }}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% else %}<p class="muted">No priced item held at the last snapshot.</p>{% endif %}
+
+{% if view.unpriced %}
+<details style="margin-top:1rem">
+  <summary>Without a price <span class="muted">— {{ view.unpriced|length }} item type{{ '' if view.unpriced|length == 1 else 's' }} valued 0</span></summary>
+  <p class="muted" style="max-width:80ch">No sell order at Jita 4-4 or {{ settings.structure_market_label() }} has been seen for these in the
+  last 7 days (an older quote no longer counts). They start counting on the
+  first update that finds one.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Item</th><th>Held as</th><th class="num">Units</th></tr></thead>
+    {% for e in view.unpriced %}
+    <tr><td>{{ e.name }}</td><td class="muted">{{ e.where|join(' · ') }}</td><td class="num">{{ e.quantity|qty }}</td></tr>
+    {% endfor %}
+  </table>
+  </div>
+</details>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

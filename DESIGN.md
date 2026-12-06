@@ -542,6 +542,14 @@ sign, `tone-dim` for the secondary series. Fills sit on rects and circles,
 strokes on paths; the grid and the zero line are hairlines; tick text is
 11px mono. Values live only in native `<title>` tooltips; nothing animates.
 An empty chart is the dim sentence "No sales in this window." with no SVG.
+The Net Worth graph (v1.32) is the one exception to all of this (user
+ruling 2026-12-05): it is drawn by **uPlot**, vendored under
+`static/vendor/uplot`, on a full-width panel — because it has to zoom, pan
+and read out every line under the pointer. It still takes every colour and
+font from the token sheet (handed over by the page's script), draws the
+total at 2.5px and the components at 1.5px with a dot per reading, and
+keeps its legend outside the canvas: a row of bordered show / hide keys
+carrying each series' latest figure (an outlined swatch = hidden).
 
 ### Notes Panel (v1.27.0)
 The Ledger's degrade panel: `.panel.alert-warn` whose h2 leads with the fill
@@ -709,6 +717,17 @@ measure, Profit Green and Alert Red mark a value by its sign, Slate Dim the
 secondary series — and never Caution Amber, which stays a caution and is
 not a data hue.
 
+**The Series-Hue Rule (v1.32).** A chart whose lines are *identities*
+rather than states — the Net Worth graph's components — draws them from
+the six `--series-1..6` tokens (blue `#338ced`, orange `#e76624`, violet
+`#9887ef`, ochre `#d28e05`, magenta `#e24d8b`, green `#0aac23`) in that
+fixed order, after Signal Teal for the total and before Slate Dim for the
+least of them. A series keeps its hue whatever else is shown; a seventh
+identity folds into Slate Dim, never a generated hue. They were validated
+as a set on Deep Panel (lightness band, chroma, colour-vision separation,
+3:1 contrast) and mean nothing: never use one for a state, a badge or
+chrome, and never let the good / bad tokens stand in for a series.
+
 ## Do's and Don'ts
 
 ### Do:
@@ -728,7 +747,8 @@ not a data hue.
 - **Do** build with native elements — `<details>`, `<dialog>`, forms — and
   keep JS to small vanilla helpers.
 - **Do** draw charts from tokens only, via classes — fills on shapes,
-  strokes on paths, values in `<title>` — never a chart library.
+  strokes on paths, values in `<title>` — never a chart library, the
+  Net Worth graph's vendored uPlot aside (it must zoom and pan).
 
 ### Don't:
 - **Don't** introduce color or font via inline styles — inline styles are

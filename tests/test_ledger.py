@@ -1368,7 +1368,11 @@ def test_window_calendar_aligned_and_buckets_agree(conn, ref, monkeypatch):
     seed_tx(conn, 1, date="2026-09-07T11:55:00Z")   # 5 minutes ago → last bucket
     seed_tx(conn, 2, date="2026-08-09T00:00:01Z")   # first second of the 30-day window
     seed_tx(conn, 3, date="2026-08-08T23:59:59Z")   # just outside
-    for key, days, buckets in (("7", 7, 7), ("30", 30, 30), ("90", 90, 13)):
+    # 2026-12-05: the views are 1 day / 7 days / 30 days / 1 year / All;
+    # 90 is no longer offered but a bookmarked link keeps its meaning.
+    # review 2026-12-05: 1 day is the last 24 hours, which touch two UTC
+    # dates (NOW is 12:00) — two daily buckets; the others are unchanged.
+    for key, days, buckets in (("1", 1, 2), ("7", 7, 7), ("30", 30, 30), ("90", 90, 13), ("365", 365, 13)):
         v = view(conn, ref, key)
         assert v["window"].days == days and v["charts"][0].buckets == buckets
     v = view(conn, ref, "30")
@@ -1378,7 +1382,18 @@ def test_window_calendar_aligned_and_buckets_agree(conn, ref, monkeypatch):
     stacked = [s for s in units.series if s.kind == "stack"][0]
     assert stacked.bars[0].label.startswith("2026-08-09")
     assert v["charts"][0].series[0].bars[-1].label.startswith("2026-09-07")
-    assert view(conn, ref, "bogus")["window"].days == 30
+    # 1 year is the default (user ruling 2026-12-06): an unknown or
+    # missing view is the last year; All is asked for by name
+    for other in ("bogus", "14", None, ""):
+        assert view(conn, ref, other)["window"].key == "365"
+    assert view(conn, ref, "all")["window"].key == "all"
+    assert [view(conn, ref, k)["window"].label for k in ("1", "7", "365", "all")] == [
+        "last 24 hours", "last 7 days", "last year", "all time"]
+    assert view(conn, ref, "1")["window"].since.isoformat() == "2026-09-06"
+    assert view(conn, ref, "1")["window"].since_ts == "2026-09-06T12:00:00Z"
+    assert {s.ref_id for s in view(conn, ref, "1")["sales"]} == {1}
+    assert view(conn, ref, "7")["windows"] == (
+        ("1", "1 day"), ("7", "7 days"), ("30", "30 days"), ("365", "1 year"), ("all", "All"))
     assert view(conn, ref, "all")["window"].days is None
     assert {s.ref_id for s in view(conn, ref, "all")["sales"]} == {1, 2, 3}
 

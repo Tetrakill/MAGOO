@@ -149,6 +149,16 @@ _INSTALLED = store.JOB_STATUSES_INSTALLED
 _DELIVERED = "delivered"
 
 
+def _composite_units(unrefined_units, composite_qty, yield_) -> int:
+    """Unrefined units as the composite they reprocess into, floored with
+    engine._floor's guard (review 2026-12-05): the yield is a short
+    decimal whose product lands an ulp below an exact integer
+    (100 x 36 x 0.5225 = 1880.99...), and a raw floor or int() hid one
+    unit fewer than the plan credited. Its own copy, not an import:
+    engine imports this module."""
+    return math.floor(round(unrefined_units * composite_qty * yield_, 9))
+
+
 def _dt(value) -> datetime | None:
     return store._utc_datetime(value)
 
@@ -290,7 +300,7 @@ def _derive(
     if anchor is None and hold.baseline_units is not None:
         hold.frozen = hold.installed_units > int(hold.baseline_units)
     hold.for_sale_unrefined = sum(u for u, _ in sale_jobs)
-    hold.for_sale_qty = math.floor(hold.for_sale_unrefined * route.composite_qty * hold.yield_)
+    hold.for_sale_qty = _composite_units(hold.for_sale_unrefined, route.composite_qty, hold.yield_)
     delivered_dates: list[datetime] = []
     ends: list[datetime] = []
     slack = timedelta(hours=1)
@@ -319,7 +329,7 @@ def _derive(
             when = _dt(job["completed_date"]) or end or _dt(job["start_date"])
             if when is not None:
                 delivered_dates.append(when)
-    hold.delivered_qty = math.floor(hold.delivered_units * route.composite_qty * hold.yield_)
+    hold.delivered_qty = _composite_units(hold.delivered_units, route.composite_qty, hold.yield_)
     if delivered_dates:
         hold.first_delivered = min(delivered_dates)
         if not hold.in_flight:
@@ -446,8 +456,11 @@ def write_plan_holds(conn: sqlite3.Connection, ref, settings, index_run_id: int,
     install of the previous run, savings jobs already running), one started
     after it belongs to this plan — and FREEZES the row, since the plan the
     user installed from is the last one written before those installs
-    appeared (which holds inside one ESI update too: the pull writes the
-    jobs, then the re-plan runs). Until then the row follows the plan
+    appeared. Installs only become visible through a pull, and an ESI
+    update never re-plans (user ruling 2026-12-04; review 2026-12-05), so
+    an update alone never rewrites the row: it freezes at the first
+    ▶ Re-plan after a pull shows the installs, which finds a job started
+    after the anchor and skips it. Until then the row follows the plan
     (proposal, savings share, yield; the route cost per ruling (f) — a plan
     that priced an input at a fill stamps it, a later plan that buys
     nothing of the route keeps it). Rows are never deleted: a composite the
@@ -510,7 +523,7 @@ def write_plan_holds(conn: sqlite3.Connection, ref, settings, index_run_id: int,
                 item.jobs_allocated, item.alchemy_profit_jobs,
                 item.max_runs_per_job, item.portion_size, item.install_runs,
             )
-            proposal = int(sale_units * route.composite_qty * yield_)
+            proposal = _composite_units(sale_units, route.composite_qty, yield_)
             cost = item.alchemy_route_unit_cost
             from_fills = bool(getattr(item, "alchemy_cost_from_fills", False))
         row = existing.get(composite)

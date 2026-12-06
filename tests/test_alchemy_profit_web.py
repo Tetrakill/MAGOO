@@ -42,10 +42,10 @@ def _indexes(conn, table) -> dict:
 
 
 def test_schema_14_tables_columns_and_defaults(conn):
-    """The one place the schema number is pinned: 14 is the unreleased
-    stamp the blacklist (2026-10-30) and the hold anchors (2026-10-31)
-    ship under; every other test compares against store.SCHEMA_VERSION."""
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION == 14
+    """14 is the stamp the blacklist (2026-10-30) and the hold anchors
+    (2026-10-31) shipped under; the number itself is pinned once, by
+    test_networth's schema test (15 since the Net Worth tab)."""
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION >= 14
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"alchemy_blacklist", "alchemy_hold", "alchemy_hold_release"} <= tables
     assert {

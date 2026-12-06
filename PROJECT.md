@@ -111,10 +111,16 @@ anywhere, iterates quickly, and owns its own data pipeline.
 5. **Index run output** — Each run produces a concrete action list: what to
    buy, and which jobs to install (blueprint, run count, job count), sized to
    close the gap between current stock and target. **One run per buying
-   cycle, kept live** (v1.29 revision 6, user ruling 2026-09-28): the
+   cycle, re-planned in place** (v1.29 revision 6, user ruling
+   2026-09-28; **planning decoupled from the ESI update by the user's
+   ruling of 2026-12-04** — "decouple the index run update from the ESI
+   update. Make it a separate button on the index run page"): the
    *open run* (`buying.collecting_run_id` — the newest run, while it is
-   not executed) is re-planned IN PLACE on every ⟳ Update from ESI and by
-   ▶ Plan index run — same `index_run_id` and `run_number`,
+   not executed) is re-planned IN PLACE by ▶ Re-plan run N — on the
+   Index Runs list, the open run's Industry Jobs and Buy tabs, and the
+   dashboard (`POST /run`; no network, it reads the stored snapshot and
+   prices) — and **never by ⟳ Update from ESI**, whose flash names the
+   open run as not re-planned. Same `index_run_id` and `run_number`,
    `planned_start` moved to the fetched_at of the ESI snapshot the plan
    read (costing's pre-plan cut — a ▶ Plan from a stored snapshot hours
    old never saw the purchases made since; review 2026-09-28), its
@@ -124,12 +130,10 @@ anywhere, iterates quickly, and owns its own data pipeline.
    same way — the snapshot's fetched_at, never later than now; pre-release
    review 2026-09-30); an executed run is never re-planned
    (Reopen makes the newest executed run the open run again, and the next
-   ESI update re-plans it). The ESI update's automatic re-plan is skipped,
-   with a flash note, when there is no open run, when the snapshot step
-   did not succeed in that request, or when there is nothing to plan
-   from. **No stop rule** (v1.29 revision 7, user ruling 2026-09-29 —
-   "the real fix", replacing revision 6's B1 default): every ESI update
-   re-plans the open run, the cycle's final jobs installing or not,
+   ▶ Re-plan re-plans it). **No stop rule** (v1.29 revision 7, user
+   ruling 2026-09-29 — "the real fix", replacing revision 6's B1
+   default): a re-plan is always allowed, the cycle's final jobs
+   installing or not,
    because final jobs started inside the current buying cycle are this
    cycle's wave and the plan sizes only the rest. The cycle opens at the
    cut `web._cycle_cut` takes from `buying.buying_windows` — the open
@@ -154,9 +158,11 @@ anywhere, iterates quickly, and owns its own data pipeline.
    jobs to run now (the Buy-tab side of §11 "Busy lines after the
    installs"); the executed run's Profit tab counts only what ESI shows
    installed. While a live plan is older than the newest
-   ESI update (its re-plan was skipped or failed) the Buy tab says the
-   plan nets nothing since then instead of "already off Remaining", and
-   drops the `in transit?` cue.
+   ESI update — the ordinary state between an update and the next
+   ▶ Re-plan since 2026-12-04 (`web._stale_since`) — the Index Runs
+   list, the Industry Jobs caption and the Buy tab say the plan counts
+   nothing pulled since then (the Buy tab instead of "already off
+   Remaining", and it drops the `in transit?` cue).
 
 6. **Job slot constraints** — Plans respect real capacity: the user-entered
    manufacturing and reaction slot pools, taken as they are (v1.29
@@ -360,9 +366,9 @@ anywhere, iterates quickly, and owns its own data pipeline.
 18. **Ledger (v1.27.0, 2026-09-07)** — what the pipeline finals actually
     sold for. Every "⟳ Update from ESI" runs a second, independently
     guarded step after the snapshot (and, since the same day's user
-    request, the price refresh as a third, and since v1.29 the re-plan of
-    the open run in place as a fourth (revision 6, feature 5) and purchase
-    matching for the Buy tab as a fifth — one button keeps the quotes,
+    request, the price refresh as a third, and since v1.29 purchase
+    matching for the Buy tab — the re-plan of the open run that revision
+    6 put between them left the update on 2026-12-04 (feature 5) — one button keeps the quotes,
     undercut verdicts and contract splits current; the Planning tab's
     profit view keeps a prices-only button, the dashboard does not —
     user ruling 2026-09-11): for each character and corporation
@@ -372,7 +378,15 @@ anywhere, iterates quickly, and owns its own data pipeline.
     items are read and persisted under their global ESI ids — every type,
     sell side only, never deleted — so history outlives ESI's windows.
     The **Ledger** tab reads them for the finals of every pipeline (active
-    or not) over a calendar-aligned UTC window (7 / 30 / 90 days / all):
+    or not) over a calendar-aligned UTC window (a *Show* drop-down since
+    2026-12-05, the Net Worth tab's: 1 day / 7 days / 30 days / 1 year /
+    All, 1 year the default since the user's ruling of 2026-12-06 — it
+    was All; a bookmarked 90 still works) — except
+    **1 day, which is the last 24 hours to the second** (review
+    2026-12-05, as on the Net Worth tab; day-aligned it was "since
+    midnight UTC", one hour of sales at 01:00 UTC), its charts drawn as
+    one bar per UTC date the 24 hours touch (normally two, said in the
+    chart caption):
     **wallet transactions are the units-sold truth** (order history only
     explains outcomes — filled / partial / expired / cancelled — and is
     never summed; no fallback when a wallet feed is degraded); a finished,
@@ -532,10 +546,11 @@ anywhere, iterates quickly, and owns its own data pipeline.
     wallet BUY transactions and the item exchanges the pool ACCEPTED
     (`buy_transaction`, `buy_contract` / `buy_contract_item`, §6), and
     `buying.assign_purchases` derives each run's `run_purchase` lines from
-    them. It runs as the fifth and last step of ⟳ Update from ESI (after
-    the price step, so contract reference prices come from this refresh,
-    and after the re-plan of the open run, so conversions and contract k
-    see the fresh plan; also when ESI is down — it reads only local rows);
+    them. It runs as a step of ⟳ Update from ESI (after
+    the price step, so contract reference prices come from this refresh;
+    since 2026-12-04 the update does not re-plan, so conversions and
+    contract k read the open run's plan as it stands until ▶ Re-plan,
+    which matches again; also when ESI is down — it reads only local rows);
     after every action that
     moves a buying window or changes whose buys count — planning a run
     (a new run takes the lines of the cycle it opens; a re-plan in place
@@ -666,10 +681,11 @@ anywhere, iterates quickly, and owns its own data pipeline.
     also gave items, or price − reward ≤ 0), a contract with **no
     reference price** for any received item, an owner with Count buys off.
     **The page** (R8; columns and figures as ruled in revision 6, user
-    rulings 2026-09-28). The open run is kept live (feature 5), so the
+    rulings 2026-09-28). The open run is re-planned in place (feature 5), so the
     page **subtracts nothing from the plan**: what was bought and reached
-    a tracked system is on hand at the next ESI update, and the re-plan
-    that update runs has netted it already. The **header strip** reads
+    a tracked system is on hand at the next ESI update, and the next
+    ▶ Re-plan nets it (until then the page says the plan is behind that
+    update — user ruling 2026-12-04). The **header strip** reads
     **Required · On Hand · Remaining · Purchased**: Required, On Hand and
     Remaining as ISK at the plan's own landed ladder price (On Hand capped
     at each row's Required, its title giving the units on hand beyond it,
@@ -865,6 +881,165 @@ anywhere, iterates quickly, and owns its own data pipeline.
     price already landed) is used by exactly one kind of ESI line since
     revision 4: the raws refined from an unplanned ore.
 
+21. **Net Worth (schema 15, user request and rulings 2026-12-03)** — what
+    the WHOLE account is worth over time, like jEveAssets' tracker: a
+    Net Worth tab with one total line and a line per component —
+    **Wallet**, **Assets**, **Sell orders**, **Buy orders** (escrow),
+    **Manufacturing**, **Contracts**, **Couriers**.
+    - **Whole account** (ruling): every authed character and every
+      corporation a pool character belongs to, with every asset wherever
+      it sits — no tracked-system filter, fitted and deployed items
+      included, none of the planning toggles applied. Each owner has its
+      own **Count net worth** toggle on the ESI tab (ruling; default
+      on). Off skips that owner's capture pulls, and — because values
+      are stored per owner — also leaves its stored history out of the
+      graph (`networth.counted_owners`, read time), so a toggle never
+      draws a cliff; switching it back on brings the history back.
+      Each snapshot taken while an owner is off carries that owner's
+      value rows forward from the latest snapshot that has any
+      (`networth._carry_uncounted`, review 2026-12-05; only while its
+      row still exists with the toggle off): hidden by the read-time
+      filter while it is off, and once it is back on the stretch it
+      was off reads FLAT at its last recorded figures — not a dip of
+      its whole worth — until the next update values it afresh. The
+      holdings tables are the latest capture's and list a
+      switched-back owner again from that next update.
+    - **Jita sell for everything** (ruling; never CCP's average price):
+      every item is valued at Jita 4-4's cheapest sell order, from ONE
+      paged pull of The Forge's sell book per capture
+      (`networth.fetch_jita_sells`; the planner's per-type pull would be
+      a request per held type). Sell orders are valued the same way, not
+      at their listed price. A type Jita does not sell — capital hulls
+      cannot enter high-sec — takes the configured structure market's
+      cheapest sell (the plan's cached structure rows first, then a
+      best-effort book pull for the rest); a type quoted on neither
+      counts 0 and is listed under *Without a price*. The fallback is a
+      user ruling (2026-12-04, "Keep the fallback") — strict Jita-only
+      would value every capital hull at 0. A quote is kept for **7 days**
+      after it was fetched (`networth.PRICE_MAX_AGE`; `market_price`
+      sources `jita_sell` / `nw_structure`, never overwritten with "no
+      order"), so a type whose last Jita order was bought out holds its
+      last known price instead of dipping the graph for a day — and no
+      longer than a week (review 2026-12-05: unbounded, a type listed
+      once at Jita 4-4, even at an absurd price, kept that price for
+      good and never reached the structure fallback). The order per
+      type: this pull's Jita quote, else a stored Jita quote within the
+      age → the structure's (the plan's cached row or this update's
+      pull, else a stored one), each within the same age measured from
+      its own fetch time (a plan row copied into `nw_structure` keeps
+      the plan's `fetched_at`) → unpriced (valued 0, listed, counted in
+      `unpriced_types`). A stored row whose `fetched_at` does not parse
+      counts as expired.
+    - **Unrefined and compressed items at their refined value** (user
+      ruling 2026-12-05): an unrefined reaction product (alchemy) is
+      worth its composite plus recovered inputs at
+      `alchemy_reprocess_yield`; a compressed ore / moon ore / ice at
+      its outputs × `compressed_ore_yield` × (1 − `compressed_reprocess_tax`);
+      a compressed gas at its outputs × `compressed_gas_yield`
+      (untaxed) — outputs at their own Jita sell, per unit and
+      fractional (`networth.refine_recipes` / `apply_refined_values`),
+      in every item component (assets, sell orders, running jobs,
+      contracts). The outputs are priced in the same Jita pull; a type
+      with ANY output unquoted keeps its own market quote, or stays
+      unpriced (review 2026-12-05 — a sum over the quoted outputs
+      alone was a partial value badged *refined*); a
+      yield of 0 leaves it at market. `price_source = 'refined'`, badged
+      on the holdings table. Deducting the tax and including ice are
+      Claude's reading of "refined value", not spelled out by the user.
+    - **Components.** Wallet: character wallets and every corp division.
+      Assets: every asset; blueprint copies count 0. Sell orders: units
+      remaining. Buy orders: ESI's `escrow`. Manufacturing: output units
+      (runs × portion) of active / paused / ready manufacturing and
+      reaction jobs, the corp feed claiming its jobs first; lab jobs
+      nothing (the blueprint is still an asset). Contracts: the included
+      items of OUTSTANDING item exchanges and auctions the owner issued
+      (the Ledger's stored items where it has them). Couriers:
+      collateral — of a courier the owner issued, outstanding or in
+      transit (ESI lists no items for a courier, so its collateral
+      stands in for the goods), plus collateral the owner posted on a
+      courier it accepted and is hauling; a courier between two counted
+      owners counts on both sides, correctly (goods on one, locked ISK
+      on the other). Skill points and implants are not counted.
+    - **One snapshot per ESI update, whole or not at all.** The capture
+      is the update's seventh step, after purchase matching
+      (`web._capture_net_worth`), reusing the asset, job and wallet
+      payloads `refresh_state` just pulled (`esi.raw_capture`) and —
+      review 2026-12-05 — the OPEN orders and contracts listings the
+      Ledger's sales pull just read: one `raw_capture` block spans both
+      steps, and the pull files each listing its fetcher returned whole
+      (`ledger._file_listing`: ESI's own rows, under `char_orders` /
+      `char_contracts` / `corp_orders` / `corp_contracts`, plus
+      `corp_contracts_via`, the member that answered and the login the
+      capture asks for a listed contract's items). A listing the pull did
+      not get whole — rate budget spent, a 429, ESI down, no role — is
+      not filed, and neither is anything for an owner the Ledger does
+      not read (Count sales off: no orders; Count sales and Count buys
+      both off: no contracts); the capture fetches those itself, with
+      the same no-retry rule, so a 429 there still fails the capture
+      (never a gap). A reused listing is as old as the sales step — the
+      price refresh sits between it and the capture. A feed
+      that fails for any reason but a 403, or a failed Jita pull, writes
+      NO snapshot — a point on the graph is never a partial sum — and
+      the flash says so. A 403 (no role, missing scope) is steady state:
+      the feed is recorded as a gap on the snapshot and the page's
+      *partial data* panel names it — a listed contract whose ITEMS
+      call is refused is its own gap (`contract_items`, review
+      2026-12-05; the contract's goods are left out). No capture runs unless the snapshot
+      pull itself succeeded.
+    - **The page.** A *Show* drop-down in the page head (user ruling
+      2026-12-05, replacing the tabs): the last **1 day / 7 days / 30
+      days / 1 year**, rolling to now, or **All** — **1 year** is the default (user ruling
+      2026-12-06; it was All); **one dot per ESI update** (user ruling
+      2026-12-05; imported jEveAssets updates too), placed by its own
+      timestamp on a time axis spanning the view, the lines joining the
+      dots — nothing is bucketed or dropped. The graph is drawn in
+      the page by **uPlot** (user ruling 2026-12-05; v1.6.32, MIT,
+      vendored under `magoo/static/vendor/uplot` and shipped through the
+      PyInstaller spec's `datas` — the app works offline): the server
+      sends the points as JSON (`view.plot`), and the page's script adds
+      zoom (＋ / － buttons, or Ctrl + wheel about the pointer — the
+      plain wheel is left to the page, user report 2026-12-05), drag to
+      pan, double-click / *show all* to reset, a readout of every shown line at the pointer, and
+      the legend keys as in-place line switches that keep `?show=` in
+      the address. The value axis fits whatever is in view. Abbreviated ISK on
+      this tab and on the Ledger is shown at **four significant
+      figures** (user ruling 2026-12-05; `web.isk_sig`, the `isk4`
+      filter — 2,071B / 775.4B / 5.800B), the full figure on hover as
+      before; the other tabs keep `isk_short`. Without
+      script the page shows its figures and tables but no graph. Every line, the total included, is a show / hide link
+      (`?show=`) and the scale follows what is shown. Below: the totals
+      strip (net worth, change over the window, each component), the
+      last snapshot by owner, its 25 largest holdings and the unpriced
+      list. Past points are frozen at their day's prices; ESI has no
+      history to backfill.
+    - **jEveAssets history import** (user request 2026-12-04; "only the
+      three"; 2026-12-05: a picked file, offered on first use): the
+      user picks jEveAssets' `tracker.json` in a file chooser — an
+      upload, so nothing is assumed about where jEveAssets keeps it —
+      and Magoo writes one snapshot
+      per jEveAssets update (`net_worth_snapshot.source = 'jeveassets'`)
+      for the owners Magoo knows BY NAME — pool characters and recorded
+      corporations; every other owner in the file is ignored. Mapping:
+      walletbalance → Wallet, assets → Assets, sellorders → Sell orders,
+      escrows → Buy orders, manufacturing → Manufacturing, contractvalue
+      → Contracts, contractcollateral → Couriers; escrowstocover,
+      implants and skillpoints are left out. An owner an update skipped
+      is carried at its previous point; only points older than Magoo's
+      own first capture are taken; a re-import replaces the imported
+      rows and *remove* deletes them. A file that yields no snapshot
+      (no known owner, or no point older than Magoo's first capture)
+      is reported as not imported and leaves an earlier import
+      untouched; a point with a date no calendar holds, a date before
+      2003, or a non-finite value is skipped; the upload is capped at
+      64 MB (review 2026-12-05). The Net Worth tab carries the
+      import panel on first use only (`settings.networth_import_prompt`,
+      cleared by the first successful import or by *hide this*); from
+      then on import and remove live under Settings › Net Worth, and
+      the tab only notes what was imported. Imported points keep jEveAssets'
+      valuation (its own price settings — the user's were Fuzzwork, The
+      Forge region, midpoint of buy and sell), so a step where Magoo's
+      Jita-sell snapshots begin is expected and the page says so.
+
 ---
 
 ## 3. Architecture
@@ -905,6 +1080,10 @@ magoo/
                           derived run_purchase lines (never imported by
                           ledger.py)
     charts.py             pure SVG chart geometry for the Ledger (v1.27.0)
+    networth.py           Net Worth (schema 15): the whole-account
+                          capture after each ESI update (gather, Jita
+                          sell pricing, all-or-nothing snapshot) + the
+                          Net Worth tab's read side
     market.py             price snapshots: regional hub quotes, the
                           structure market's best prices + sell ladders,
                           the per-type buy quote (v1.10) and the hub's
@@ -914,6 +1093,7 @@ magoo/
     store.py              schema creation and state persistence
     web.py                Flask routes
     templates/            Jinja2 views
+    static/vendor/uplot/  uPlot (MIT), the Net Worth graph's chart library
   run.py                  entry point
 ```
 
@@ -1547,6 +1727,7 @@ when every member has left the pool.
 | `asset_rows` / `job_rows` | Rows returned at the last refresh (pull diagnostics) |
 | `refreshed_at` | |
 | `count_sales` | v1.27.0: pull this corporation's sell orders, wallet sales (7 divisions) and issued contracts for the Ledger and count them (default 1; read-time too). Its sales provenance lives in `sales_pull`, not here |
+| `count_net_worth` | Schema 15 (2026-12-03): count this corporation on the Net Worth tab (default 1) — independent of every toggle above; off skips its capture pulls and, at read time, leaves its stored history out of the graph; snapshots taken while it is off carry its last stored value rows forward (hidden while off, flat once back on). The same column, with the same meaning, sits on `pool_character` |
 | `count_buys` | v1.29 (2026-09-28): count this corporation's wallet buys and accepted item exchanges as purchases (default 1; read time only, as for characters). A corporation with no `esi_corp` row but buys on record counts as on |
 
 ### Settings
@@ -1767,7 +1948,7 @@ The core output table.
 | `compressed_ladder_units`, `compressed_fill_orders` | v1.25, compressed buy rows: units on the chosen venue's ladder at plan time and orders the fill walked (the badge tooltip) |
 | `compressed_wanted_qty` | 2026-09-05 review (R6), compressed buy rows: the quantity the LP wanted before the whole-batch re-fill. Since v1.26.1 the re-solve keeps it equal to `recommended_buy_qty` unless the pass cap was hit (a deliberate round-down of a partly wanted batch records the buy); rows planned before may exceed the buy; the compressed badge's tooltip states the figure whenever the two differ (no badge). NULL on pre-column rows |
 | `market_buy_qty` | v1.26: units of a buildable item bought because their sell-ladder rungs land at or below its chain cost (the fill-aware rule); the jobs build the rest. 0 on pre-column rows and on whole buys |
-| `market_fallback_qty` | v1.26: units dearer rungs could still supply — the only purchase fallback a capacity shortfall may take; NULL when no ladder or quote was known (the single-quote rule stood) |
+| `market_fallback_qty` | v1.26: units the walked book could still supply beyond `market_buy_qty` — the dearer rungs, plus (review 2026-12-05) the cheap rungs a saturating reaction's whole-job clamp declined — the only purchase fallback a capacity shortfall may take; NULL when no ladder or quote was known (the single-quote rule stood) |
 | `compressed_covered_qty` | v1.25, raw rows: units of this cycle's purchase covered by reprocessing compressed buys (`recommended_buy_qty` is the direct remainder) |
 | `effective_unit_cost` | v1.25, raw rows: blended LANDED per-unit cost (direct share at its landed quote + allocated compressed cost) the realized costing prices the raw at; NULL when nothing was covered |
 | `hub_buy_qty`, `hub_fill_price`, `hub_fill_orders` | v1.25 fill pricing: units bought at Jita (the unfilled remainder included ONLY when Jita's stored book was truncated — ruling R5 2026-09-05), their average raw fill price and the orders walked; `hub_buy_qty` NULL = a row priced before fill pricing / with no ladder anywhere (its `buy_venue` says it all) |
@@ -2073,7 +2254,11 @@ remaining, to be verified live), `first_seen_at`, `last_seen_at`,
 `history_seen_at` (first sighting in the history feed, stamped
 `min(now, issued + duration)` — ESI reports no close time), `missing_since`
 (an open row absent from both feeds of an ok pull: the *unconfirmed*
-badge, cache skew). The open feed can update a row only `WHERE state =
+badge, cache skew). Review 2026-12-05: an open row past `issued +
+duration` (duration > 0) is no longer read as a listing — Unrealized,
+Open orders and the alchemy hold's listed lots skip it
+(`ledger._order_lapsed`) — and an ok pull that finds such a row in
+neither feed closes it as `expired`. The open feed can update a row only `WHERE state =
 'open'`, so a stale 1200 s listing never reopens a closed order.
 
 **`sale_contract`** (`contract_id` PK) — contracts ISSUED by the owner,
@@ -2150,6 +2335,41 @@ wallet whose division 1 finds no role holder stamps divisions 2..7
 reconciliation (`missing_since`) runs only for an owner whose own two
 order calls answered.
 
+### Net worth (schema 15, 2026-12-03)
+
+Written by `networth.capture` only (feature 21); nothing in planning or
+costing reads them, and `run_delete` and the SDE import leave them alone.
+Fresh databases and the 14 → 15 upgrade alike get the tables from
+`STATE_SCHEMA` and the two `count_net_worth` columns from `_MIGRATIONS`.
+
+**`net_worth_snapshot`** — one row per completed capture: `captured_at`
+(UTC `YYYY-MM-DD HH:MM:SS`), `source` (NULL = Magoo's own capture,
+`jeveassets` = imported from jEveAssets' tracker — feature 21),
+`unpriced_types` (held types valued 0 for
+want of a quote) and `gaps` (json `[[owner_kind, owner_id, family], …]`,
+family ∈ wallet / assets / jobs / orders / contracts — feeds a counted
+owner could not read). History: never pruned.
+
+**`net_worth_value`** — (`snapshot_id`, `owner_kind`, `owner_id`,
+`component`) → `isk`, frozen at the capture's prices; `component` is one
+of `networth.COMPONENTS` (no CHECK, so a later component needs no
+rebuild); zero values are not stored. Per owner so the toggle can be
+honoured at read time.
+
+**`net_worth_holding`** — the LATEST capture's detail only, replaced
+wholesale: (`owner_kind`, `owner_id`, `component`, `type_id`) →
+`quantity`, `price` (NULL = unpriced), `price_source` (`jita` /
+`structure` / `refined`). The page's largest-holdings and unpriced lists.
+
+**`market_price`** gains two sources for it: `jita_sell` under The Forge
+(Jita 4-4's cheapest sell per held type) and `nw_structure` under the
+structure market's id (the fallback where Jita has no order). Both are
+last-known caches — upserted when quoted, never blanked — read back only
+while `fetched_at` is within 7 days of the capture
+(`networth.PRICE_MAX_AGE`, review 2026-12-05; an older row stays on file
+and is ignored), and neither is read by planning; `refresh_structure_prices` deletes only its own two
+sources, so they survive it.
+
 ### Purchases from ESI (v1.29 revision 3, 2026-09-28)
 
 Buy-side history for the Buy tab (feature 20), written by the same
@@ -2218,8 +2438,9 @@ its adjusted price being the original's), `is_included` (1 = received,
 one run per buying cycle, kept live). `engine.plan_index_run(…,
 replace_index_run_id=None)` creates a run as it always has — its INSERT
 now also writes `opened_at = datetime('now')`. With
-`replace_index_run_id` (the open run, `buying.collecting_run_id`; both
-⟳ Update from ESI and ▶ Plan pass it while a run is open) it re-plans
+`replace_index_run_id` (the open run, `buying.collecting_run_id`;
+▶ Plan / ▶ Re-plan passes it while a run is open — the ESI update did
+too until the user's ruling of 2026-12-04) it re-plans
 that run under the same `index_run_id` and `run_number`. A read-only
 check refuses before planning a run that is missing, executed or not the
 newest, and `persist=False` with a replace (ValueError). At persist
@@ -2543,7 +2764,10 @@ at or below it are bought (`market_buy_qty`), the rest is built with the
 jobs re-sized to that part (`_resize_build` through the same
 `_runs_for_units` rounding), and the dearer rungs become the only
 purchase fallback a capacity shortfall may take (`market_fallback_qty`;
-beyond them the shortfall is unmet). The MILP weight of the built part
+beyond them the shortfall is unmet) — together with, for a saturating
+reaction, the cheap rungs its whole-job clamp declined to buy (review
+2026-12-05: they are still on the market, so a row denied its job may
+buy them). The MILP weight of the built part
 is its saving against those dearer rungs; with none, the built units
 have no fallback and rank with the unpriced contenders. Every unit
 cheaper on the market still flips the item to a whole buy; no rung
@@ -2771,7 +2995,10 @@ buys the for-sale jobs' goo just in time like any alchemy input. A route
 with an input the plan would have to BUY unpriced is skipped (a cost
 that counted it at 0 would invent a profit; an input the chain builds,
 a fuel block with a build row, is exempt and counts 0 unquoted as it
-always has) until a price refresh prices it — the settings
+always has) until a price refresh prices it (review 2026-12-05: the
+same test now also drops the route from the SAVINGS candidates, where
+an unpriced goo had been costed at 0 — `engine._route_has_unpriced_buy`)
+— the settings
 save says so when Alchemy for Profit is switched on or a route leaves
 Never run — and the price set keeps every composite a hold still values
 (live, or with units released without an attributable price) whatever
@@ -2832,14 +3059,18 @@ persist (`holds.write_plan_holds`, the only writer) follows the plan
 (proposal, savings share, route cost, yield) while the window shows no
 job started after the anchor and FREEZES the row once one does — the plan the
 user installed from is the last one written before the installs
-appeared, which holds inside one ESI update too (the pull writes the
-jobs, then the re-plan runs); a composite the plan drops keeps its row
+appeared: installs become visible only through an ESI update's job
+pull, and the row freezes at the first ▶ Re-plan after it — an update
+alone never rewrites the row (it does not plan, user ruling 2026-12-04;
+an open run's stored `planned_qty`, chain units and route cost move only
+at ▶ Plan / ▶ Re-plan); a composite the plan drops keeps its row
 with `planned_qty 0`; rows go only with their run. An executed run whose
 window the pull log does not cover yet (`store.jobs_covered`; the usual
 state between Mark executed and the next update) is read from the
 record where that already shows for-sale jobs of the window — a job
 installed after the last pull is missing until the next update, a
-transient that update's re-plan clears — and falls back to
+transient the next update's pull clears (the figures are derived from
+the job record at read time; an executed run is never re-planned) — and falls back to
 `planned_qty`, badged "plan figure", only while the record shows none
 AND no pull reaches into the window at all (a pull inside it that
 covers it up to the latest pull speaks: nothing was installed before
@@ -3400,6 +3631,14 @@ learns the outcome by polling `/sso/status`.
 | `esi-markets.read_corporation_orders.v1` | v1.27.0 Ledger: corporation sell orders (Accountant or Trader) |
 | `esi-contracts.read_character_contracts.v1` | v1.27.0 Ledger: contracts the character issued, with items; v1.29 Buy tab: item exchanges the character (or its corporation on its behalf) ACCEPTED, with items — the same listing |
 | `esi-contracts.read_corporation_contracts.v1` | v1.27.0 Ledger: contracts issued for the corporation, with items (no role documented — verify); v1.29 Buy tab: item exchanges the corporation accepted |
+
+The Net Worth capture (feature 21, schema 15) needs **no new scope**:
+it reads the same assets, jobs, wallet, orders (now the buy side's
+`escrow` too) and contracts (couriers included) feeds. Its Jita prices
+come from the public region order book — one paged
+`/markets/10000002/orders/?order_type=sell` pull per capture, a few
+hundred requests at 2 tokens each against the market group's 12,000 per
+15 minutes.
 
 The two wallet scopes also cover the Ledger's wallet transactions
 (character; corporation per division with Accountant or Junior
@@ -4657,7 +4896,9 @@ its whole cycle quantity, unit by unit: rungs landing at or below the
 vertically-integrated chain cost are bought (`market_buy_qty`), the rest
 — dearer rungs and units no market holds — is built, the jobs re-sized
 to that part (`_market_split`, `_resize_build`; `_runs_for_units` carries
-the whole-copy rounding both paths share). The dearer rungs are the only
+the whole-copy rounding both paths share). The dearer rungs — and, for
+a saturating reaction, the cheap rungs its whole-job clamp declined
+(review 2026-12-05) — are the only
 purchase fallback a capacity shortfall may take (`market_fallback_qty`);
 beyond them the shortfall is unmet — badged '+unmet' on the Chain tab
 and counted on the Plan tab. The MILP weight of the built part is its
@@ -5123,8 +5364,13 @@ still lacking them (`esi.missing_scopes`) and shows each corporation's
 and character's sales feed provenance.
 
 **The Ledger tab** (`/ledger`, between Index Runs and ESI; `ledger.build_view`,
-recomputed on load) over a calendar-aligned UTC window of 7 / 30 / 90
-days or all: wallet transactions are the units-sold truth (order history
+recomputed on load) over a calendar-aligned UTC window of 7 / 30 /
+365 days or all (the default; user ruling 2026-12-05 — 90 is still
+honoured, no longer offered), or the last 24 hours for the 1-day view
+(`Window.rolling`, review 2026-12-05: `since_ts` = now − 24 h, the
+filter of every windowed read — sales, contracts, order history, the
+feed-overlap tripwire, alchemy releases; `since` = that instant's UTC
+date, so the charts show the two daily buckets the span touches): wallet transactions are the units-sold truth (order history
 only explains outcomes — filled / partial / expired / cancelled — and is
 never summed, with no fallback when a wallet feed is degraded); a
 finished, priced item-exchange contract with an external acceptor whose
@@ -5367,7 +5613,7 @@ user's Windows machine against the live database.
 | Transactions coverage is one contiguous range (v1.27.0) | `oldest_id` / `newest_id` / `backfilled` per owner and division; `newest_id` moves only when the top pass joined the stored range; the backfill pass alone sets `backfilled`; capped and resumable per refresh | A capped walk that advanced the newest edge on a quiet page silently lost the rows between two refreshes (design critique, blocker) |
 | ESI trouble per family (v1.27.0) | 420 / 5xx / transport = ESI down for the rest of the pull; 429 stops its rate group (`Retry-After`); 40 % pre-emptive per-group budget per refresh; scope pre-check before any call; role and dead-token fallback across the pool; contract items pick their token at fetch time, three attempts | A synchronous POST cannot afford `esi_request`'s per-call sleeps repeated across seven divisions; a removed character must not wedge the item backlog |
 | Count sales honoured at read time (v1.27.0) | Rows keep accruing while an owner is off; the read side drops them (badge *sales off* on the ledger row, a degrade note) | Toggling a corp off must not hide sales its members' feeds still report under it |
-| Windows calendar-aligned UTC (v1.27.0) | `until = today`, `since = until − (N − 1)` days, filter `date >= since 00:00:00Z`; buckets 1 / 7 / 30 days by span (≤ 31 / ≤ 182 / else — amends the brief's weekly-for-all: a 3-year `all` at weekly is 156 bars) | Filter, axis and bucket count must agree; today's sales must land on the last bar |
+| Windows calendar-aligned UTC (v1.27.0) | `until = today`, `since = until − (N − 1)` days, filter `date >= since 00:00:00Z`; buckets 1 / 7 / 30 days by span (≤ 31 / ≤ 182 / else — amends the brief's weekly-for-all: a 3-year `all` at weekly is 156 bars) | Filter, axis and bucket count must agree; today's sales must land on the last bar. Amended for N = 1 by the review 2026-12-05 row below (the last 24 hours, not since midnight) |
 | Ledger charts: server-rendered SVG (v1.27.0) | `charts.py` computes geometry, `_chart.html` draws with tone classes only (accent primary, good / bad by sign, dim secondary — never amber), viewBox 380 × 180 in an auto-fit grid, native `<title>` tooltips, no library, no JS, no motion | Offline desktop app, the Token Purity Rule, and tests that assert on the rendered HTML |
 | Ledger header vocabulary (2026-09-08) | Revenue · Cost of goods sold · Net income · Margin · Unrealized profit · Units sold · Contracts closed; "net income" is the page's word for net proceeds minus cost of goods sold (tables, charts, Top 10 alike); unrealized profit counts ONLY open sell orders and outstanding contracts at their listed prices, never hangar stock | User ruling: accounting vocabulary in the header; unrealized profit is what is on the market and not yet closed |
 | Unrealized revenue, not profit (user ruling 2026-09-12) | The header stat reads **Unrealized revenue**: open sell orders' units remaining × listed price plus outstanding item-exchange contracts at their attributed price, gross — no fees, no cost basis, every product listed — and it is never coloured good/bad. Supersedes the 2026-09-08 row's "Unrealized profit" | The user found the profit figure wrong for the header: what is listed is revenue not yet banked, and it sits beside Revenue, which is gross; a listing's cost basis and fees belong to the sale when it happens |
@@ -5440,7 +5686,7 @@ user's Windows machine against the live database.
 | An executed run's ore conversions are kept apart from its lines (review 2026-09-28, revision 4) | `run_purchase_refine` holds every executed run's refined lines per (record, ore); the freeze reads it beside the via lines, keeps a group while its record is not costed, and clears every non-executed run's rows | Reading the freeze only from the lines lost it whenever a pass stopped costing the record: a Count buys off/on round trip (two clicks) re-converted an executed run at the current yield, tax and prices and moved its realized cost and the Ledger's cost vintages. Same principle as the contract price freeze on `buy_contract`, which already outlived the toggle |
 | One compressed tag per Buy-tab row (user ruling 2026-09-28, revision 5) | A covered raw's Item cell carries only the "N via compressed" badge, the ores it is reprocessed out of in its title — the "from … — not a row of its own" footnote is gone; the Bought cell folds every via-ore share into one "via compressed" badge, each ore's units and landed ISK in its title. Venue badges, the strip's count badge and Purchases are unchanged **Kept by revision 6** (the "Bought" cell is now named Purchased) | A raw covered by a dozen ores stretched the tables: the footnote made the Item cell taller than the row, and one `via <ore>` badge per ore widened the Bought cell. The tooltip keeps every fact the text carried (Tooltip Ledger Rule) |
 | An executed run keeps the structure market it was planned against (review 2026-09-28, revision 4) | `index_run.structure_market_id` is persisted at plan time; an executed window classes its purchases against it (NULL: the live setting); the open run follows the live setting | Revision 4 made the venue depend on the live structure market, so switching it reclassed history: an executed run's buys at the old structure became `other`, hauled at the default rate (0 by default) instead of the run's persisted structure rate, and left its Null Sec Market Share, while their frozen via lines kept the old freight. The rates were already vintaged per run for exactly this reason (C2). The hub needs no vintage: every region's hub station is Jita 4-4 |
-| One live run per buying cycle (user ruling 2026-09-28, v1.29 revision 6 R1) | The open run (`buying.collecting_run_id`: the newest run while not executed — the same run the matcher files purchases under) is re-planned IN PLACE on every ⟳ Update from ESI and by ▶ Plan index run: `engine.plan_index_run(…, replace_index_run_id=)` keeps `index_run_id` and `run_number`, moves `planned_start` to the fetched_at of the snapshot the plan read (never later than now — costing's pre-plan cut must not pass purchases that snapshot never saw; review 2026-09-28), rewrites the run's items, pipeline attribution and invention rows in one transaction behind a guarded UPDATE (not complete, still the newest), and keeps its `run_purchase` / `run_purchase_refine` rows. A new run is created only when none is open (after Mark executed); executed runs are never re-planned; Reopen makes the newest executed run open again. `index_run.opened_at` (first planned) keeps the cycle's first buying window where it was. The ESI update's order is snapshot → sales / buys → prices → re-plan → matching; the re-plan is skipped with a flash note when no run is open, the snapshot did not refresh in that request, or there is nothing to plan from; both routes share one input builder (`_plan_inputs`). **Amended 2026-09-29 (revision 7):** the stop rule (review B1's default — skip once any final had a job started after the run was last planned) is gone; see the 2026-09-29 row below | Every tab should read the cycle as it stands now, from the stock, jobs and prices just pulled — a plan made hours ago tells the user to buy what is already in the hangar. One run per cycle keeps purchases, costing and the run number stable across re-plans (~1.6 s each). The guard sits inside the write because a Mark executed can land during the plan. `opened_at` exists because moving `planned_start` would otherwise empty the first window and drop the cycle's purchases from costing on an install with no executed run |
+| One live run per buying cycle (user ruling 2026-09-28, v1.29 revision 6 R1) | **Partly superseded 2026-12-04: ⟳ Update from ESI no longer re-plans — only ▶ Plan / ▶ Re-plan does (see "Planning is its own button").** The open run (`buying.collecting_run_id`: the newest run while not executed — the same run the matcher files purchases under) is re-planned IN PLACE on every ⟳ Update from ESI and by ▶ Plan index run: `engine.plan_index_run(…, replace_index_run_id=)` keeps `index_run_id` and `run_number`, moves `planned_start` to the fetched_at of the snapshot the plan read (never later than now — costing's pre-plan cut must not pass purchases that snapshot never saw; review 2026-09-28), rewrites the run's items, pipeline attribution and invention rows in one transaction behind a guarded UPDATE (not complete, still the newest), and keeps its `run_purchase` / `run_purchase_refine` rows. A new run is created only when none is open (after Mark executed); executed runs are never re-planned; Reopen makes the newest executed run open again. `index_run.opened_at` (first planned) keeps the cycle's first buying window where it was. The ESI update's order is snapshot → sales / buys → prices → re-plan → matching; the re-plan is skipped with a flash note when no run is open, the snapshot did not refresh in that request, or there is nothing to plan from; both routes share one input builder (`_plan_inputs`). **Amended 2026-09-29 (revision 7):** the stop rule (review B1's default — skip once any final had a job started after the run was last planned) is gone; see the 2026-09-29 row below | Every tab should read the cycle as it stands now, from the stock, jobs and prices just pulled — a plan made hours ago tells the user to buy what is already in the hangar. One run per cycle keeps purchases, costing and the run number stable across re-plans (~1.6 s each). The guard sits inside the write because a Mark executed can land during the plan. `opened_at` exists because moving `planned_start` would otherwise empty the first window and drop the cycle's purchases from costing on an install with no executed run |
 | Slot pools are always the configured pools (user ruling 2026-09-28, revision 6 R2; supersedes the 2026-08-20 multi-cycle slot netting) | `snapshot_from_state` returns the Settings pools unchanged; `_multi_cycle_overhang` and its horizon read are gone; `index_run.manufacturing_slots_available` / `reaction_slots_available` persist the settings' pools. The install check and the stock-aware backfill work against that pool. `esi_snapshot.job_ends` is still stored; the per-character `include_job_slots` toggle stays but only gates the active-job count (relabelled **Count active jobs**) | Jobs already installed this cycle drop out through stock — their output counts as in progress — so subtracting them from the pool as well counted them twice once the open run is re-planned mid-cycle. Consequence, intended: after part of the cycle is installed a re-plan's "jobs to run now" assumes every configured line is free; the Industry Jobs caption says so |
 | Hangar compressed ore counts as the raws it reprocesses into (user ruling 2026-09-28, revision 6 R3) | At the top of `plan_index_run`, `industry.refined_equivalents` credits each raw with `batch_output(units // portion_size, m, yield)` per hangar compressed ore / moon ore / gas at the asserted yields — the matcher's convertible predicate, so never ice; not gated by the Settings toggles; one floor per material over the hangar total. The plan runs against a copy of the snapshot with the credit in `on_hand` (every reader sees one figure); `index_run_item.on_hand_qty` includes it and `on_hand_from_ore_qty` records it (an ALTER under schema 12). The Buy tab's On Hand and the Stockpile's On hand titles name it. `costing._pre_plan` returns to a pure date test | Ore bought but not yet refined is the minerals it will become; ignoring it told the user to buy those minerals again. Keeping the credit inside `on_hand_qty` leaves the deficit dialog, the install panel and the Stockpile identities valid unchanged. Known limit: an ore bought earlier in the cycle that the re-plan chooses again keeps its ore lines, and its credited raws' stock slice stays at the plan's effective cost |
 | The Buy tab reads Required · On Hand · Remaining · Purchased (user ruling 2026-09-28, revision 6 R4; the user's request "make it Required, On Hand, Remaining, Purchased") | Row columns Item · Required · On Hand · Remaining · Purchased · Ladder · Δ; the strip and every group subtotal carry the same four. Required = `deficit_qty + on_hand_qty + in_progress_qty` while the deficit is positive, else `target_stock_qty` (`web._required_of`); On Hand = `on_hand_qty + in_progress_qty`; Remaining = `recommended_buy_qty + compressed_covered_qty`; Purchased = the cycle's lines, landed, with the units beyond `costing.purchase_basis` named as next cycle's stock. The strip's On Hand ISK is capped at each row's Required; in the strip's and each group's Required ISK a row the plan BUILDS counts only what it holds plus what it buys (review 2026-09-28 — at the ladder the built units would inflate Required by the market value of the build); Purchased stays landed. The raw Required title names the purchase margin as the Settings' current value, which the run does not persist. "Need" and "Bought" appear in no visible label; the ore sub-table reads Ore · Remaining · Purchased · Ladder · Δ (removed 2026-09-29, revision 8 R2b). Ladder · Δ are kept after the four named columns (a rename and reorder, not a removal) | The user reads the tab as a shopping sheet: how much the cycle takes, how much is there, how much is left, how much was bought. Required is derived so that Required − On Hand = Remaining exactly for a raw with a deficit (the sourcing pass splits the deficit into direct + covered); `cycle_need_qty` would have broken that on nearly every raw, since a raw's buy is sized on its target. Where they differ (stock above Required, a buildable's built share / alchemy / unmet units, unsourced units) the plan's figure wins and the title says why. The cap keeps a Tritanium hangar from dwarfing the strip |
@@ -5451,7 +5697,8 @@ user's Windows machine against the live database.
 | The Buy tab's groups collapse under one Input Materials section (user ruling 2026-09-29, v1.29 revision 8 R3 — "the item group shall stay collapse under a main header of Input Materials") | One top-level `details.section` (`data-key="buy:inputs"`, open) headed "Input Materials — N groups · remaining <ISK>" wraps every group; each group is a nested `details.section` with an `h3.subhead` summary (row count + the four subtotals), rendered without `open` and marked `data-default="closed"`, keyed `buy:inputs:<label>`. base.html's section-state script stores "open" or "closed" on every toggle (as before); on load only the value that differs from the section's default takes effect — "closed" for a default-open section (as before), "open" for a `data-default="closed"` one. Page order stays strip → Multibuy All → Input Materials → Purchases | The tab opens on what to paste; the groups are the detail to drill into. New keys under `buy:inputs:` so an "open" stored under the old group keys (the script stored it whenever a user closed and reopened a group) cannot reopen a group that now defaults closed |
 | A covered raw's direct purchases move it by what they change (pre-release review 2026-09-30, P1) | `_purchase_math.covered_cost` prices a v1.29 row's direct term as `direct_landed_isk + own.landed_unit × direct − plan_blend.landed_total`: the lines' blend against the plan's direct buy, as a delta against the same blend with no lines. A pre-v1.29 row, whose `plan_direct` IS that no-line blend, keeps the plain `own.landed_unit × direct` | The engine lands the unsourced part of a direct remainder at the hub rate whenever a Jita ladder exists ("Remainder at marginal"); `blend_purchases` splits the whole remainder by the filled units' hub/structure share. On a thin book split with the structure market the two differ by unsourced × m³ × (hub rate − share-weighted rate), and the old swap moved the row by all of it on the first unit bought (−42.8 M ISK on the review's Hulk case). Keeping the gap out of the lines' reach restores the documented no-op. Alternative not taken: haul the unsourced part at the hub rate inside `blend_purchases` (it would also change every plain row's blend). Known cost: the gap stands even once every direct unit is bought |
 | A new run's planned_start is the snapshot it read, too (pre-release review 2026-09-30) | `engine._insert_run_row` stamps `planned_start` with the replace's expression — the Snapshot's `fetched_at`, or `datetime('now')` when there is none or it reads later than now — and `opened_at` with `datetime('now')`. A new run's `planned_start` can therefore precede its `opened_at` and the previous run's `completed_at` | The usual cycle turn (⟳ Update → Mark executed → buy → ▶ Plan) creates the run from the pre-execution snapshot; stamping now classed purchases made after Mark executed as stock the plan had netted, and an immediate second ▶ Plan moved the cut backwards. The buying windows read `opened_at`, so the first window still opens at the click |
-| A stale plan from before v1.29 blames no skipped re-plan (pre-release review 2026-09-30) | When the open run is older than the newest ESI snapshot and its `opened_at` is NULL (no v1.29 build has planned or re-planned it), the Buy tab's caption, Remaining title and Multibuy All text say the plan was made before Magoo re-planned the open run on every ESI update (or that update could not re-plan it) and point at ▶ Re-plan or ⟳ Update; with `opened_at` set the skipped / failed wording stands | Every open run carried over from v1.28 is older than updates that never re-planned anything, so the first view after the upgrade named a skipped re-plan and a flash that never existed |
+| A stale plan from before v1.29 blames no skipped re-plan (pre-release review 2026-09-30) | **Superseded 2026-12-04: no update re-plans any more, so every stale plan reads the same and `stale_legacy` is gone.** When the open run is older than the newest ESI snapshot and its `opened_at` is NULL (no v1.29 build has planned or re-planned it), the Buy tab's caption, Remaining title and Multibuy All text say the plan was made before Magoo re-planned the open run on every ESI update (or that update could not re-plan it) and point at ▶ Re-plan or ⟳ Update; with `opened_at` set the skipped / failed wording stands | Every open run carried over from v1.28 is older than updates that never re-planned anything, so the first view after the upgrade named a skipped re-plan and a flash that never existed |
+| Planning is its own button; the ESI update never re-plans (user ruling 2026-12-04 — "decouple the index run update from the ESI update. Make it a separate button on the index run page"; supersedes the update half of revision 6's R1) | `/esi/refresh` is the snapshot pull, sales pull, alchemy settle, price refresh, purchase matching and net worth capture — `_replan_open_run` is deleted. `POST /run` (unchanged: stored snapshot + price cache, no network, in place while a run is open) is drawn by one macro (`m.plan_button` over `web._plan_action`) on the Index Runs list, the open run's Industry Jobs and Buy tabs, and still on the dashboard. `web._stale_since` (newest `esi_snapshot.fetched_at` > `planned_start`) drives the "plan is behind the update of …" copy on those pages; the update's flash says "run N not re-planned — ▶ Re-plan run N on Index Runs applies this update" | The user chooses when the plan moves: an update taken to refresh the Ledger, prices or net worth no longer rewrites the buy list and jobs under them. Cost: between an update and the next ▶ Re-plan the open run's Remaining / Multibuy can list units already in the hangar, purchase matching reads the older plan, and a for-sale alchemy hold is created or resized only at the re-plan (the settle still runs on every update) |
 | Executed-run Profit tab counts the hulls ESI shows installed (user ruling 2026-10-24 — "I want the profit tab on index runs to reflect the jobs that were actually installed"; installs beyond the plan's figure count too) | `costing.hull_cost`: `hulls_per_cycle` = this pipeline's share of the final units whose jobs the durable `industry_job` record (schema 13, §6) shows STARTED inside the run's buying window `(lo, hi]` (`buying.run_window` — the window its purchases are filed under), statuses active / paused / ready / delivered, never cancelled / reverted; pro rata to the cycle demand where another pipeline consumes the final, rounded up, NOT capped at the plan (`share_installed`); `hulls_planned` keeps the plan's count (`runs_allocated × portion + installed_qty`, capped as before); `HullCost.hulls_from_esi` says which figure Units are. Where `store.jobs_covered(lo, hi)` is false — the logged ESI pulls (`industry_job_pull`, each reaching 90 days back) do not chain over the whole window: a run executed before the record existed whose cycle the first pull's history did not reach in full, an idle gap longer than the history, a run executed after the last pull, a legacy inverted window — the old started figure (`install_runs` else `runs_allocated`, × portion, + `installed_qty`) stands and the tab says so. The ESI-sourced figure is "as of the last ESI update" (`store.last_job_pull`, shown in the note): installs after it and before Mark executed count once the next update records them (the same review). `esi.refresh_state` upserts every manufacturing / reaction job it sees (every status, so an earlier-active job stops counting once cancelled) through the `job_starts` filter and dedup; `installed_qty` / `job_starts` keep their planning role. The Profit tab: `short` badge + the plan's count on hover where fewer were installed, the plan's count on hover alone where more, and the "How this is computed" note names the figure's source. Resolves the two 2026-09-29 Profit-tab limits (a late install counting on both runs; the relisted rest of a slot-limited final counting as started). `SCHEMA_VERSION` 13 | The started figure was the install check's, which counts the plan's own buys as available, so a job the Industry Jobs tab listed counted as started whether or not it was installed — a real material shortfall never lowered Units — and a re-plan after a partial install relisted the rest as startable, bringing the count back to the plan's. The user's installs are an ESI fact (the plan is advisory; ESI is the ledger), and the same window rule that files purchases files jobs, so no hull counts twice. A durable record rather than the snapshot's `job_starts` because ESI forgets a job 90 days after it completes and the snapshot keeps five pulls; rather than re-stamping `installed_qty` at Mark executed because that would lose every job installed after the last update. Uncapped because a hull built is a hull built, at this per-hull cost; the Ledger sells what exists |
 | Index Runs list: opening Buy total, revenue and profit per run (user ruling 2026-10-24 — "add to the index header page a revenue and profit total for each index run. I want the buy total to reflect how much needs to be purchased when the index was first made") | `index_run.opening_buy_total_isk` / `opening_buys_unpriced` (ALTERs under the unreleased schema 13) are the opening plan's `Σ recommended_buy_qty × price_snapshot` and unpriced count, stamped by `engine.plan_index_run`'s INSERT path only and never by the in-place replace; `/runs` shows them as Buy total (the live sum, badged `latest`, on runs opened before the columns) while the run's own pages and the wallet check keep the live figure. Two new columns, Revenue and Profit per cycle: an executed run's from its Profit tab's cards (`web._profit_cards`, factored out of `_run_profit_context`) through `costing.cycle_totals` — net proceeds at today's quotes and profit — with `N unquoted` where finals lack a quote; the open run's from Planning → Profit's what-if (`web._whatif_cards`, factored out of `planning()`), badged `est.`; a superseded plan's a dash, an executed run with nothing attributable a dash, a row whose costing raised a dash (logged — the list never fails as a whole); the realized tooltips say whether the units are the ESI job record's or the plan's started figure (`hulls_from_esi`), and name the Profit tab's stat, since the Ledger's "Revenue" is gross. Live on every load (0.4 s per executed run at 43 pipelines) | The list's Buy total was the live sum of the current plan, which the v1.29 in-place re-plans shrink as bought stock lands (run 2 read 2.56B beside run 1's 335.6B), so it no longer answered "what did this cycle ask me to buy"; the opening figure is not recoverable after the fact, hence a stamp at the INSERT. Revenue and profit reuse the two existing profit computations rather than a third definition, so the list, the Profit tab and Planning → Profit agree to the ISK (since 2026-10-31 the open run's row also carries its own for-sale hold at today's quote, which Planning → Profit — hulls only, no run to read — does not); the estimate for the open run because every row should carry a number and the what-if already exists |
 | Alchemy blacklist (user request 2026-10-30 — "a blacklist for alchemy types so they will not be run", checkboxes under the alchemy settings) | `alchemy_blacklist (composite_type_id)`, keyed like `refdata.alchemy_routes`; a "Never run" grid of the 17 routes, each labelled by its unrefined product ("Unrefined Ferrofluid" — user wording 2026-10-30, no sub-label), inside the Settings form, saved with it behind a hidden `alchemy_blacklist_present` marker so a form served without game data never clears it. `_alchemy_pass` skips a blocked route before the candidate loop (no savings move, no for-sale job, no comparison stamped); `_add_alchemy_ids` prices nothing of its own; unrefined stock on hand still credits the composite | Keyed by the composite because that is the routes' key and survives SDE drift; stock credits kept because an item in the hangar is stock whatever the user thinks of the route; the marker because unchecked boxes never post |
@@ -5468,6 +5715,14 @@ user's Windows machine against the live database.
 | (g) For-sale jobs are cut first (user ruling 2026-10-31) | `_ration`: an alchemy row's for-sale runs are a third pass over what the chain's consumers left; the pool-overflow trim cuts for-sale jobs first, lowest profit per slot first; `alchemy_sale_split` already reads a cut as the for-sale share | A short goo ladder was cutting chain reactions in proportion to make room for optional for-sale jobs (review #20, #50, #87) |
 | (h) The Production Blacklist stops for-sale routes too (user ruling 2026-10-31) | The profit tail skips a route whose unrefined product or composite `_blacklist_checker` rejects (per-item list or category); the Settings help says so | A type the user marked "buy, don't build" was still getting reaction jobs for sale (review #88) |
 | Reopen and Discard respect the hold (review 2026-10-31) | `run_reopen` refuses while a newer PLANNED run exists ("discard run N+1 first"); `run_delete` refuses a run whose holds show a job installed after the row's anchor (a frozen row) or any release | A reopened run that is not the newest has no buying window, so its hold could neither be read from ESI nor expire; discarding a run with installs cascaded its sale history away and handed its installs to the next run's baseline as chain stock (review #113, #56) |
+| Net worth: whole account, per-owner toggle (user ruling 2026-12-03) | Every authed character and member corporation, every asset everywhere; one **Count net worth** toggle per owner on the ESI tab, default on, honoured at capture AND at read time; a snapshot taken while an owner is off carries its value rows forward from the latest snapshot that has any (`networth._carry_uncounted`, review 2026-12-05) | The user asked for the whole account with a toggle to count each owner or not; reading the toggle over stored per-owner values keeps the graph free of cliffs when one is flipped. The carry keeps that true after off → updates → on: without it those snapshots held nothing for the owner and drew a dip of its whole worth that never healed; with it the stretch reads flat at its last recorded figures |
+| Net worth: Jita sell for everything (user ruling 2026-12-03) | Jita 4-4's cheapest sell from one pull of The Forge's sell book; never CCP's average / adjusted price | The user's ruling ("jita sell for everything. Not average price"). The last-known-price carry is an implementation choice (§11) |
+| Net worth: structure-market fallback (user ruling 2026-12-04) | A type with no Jita sell order takes the configured structure market's cheapest sell; on neither, 0 and listed as unpriced | Offered strict Jita-only instead, the user said "Keep the fallback" — capital hulls have no Jita market and would otherwise count 0 |
+| Net worth: a snapshot is whole or not written (2026-12-03) | Any non-403 feed failure or a failed price pull aborts the capture; 403s are recorded as gaps | A partial sum would draw a false dip that never heals — a missing point is honest, a wrong one is not |
+| Net worth: unrefined and compressed at refined value (user ruling 2026-12-05) | `networth.refine_recipes`: unrefined products and compressed ore / moon ore / ice / gas are valued at their reprocessing outputs × the Settings yields at Jita sell (ore less the reprocessing tax), not at their own listing | The user's ruling — these are held to be refined, and their own market quote (thin, or absent for unrefined products) misstates them |
+| Net worth: a stored quote counts for 7 days (review 2026-12-05) | `networth.PRICE_MAX_AGE`: a `jita_sell` / `nw_structure` row prices a type only while its `fetched_at` is within 7 days of the capture; order Jita (this pull, else stored within the age) → structure (plan row or this update's pull, else stored within the age; a copied plan row keeps the plan's fetch time) → unpriced | The last known price never expired: a type listed once at Jita 4-4, even absurdly, kept that price for good and never reached the structure fallback. A week still bridges "the last order was bought out for a day" |
+| Ledger: the 1-day view is the last 24 hours (review 2026-12-05) | `ledger.window_bounds`: for 1 day `since_ts` = now − 24 h (every windowed read filters on it), `since` = that instant's UTC date, label "last 24 hours", charts one bar per UTC date touched (two, said in the caption). 7 / 30 / 90 / 365 / all stay calendar-aligned exactly as before | Day-aligned, "1 day" was "since midnight UTC" — one hour of sales at 01:00 UTC — while the same drop-down entry on the Net Worth tab is a rolling 24 hours. The longer views keep day alignment so filter, axis and bucket count agree |
+| Net worth: the capture reuses the sales pull's orders and contracts listings (review 2026-12-05) | One `esi.raw_capture` block spans the snapshot step and the sales step; the Ledger files each OPEN orders / contracts listing its fetcher returned whole (raw ESI rows) and `networth.gather` reads those before fetching. A listing cut short or never asked for is not filed and is fetched by the capture; a 429 there is still a failure, never a gap | The capture asked the same rate-grouped endpoints seconds after the Ledger did, without the 429 retry — one 429 and the whole-or-nothing capture wrote no snapshot. Reusing is fewer calls, not a looser rule: only a 403 is a gap |
 
 ---
 
@@ -5477,6 +5732,31 @@ user's Windows machine against the live database.
   sell quotes, and a dedicated fee pair all exist (v1.5/v1.6 + 2026-08-15 row).
 - ~~Market price source~~ — resolved: ESI throughout (adjusted prices, Jita
   4-4-filtered regional orders, v1.6 structure market).
+- **Net worth — known limits** (2026-12-03; the structure fallback was
+  confirmed by the user 2026-12-04): (1) a type with a sell order at
+  neither Jita nor the structure market (supercapitals, most blueprint
+  originals) counts 0; (2) a courier the
+  owner issued is valued at its collateral — ESI lists no items for it;
+  (3) the Forge book is read page by page while it changes, so an order
+  that moves between pages mid-pull can be missed (the cheapest order
+  of a liquid type is never the only one); (4) a corporation job that
+  appears in a character's feed lands on the character when that
+  corporation is neither counted nor readable; (5) there is no
+  backfill and no pruning — one row set per update, for good; (6) the
+  Jita pull adds a few hundred requests to every update; (7) an owner
+  switched off and back on reads flat at its last recorded figures over
+  the time it was off — it was not pulled, so what it really held then
+  is unknown; (8) a type no pull quotes any more keeps its last stored
+  quote for 7 days from that quote's own fetch (`networth.PRICE_MAX_AGE`,
+  Claude's choice of bound, review 2026-12-05) — up to a week of a price
+  nobody offers, then the structure's quote or unpriced; (9) one
+  capture's feeds are read minutes apart — assets, jobs and wallets by
+  the snapshot step, the open orders and contracts listings by the
+  sales step (reused since review 2026-12-05; a listing the capture
+  fetches itself is later still) — so an item put on a sell order or
+  into a contract between the two reads is counted under both Assets
+  and Sell orders / Contracts in that one snapshot (its point stays as
+  recorded; the next snapshot is right).
 - **Multi-activity items** — items producible via both manufacturing and
   reaction are not yet disambiguated.
 - **Compressed candidates after an upgrade** (2026-09-06) — a candidate

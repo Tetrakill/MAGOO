@@ -15,7 +15,7 @@ planned prices stand in for receipts, one executed bit per run.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from . import config, industry, store
@@ -768,6 +768,15 @@ class _SnapshotRow:
     missing_price: bool = False
     other_fraction: float | None = None
     other_fill_price: float | None = None
+    # Review 2026-12-05: the share of a compressed-covered raw's LANDED
+    # cost that was spent at the structure market (CoveredRawCost.
+    # structure_fraction) — the Null Sec Market Share's numerator for a
+    # line that carries no venue of its own. Set only when the snapshot
+    # is loaded with ``ref`` (the lag walk), None otherwise, and kept out
+    # of equality: it prices nothing, so a snapshot loaded with and
+    # without ``ref`` still compares equal on a run nothing was bought
+    # for (the bit-identity promise in _run_snapshot is about cost).
+    landed_structure_fraction: float | None = field(default=None, compare=False)
 
 
 _EMPTY_SNAPSHOT_ROW = _SnapshotRow(None, None, None, None, None)
@@ -802,6 +811,15 @@ def _run_snapshot(
     (cycle_need_qty, merged_min_qty — contract review C13.1) are selected
     here but never reach a _SnapshotRow, so the early return's object
     graph is unchanged.
+
+    One stamp has been added to that early return since (review
+    2026-12-05): with ``ref`` given, a compressed-covered raw's row is
+    replaced by an equal one carrying ``landed_structure_fraction`` — the
+    plan's structure-market share of its landed cost, read by the Null
+    Sec Market Share alone. The field is outside equality and no priced
+    field is touched, so the promise above (it is about cost) stands; the
+    purchase pass stamps the same field on every covered raw, moved or
+    not.
 
     Note what that early return does NOT cover (B22): one purchase
     anywhere — one ESI wallet buy, even of a type the run does not hold
@@ -838,6 +856,18 @@ def _run_snapshot(
         return snapshot
     purchases = store.list_purchases(conn, index_run_id)
     if not purchases:
+        # Review 2026-12-05: a covered raw's line has no venue, so the
+        # Null Sec Market Share read it as 0 structure ISK while its
+        # whole landed cost sat in the denominator. Stamp the plan's own
+        # structure share on those rows — no price, fee, venue or
+        # effective cost is touched (the field is outside equality).
+        if any(snap.effective is not None for snap in snapshot.values()):
+            covered = _purchase_math(rows, {}, ref, rates, settings)[1]
+            for type_id, realized in covered.items():
+                snapshot[type_id] = replace(
+                    snapshot[type_id],
+                    landed_structure_fraction=realized.structure_fraction,
+                )
         return snapshot
     run = conn.execute(
         "SELECT planned_start FROM index_run WHERE index_run_id = ?", (index_run_id,)
@@ -947,11 +977,11 @@ def purchase_basis(row) -> int:
     demand on an older row. The second keeps the basis from falling under
     what the plan still buys (a buffered target buys past the cycle
     need) — but since v1.29 revision 6 (user ruling R1 2026-09-28) the
-    open run is re-planned after every ESI pull, so recommended_buy_qty
+    open run is re-planned by ▶ Re-plan, so recommended_buy_qty
     is what is STILL to buy and drops to 0 once the purchases land
     (review 2026-09-28). The term therefore only holds until the next
     re-plan (and on an executed or legacy run, whose plan stays as it
-    was); after an update has re-planned, the basis is the consumption
+    was); after a re-plan, the basis is the consumption
     alone and the purchase margin's units read as next cycle's stock —
     which is R5's reading. NULLs read as 0 — an older row, a compressed
     ore (merged_min_qty 0) and a hand-built test row all fall back to
@@ -1249,7 +1279,7 @@ class BoughtCell:
     but the page no longer reads them: Remaining is the plan's own
     recommended_buy_qty + compressed_covered_qty. The per-venue fields
     fed the Multibuy reduction revision 6 removed; they still count
-    POST-plan units only, so after an update-time re-plan (every line
+    POST-plan units only, so after a re-plan (every line
     pre-plan) they read 0 — the Purchased cell's venue split comes from
     the lines themselves, not from them."""
 
@@ -1399,7 +1429,17 @@ class CoveredRawCost:
     planned_start: stock the plan already SAW on hand and netted out of
     direct + covered, so they never displace direct or covered units
     (see _purchase_math). They are counted in ``stock_displaced_qty``
-    too."""
+    too.
+
+    ``structure_landed`` (review 2026-12-05) is the part of
+    ``realized_total`` spent at the configured structure market: the
+    structure units of the raw's own direct buy (landed), plus each
+    covering ore's share × that ore's landed cost × the share of the ore
+    bought there, plus the stock slice pro rata. It feeds the Null Sec
+    Market Share only — no cost figure reads it — and is 0.0 when the
+    math ran without ``ref`` (no volumes to land anything with). An
+    'other' or 'delivered' purchase never counts, as on any other line
+    (CostLine.structure_share)."""
 
     type_id: int
     direct_qty: int
@@ -1419,6 +1459,17 @@ class CoveredRawCost:
     plan_stock_landed: float = 0.0
     realized_stock_landed: float = 0.0
     prefilled_qty: int = 0
+    structure_landed: float = 0.0
+
+    @property
+    def structure_fraction(self) -> float:
+        """Share of ``realized_total`` spent at the structure market, in
+        [0, 1] — what hull_cost passes as the landed line's
+        CostLine.structure_fraction."""
+        total = self.realized_total
+        if total <= 0:
+            return 0.0
+        return min(1.0, max(0.0, self.structure_landed / total))
 
     @property
     def plan_total(self) -> float:
@@ -1513,8 +1564,8 @@ def _pre_plan(line, cut: datetime | None) -> bool:
     the raws it reprocesses into (never ice), so ore bought before the
     plan WAS netted into the raws' buys, and its mineral lines fill the
     stock slice like any other pre-plan line. planned_start moves on
-    every ESI update now (the open run is re-planned in place), so after
-    an update nearly every line of the cycle is pre-plan — which is
+    every ▶ Re-plan now (the open run is re-planned in place), so after
+    a re-plan nearly every line of the cycle is pre-plan — which is
     true: the re-plan saw all of them as stock."""
     if cut is None:
         return False
@@ -1872,6 +1923,64 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
 
     locked_types = set(purchases)
 
+    # Review 2026-12-05 — the Null Sec Market Share's numerator for a
+    # covered raw. Everything below only ATTRIBUTES ISK the functions
+    # above already priced; none of it feeds a cost figure.
+
+    def plan_venue_share(row):
+        """The plan's structure share of one row's buy, by units (a
+        compressed ore is pinned to one venue, so there it is 0 or 1)."""
+        hub_qty = _column(row, "hub_buy_qty")
+        if hub_qty is not None:
+            structure_qty = _column(row, "structure_buy_qty") or 0
+            direct = (hub_qty or 0) + structure_qty
+            if direct:
+                return structure_qty / direct
+        return 1.0 if _column(row, "buy_venue") == store.BUY_VENUE_STRUCTURE else 0.0
+
+    def blend_structure_isk(type_id, blended):
+        """The landed ISK of a blend's structure units."""
+        if not blended.structure_fraction:
+            return 0.0
+        return blended.quantity * blended.structure_fraction * (
+            (blended.structure_fill_price or 0.0) + structure_rate * m3(type_id)
+        )
+
+    def ore_structure_share(ore_id):
+        """The share of an ore's realized landed cost bought at the
+        structure market: its purchase lines by venue, the unbought
+        remainder at the plan's venue. Mirrors ore_realized_landed (the
+        over-lock scaling cancels out of a ratio); the refining tax
+        follows the ore, as the whole landed figure does."""
+        row = by_type[ore_id]
+        plan_share = plan_venue_share(row)
+        lines = purchases.get(ore_id)
+        if not lines:
+            return plan_share
+        plan_landed, tax, _approximate = ore_plan_landed(ore_id)
+        volume = m3(ore_id)
+        total = 0.0
+        at_structure = 0.0
+        locked = 0
+        for line in lines:
+            units = int(line["quantity"])
+            locked += units
+            isk = units * (
+                float(line["unit_price"]) + venue_rate(line["venue"]) * volume
+            )
+            total += isk
+            if line["venue"] == store.BUY_VENUE_STRUCTURE:
+                at_structure += isk
+        plan_qty = int(row["recommended_buy_qty"] or 0)
+        remainder = max(0, plan_qty - locked)
+        if remainder and plan_qty > 0:
+            rest = (plan_landed - tax) * remainder / plan_qty
+            total += rest
+            at_structure += plan_share * rest
+        if total <= 0:
+            return 0.0
+        return min(1.0, max(0.0, at_structure / total))
+
     def covered_cost(row):
         """One CoveredRawCost, or None for a row that is not a covered
         raw (no effective cost, or no demand to price)."""
@@ -1902,6 +2011,26 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
                 for raw_id in used_by_ore[ore_id]
             )
         )
+        # Review 2026-12-05: the plan's structure share of this raw's
+        # landed cost — its direct remainder's structure units plus the
+        # covering ores the plan buys at the structure, over
+        # effective × demand. The stock slice is priced at that same
+        # effective cost, so it carries the same share. Needs volumes to
+        # land the direct units, hence ``ref``.
+        plan_direct_structure = 0.0
+        plan_fraction = 0.0
+        if ref is not None and plan_landed > 0:
+            if direct_qty > 0:
+                plan_direct_structure = blend_structure_isk(
+                    type_id, plan_blend(type_id)
+                )
+            plan_structure = plan_direct_structure + sum(
+                float(ore_shares(ore_id)[0].get(type_id, 0.0))
+                * ore_plan_landed(ore_id)[0]
+                * plan_venue_share(by_type[ore_id])
+                for ore_id in ores
+            )
+            plan_fraction = min(1.0, max(0.0, plan_structure / plan_landed))
         row_cost = CoveredRawCost(
             type_id=type_id,
             direct_qty=direct_qty,
@@ -1919,6 +2048,7 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
             stock_qty=stock_qty,
             plan_stock_landed=plan_stock,
             realized_stock_landed=plan_stock,
+            structure_landed=plan_fraction * (plan_landed + plan_stock),
         )
         if not moved:
             # Nothing feeding this raw moved: the plan value stands, the
@@ -1927,6 +2057,7 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
         approximate = False
         plan_covered = 0.0
         realized_covered = 0.0
+        structure_covered = 0.0
         for ore_id in ores:
             plan_share = float(ore_shares(ore_id)[0].get(type_id, 0.0))
             share_map, approximate_shares = adjusted_shares(ore_id)
@@ -1935,6 +2066,8 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
             realized, approximate_landed = ore_realized_landed(ore_id)
             plan_covered += plan_share * ore_plan
             realized_covered += share * realized
+            if ref is not None:
+                structure_covered += share * realized * ore_structure_share(ore_id)
             approximate = approximate or approximate_shares or approximate_landed
         if row["direct_landed_isk"] is not None:
             plan_direct = float(row["direct_landed_isk"])
@@ -1968,6 +2101,19 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
         realized_stock = plan_stock
         prefill = prefill_by_raw.get(type_id, ())
         prefilled = sum(int(line["quantity"]) for line in prefill)
+        # Review 2026-12-05: the structure ISK of each realized term, for
+        # the Null Sec Market Share only. With no line of its own the raw
+        # keeps the plan's direct share; `residual` and the hub-rate
+        # delta below are attributed to no market.
+        structure_direct = plan_direct_structure
+        structure_stock = 0.0
+        if prefilled and ref is not None:
+            structure_stock = sum(
+                int(line["quantity"])
+                * (float(line["unit_price"]) + structure_rate * m3(type_id))
+                for line in prefill
+                if line["venue"] == store.BUY_VENUE_STRUCTURE
+            )
         if prefilled:
             # Pre-plan stock (review 2026-09-28): those slice units at
             # what they cost landed; the rest of the slice as below.
@@ -2026,6 +2172,23 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
                     own.landed_unit * late + float(effective) * (stock_qty - late)
                 )
                 stock_displaced = late
+            if ref is not None:
+                # The lines' own structure share, over every unit they
+                # priced: the direct buy, the spill and the late slice.
+                own_share = (
+                    blend_structure_isk(type_id, own) / own.landed_total
+                    if own.landed_total > 0
+                    else 0.0
+                )
+                structure_direct = own_share * own.landed_unit * (
+                    direct_qty + fraction * covered_qty
+                )
+                structure_stock += own_share * own.landed_unit * late
+        # What is left of the stock slice is still at the plan's
+        # effective cost, and so at the plan's share.
+        structure_stock += (
+            float(effective) * max(0, stock_qty - stock_displaced) * plan_fraction
+        )
         return replace(
             row_cost,
             realized_landed=direct + spill + realized_covered + residual,
@@ -2035,6 +2198,7 @@ def _purchase_math(rows, purchases, ref, rates=None, settings=None, planned_star
             stock_displaced_qty=stock_displaced,
             realized_stock_landed=realized_stock,
             prefilled_qty=prefilled,
+            structure_landed=structure_direct + structure_covered + structure_stock,
         )
 
     covered: dict[int, CoveredRawCost] = {}
@@ -2110,7 +2274,15 @@ def _apply_purchases(snapshot, rows, purchases, ref, rates, settings, planned_st
         row = by_type[type_id]
         if snap.effective is not None:
             realized = covered.get(type_id)
-            if realized is None or not realized.locked:
+            if realized is None:
+                continue
+            # Review 2026-12-05: moved or not, the row says how much of
+            # its landed cost was structure spend (Null Sec Market Share).
+            snap = replace(
+                snap, landed_structure_fraction=realized.structure_fraction
+            )
+            snapshot[type_id] = snap
+            if not realized.locked:
                 continue  # nothing feeding this raw moved: plan value stands
             snapshot[type_id] = replace(
                 snap,
@@ -2653,7 +2825,7 @@ def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
     # started none (user ruling 2026-09-09).
     #
     # v1.29 revision 7 (user ruling 2026-09-29; contract amendment 5):
-    # the open run is re-planned on every ESI update, so the last plan
+    # the open run is re-planned by ▶ Re-plan, so the last plan
     # before Mark executed normally follows the installs and sizes only
     # the part of the wave NOT yet installed — `runs_allocated` 0 and
     # `install_runs` NULL once the whole wave is in. The units already
@@ -2801,6 +2973,16 @@ def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
                     missing_price=snap.missing_price,
                     venue=None,
                     landed=True,
+                    # Review 2026-12-05: the structure market's share of
+                    # this landed cost (covering ores and the direct
+                    # remainder bought there), so the Null Sec Market
+                    # Share stops counting the line as all-Jita. Only
+                    # structure_share() reads it on a landed line: the
+                    # freight aggregation skips the line first, and
+                    # hub_fraction stays None so the ISK is share × cost.
+                    # A zero share stays None, so a line no structure ISK
+                    # touched is field for field what it was.
+                    structure_fraction=snap.landed_structure_fraction or None,
                     locked=snap.locked,
                     approximate=snap.approximate,
                 )

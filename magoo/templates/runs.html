@@ -1,7 +1,27 @@
 {% extends "base.html" %}
 {% block title %}Index Runs{% endblock %}
+{% import "_macros.html" as m with context %}
 {% block content %}
-<h1>Index Runs</h1>
+{# User ruling 2026-12-04: planning lives here, its own button — an ESI
+   update no longer re-plans the open run. #}
+{% set pa = plan_action() %}
+<div class="pagehead">
+  <h1>Index Runs</h1>
+  {% if pa.open_id and pa.stale_since %}
+  <span class="cap">Run {{ pa.open_number }} was last planned
+    {{ pa.planned_start }} UTC; the ESI update of {{ pa.stale_since }} UTC
+    is newer, so its buy list and jobs do not count stock, jobs or prices
+    pulled since. ▶ Re-plan run {{ pa.open_number }} applies them.</span>
+  {% elif pa.open_id %}
+  <span class="cap">Run {{ pa.open_number }} is this cycle's open run,
+    planned {{ pa.planned_start }} UTC from the newest ESI update. An ESI
+    update does not re-plan it — ▶ Re-plan does.</span>
+  {% else %}
+  <span class="cap">No run is open — ▶ Plan index run plans the next
+    cycle from the stored ESI snapshot and prices.</span>
+  {% endif %}
+  <div class="actions">{{ m.plan_button(pa) }}</div>
+</div>
 {% if superseded_count %}
 <p class="muted" style="margin:.2rem 0 .6rem">
   {% if show_all %}

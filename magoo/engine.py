@@ -575,7 +575,11 @@ def _apply_targets(
             item = merged.get(composite_id)
             if item is None or bite.hide <= 0:
                 continue
-            pool = math.floor(
+            # _floor: the yield is a short decimal whose product lands an
+            # ulp below an exact integer (100 x 36 x 0.5225 = 1880.99...),
+            # one unit short — every conversion of unrefined units uses
+            # the same guard (review 2026-12-05).
+            pool = _floor(
                 (
                     snapshot.on_hand.get(bite.unrefined_type_id, 0)
                     + snapshot.in_progress.get(bite.unrefined_type_id, 0)
@@ -602,7 +606,7 @@ def _apply_targets(
             # started inside the current buying cycle ARE this wave
             # (user ruling 2026-09-29, revision 7), so the plan sizes
             # only the part not yet installed — the open run is
-            # re-planned on every ESI update, before and after the
+            # re-planned by ▶ Re-plan, before and after the
             # installs. A final consumed as ANOTHER pipeline's
             # intermediate nets that component share against stock like
             # any other stage (ruling 2026-08-27) — against the FREE
@@ -829,7 +833,8 @@ def _apply_unrefined_credits(conn, ref, merged: dict[int, PlanItem], snapshot):
             item = merged.get(type_id)
             if item is None:
                 continue
-            credit = math.floor(unrefined_qty * base_qty * yield_)
+            # _floor, not math.floor (review 2026-12-05): see the hold's pool.
+            credit = _floor(unrefined_qty * base_qty * yield_)
             if credit > 0:
                 item.in_progress_qty += credit
                 item.alchemy_credit_qty += credit
@@ -963,9 +968,11 @@ def _job_windower(conn, ref):
     jobs are installed simultaneously and never restarted mid-cycle, so
     the window (`max_run_duration_hours`) caps the runs per job; jobs
     longer than the window span multiple cycles (their output counts as
-    in-progress stock, and snapshot_from_state nets them from the slot
-    pool while they run). A job can never exceed the runs on its
-    blueprint copy, and both activities share the in-game 30-day per-job
+    in-progress stock; the slot pools stay the configured pools — a job
+    still running is not netted from them, the alchemy profit tail's
+    capacity alone excepted, ruling (a) 2026-10-31). A job can never
+    exceed the runs on its blueprint copy, and both activities share the
+    in-game 30-day per-job
     run cap (the reaction formula's maxProductionLimit no longer caps
     anything — ruling R2, 2026-09-05). _floor, not math.floor: window /
     time_per_run lands an ulp BELOW an exact integer for many run times
@@ -1480,7 +1487,8 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     cost is BOUGHT (market_buy_qty), the rest — dearer rungs and units
     no market holds — is BUILT, the jobs re-sized to that part. The
     dearer rungs are the only purchase fallback a capacity shortfall
-    may take (market_fallback_qty); a shortfall beyond them is unmet.
+    may take (market_fallback_qty; a saturating reaction adds the cheap
+    rungs its clamp declined — below); a shortfall beyond them is unmet.
     build_savings_per_unit becomes the built units' saving against
     those dearer rungs (the MILP weight), None when nothing dearer
     exists (no fallback: allocated ahead of priced contenders, like an
@@ -1494,7 +1502,12 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     deficit, so its built output is a whole-job multiple: only the units
     those jobs leave uncovered are worth buying (verifier counterexample
     2026-09-06 — Crystallite Alloy bought 200 cheap units on top of jobs
-    that already overshot the need). Two documented edges: the fallback
+    that already overshot the need). The cheap rungs that clamp declines
+    stay on the market, so they join the purchase fallback — a row denied
+    its jobs buys them before it is called unmet (review 2026-12-05); the
+    MILP weight stays the dearer rungs' figure (None with none: priced at
+    the skipped rungs it would go non-positive, and Phase 7 would then buy
+    the whole shortfall uncapped). Two documented edges: the fallback
     counts dearer rungs at the split's own take, so a rung whose
     min_volume exceeds a later capacity shortfall lands unsourced in the
     sourcing pass (badged unsourced); and units past a Jita ladder
@@ -1519,6 +1532,7 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     if cheaper >= units:
         item.build_savings_per_unit = cheaper_cost / units - chain_cost
         return
+    walked_cheaper = cheaper
     if cheaper > 0 and _saturating_reaction(ref, item):
         # Whole-window jobs: buy only what the jobs sized for the rest
         # leave uncovered, never units their overshoot already makes.
@@ -1526,7 +1540,11 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
         jobs = math.ceil(runs / item.max_runs_per_job)
         output = jobs * item.max_runs_per_job * item.portion_size
         cheaper = min(cheaper, max(0, units - output))
-    item.market_fallback_qty = dearer
+    # Every walked rung the split did not buy is a purchase fallback: the
+    # dearer rungs, and the cheap ones the saturating clamp left on the
+    # market (review 2026-12-05 — they were in neither figure, so a row
+    # that lost its job went unmet beside a book that held its units).
+    item.market_fallback_qty = dearer + (walked_cheaper - cheaper)
     if cheaper > 0:
         item.market_buy_qty = cheaper
         _resize_build(ref, item, units - cheaper)
@@ -1841,6 +1859,25 @@ def _sale_net_unit(ref, settings, snapshot: Snapshot, type_id: int) -> float | N
     )
 
 
+def _route_has_unpriced_buy(ref, merged: dict[int, PlanItem], route, price_of) -> bool:
+    """True when the route's formula draws an input the plan would have
+    to BUY that has no price at `price_of` (review 2026-10-31 #27). An
+    input the chain BUILDS (a fuel block with a build row) is exempt.
+    One test for the for-sale cost and the savings candidates (review
+    2026-12-05: the candidates had none, so a route whose own goo had no
+    quote was costed with that goo free and displaced direct jobs)."""
+    for m, _qty in ref.materials(route.formula.blueprint_id, route.formula.activity_id):
+        if price_of(m):
+            continue
+        row = merged.get(m)
+        built = (
+            row is not None and row.buildable and row.recommended_action != "buy"
+        )
+        if not built:
+            return True
+    return False
+
+
 def _route_unit_cost(
     ref, settings, snapshot: Snapshot, merged: dict[int, PlanItem], route, max_runs: int,
     setting, price_of,
@@ -1860,15 +1897,8 @@ def _route_unit_cost(
     yield_ = settings.alchemy_reprocess_yield
     if yield_ <= 0 or route.composite_qty <= 0 or max_runs <= 0:
         return None
-    for m, _qty in ref.materials(route.formula.blueprint_id, route.formula.activity_id):
-        if price_of(m):
-            continue
-        row = merged.get(m)
-        built = (
-            row is not None and row.buildable and row.recommended_action != "buy"
-        )
-        if not built:
-            return None
+    if _route_has_unpriced_buy(ref, merged, route, price_of):
+        return None
     unrefined_cost = _unit_build_cost(
         ref, route.formula.blueprint_id, route.formula.activity_id,
         route.formula.portion_size, setting, 0, snapshot, runs=max_runs,
@@ -2135,7 +2165,8 @@ def _alchemy_pass(
             "time_per_run": time_per_run,
             "max_runs": max_runs,
             "unrefined_cost": unrefined_cost,
-            "out_per_job": math.floor(max_runs * route.composite_qty * yield_),
+            # _floor: the ulp guard again (review 2026-12-05).
+            "out_per_job": _floor(max_runs * route.composite_qty * yield_),
             "depth": depth,
             # A probe row for the unrefined formula's draw (its fuel
             # block is the one input stock must hold — or, where the
@@ -2179,6 +2210,13 @@ def _alchemy_pass(
             # pass as an alchemy row, so the demand vanishes with no unmet
             # flag (review 2026-09-10). Leave the route alone.
             or route.unrefined_id in merged
+            # An input the plan must BUY has no price: _unit_build_cost
+            # would count it at 0 and the route would beat a fully priced
+            # direct build or market price on a saving that is not there,
+            # then ask for jobs whose goo it cannot price (review
+            # 2026-12-05). No comparison is stamped; the route waits for a
+            # price refresh, as the for-sale route does (_route_unit_cost).
+            or _route_has_unpriced_buy(ref, merged, route, landed)
         ):
             continue
         figures = route_figures(route, item)
@@ -3377,7 +3415,7 @@ def _install_check(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
             def profit_per_slot(i: PlanItem) -> float:
                 route = routes.get(i.alchemy_for_type_id)
                 out_per_job = (
-                    math.floor(i.max_runs_per_job * route.composite_qty * yield_) if route else 0
+                    _floor(i.max_runs_per_job * route.composite_qty * yield_) if route else 0
                 )
                 return (
                     (i.alchemy_sale_net_unit or 0.0) - (i.alchemy_route_unit_cost or 0.0)
@@ -3492,7 +3530,9 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
                 if not market_preferred and item.market_fallback_qty is not None:
                     # v1.26: a capacity shortfall can only be bought
                     # from rungs the market actually holds (the ones
-                    # dearer than building); beyond them it is unmet.
+                    # dearer than building, plus the cheap ones a
+                    # saturating row's clamp declined — _market_split);
+                    # beyond them it is unmet.
                     buyable = min(shortfall_qty, item.market_fallback_qty)
                 if buyable > 0:
                     item.recommended_buy_qty = buyable
@@ -4723,7 +4763,7 @@ def snapshot_from_state(
     user ruling R2 2026-09-28). This drops the 2026-08-20 rule that
     netted the pools of MULTI-CYCLE jobs still running past the next
     index run (persisted on the run since v1.27.1): the open run is now
-    re-planned in place on every ESI update, mid-cycle, so jobs already
+    re-planned in place by ▶ Re-plan, mid-cycle, so jobs already
     installed this cycle drop out through stock — their output counts as
     in-progress — and subtracting them from the pool as well would count
     them twice. ESI still stores job_ends; planning no longer reads them.
@@ -4885,7 +4925,8 @@ def _replaceable_run(conn, index_run_id: int) -> int:
 
 
 def _insert_run_row(
-    conn, run_values: dict, stock_at: str | None = None
+    conn, run_values: dict, stock_at: str | None = None,
+    require_no_open_run: bool = False,
 ) -> tuple[int, int]:
     """INSERT a new index_run with the per-run columns in `run_values`;
     (index_run_id, run_number). The run number is assigned inside the
@@ -4904,18 +4945,37 @@ def _insert_run_row(
     them as stock the plan had netted. With the snapshot's time a second
     Plan from the same snapshot also leaves planned_start where it was.
     It can therefore sit before opened_at (and before the previous run's
-    completed_at); the buying windows read opened_at, never it."""
+    completed_at); the buying windows read opened_at, never it.
+
+    require_no_open_run (review 2026-12-05; opt-in, web.run_plan's): the
+    INSERT itself inserts nothing while the newest run is not executed —
+    the mirror of _replace_run_row's in-write test, and for the same
+    reason: a plan takes ~1.6 s, so two /run requests that both read "no
+    open run" before planning each created one, two planned runs in one
+    buying cycle against ruling R1. Nothing inserted → rollback +
+    ValueError. Off by default: engine callers (and the tests) may stack
+    planned runs on purpose."""
     columns = list(run_values)
+    guard = (
+        " WHERE NOT EXISTS (SELECT 1 FROM index_run WHERE status != 'complete' "
+        "AND index_run_id = (SELECT MAX(index_run_id) FROM index_run))"
+        if require_no_open_run else ""
+    )
     cur = conn.execute(
         "INSERT INTO index_run (run_number, planned_start, opened_at, "
         f"status, {', '.join(columns)}) "
-        "SELECT COALESCE(MAX(run_number), 0) + 1, "
+        "SELECT n, "
         "CASE WHEN ? IS NOT NULL AND ? < datetime('now') "
         "THEN ? ELSE datetime('now') END, "
         f"datetime('now'), 'planned', {', '.join('?' for _ in columns)} "
-        "FROM index_run",
+        "FROM (SELECT COALESCE(MAX(run_number), 0) + 1 AS n FROM index_run)"
+        + guard,
         [stock_at, stock_at, stock_at, *(run_values[c] for c in columns)],
     )
+    # rowcount before lastrowid: lastrowid is stale when nothing went in.
+    if cur.rowcount != 1:
+        conn.rollback()
+        raise ValueError("a run was planned meanwhile")
     index_run_id = cur.lastrowid
     run_number = conn.execute(
         "SELECT run_number FROM index_run WHERE index_run_id = ?",
@@ -4935,7 +4995,7 @@ def _replace_run_row(
        (review 2026-09-28: planned_start is costing._pre_plan's cut — a
        purchase dated at or before it counts as stock the plan netted —
        so a ▶ Plan from a stored snapshot hours old must not move the cut
-       past purchases that snapshot never saw; an ESI update's re-plan
+       past purchases that snapshot never saw; a ▶ Re-plan right after an update
        reads the snapshot it just pulled, so its cut is that pull) — plus
        every per-run column the INSERT writes, only WHERE the run is still not
        executed AND still the newest. The test sits inside the write
@@ -5005,6 +5065,7 @@ def plan_index_run(
     backfill: bool = True,
     replace_index_run_id: int | None = None,
     cycle_cut: datetime | str | None = None,
+    require_no_open_run: bool = False,
 ) -> Plan:
     """Run planning phases 2-7 (with the consumption feedback loop) and
     (optionally) persist the index run. output_qty (built-scale expansion
@@ -5040,7 +5101,7 @@ def plan_index_run(
 
     cycle_cut (v1.29 revision 7, user ruling 2026-09-29: final jobs
     started inside the current buying cycle are this cycle's wave; the
-    plan sizes the rest; every ESI update re-plans the open run): the
+    plan sizes the rest; ▶ Re-plan re-plans the open run): the
     moment the current buying cycle opened, an aware datetime or either
     timestamp text (web passes buying.buying_windows' figure — see
     _installed_this_cycle). The Snapshot's job_starts after it become
@@ -5055,7 +5116,13 @@ def plan_index_run(
     wave's stock). None (the default; steady state, a brand-new run
     with no executed predecessor) or a snapshot with no job_starts:
     nothing counts as installed — the full wave, the pre-revision-7
-    plan. The cut's known limits are _installed_this_cycle's."""
+    plan. The cut's known limits are _installed_this_cycle's.
+
+    require_no_open_run (review 2026-12-05; the /run route passes True):
+    a NEW run is created only while the newest run is executed (or there
+    is none), tested inside the INSERT — see _insert_run_row. Otherwise
+    ValueError('a run was planned meanwhile') and nothing changes. No
+    effect with replace_index_run_id or persist=False."""
     if replace_index_run_id is not None:
         if not persist:
             raise ValueError("replace_index_run_id needs persist=True")
@@ -5377,7 +5444,8 @@ def plan_index_run(
     try:
         if replace_index_run_id is None:
             index_run_id, run_number = _insert_run_row(
-                conn, {**run_values, **opening}, stock_at=snapshot.fetched_at
+                conn, {**run_values, **opening}, stock_at=snapshot.fetched_at,
+                require_no_open_run=require_no_open_run,
             )
         else:
             index_run_id, run_number = _replace_run_row(
