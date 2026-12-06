@@ -24,6 +24,7 @@
   <a href="#classes">Build Settings</a>
   <a href="#blacklist">Blacklist</a>
   <a href="#tracked">Tracked Systems</a>
+  <a href="#networth">Net Worth</a>
 </aside>
 
 <div class="settings-main">
@@ -500,10 +501,31 @@
   {% endif %}
 </div>
 
+<div class="panel" id="networth">
+  <h2>Net Worth <span class="muted">— history imported from jEveAssets</span></h2>
+  <p class="muted" style="margin:.2rem 0 .6rem; max-width:80ch">Pick jEveAssets' <b>tracker.json</b> — it sits in the
+  <b>.jeveassets › data</b> folder inside your user folder unless you moved it. Magoo takes the history of the
+  characters and corporations logged in here (matched by name), up to its own first snapshot, and keeps
+  jEveAssets' valuation for those points. Importing again replaces what was imported before — do it after
+  logging in another character, or after jEveAssets has recorded more.</p>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('networth_import_jeve') }}" class="addrow">
+    <input type="hidden" name="next" value="settings">
+    <input type="file" name="tracker" accept=".json,application/json" required aria-label="jEveAssets tracker.json">
+    <button>Import jEveAssets history</button>
+  </form>
+  {% if jeve_imported %}
+  <div style="margin:.6rem 0 0">{{ '{:,}'.format(jeve_imported) }} imported point{{ '' if jeve_imported == 1 else 's' }} on the
+    <a href="{{ url_for('networth_tab', window='all') }}">Net Worth tab</a>.
+    <form class="inline" method="post" action="{{ url_for('networth_import_jeve_remove') }}"
+          data-confirm="Remove the {{ jeve_imported }} points imported from jEveAssets? Magoo's own snapshots stay; you can import the file again.">
+      <button class="mini danger" title="delete the imported points; Magoo's own snapshots stay">remove</button></form></div>
+  {% else %}<p class="muted" style="margin:.6rem 0 0">Nothing imported.</p>{% endif %}
+</div>
+
 <div class="savebar">
   <span class="muted">Saves everything above, the alchemy Never run list
-    included, except the Production Blacklist and tracked systems, which
-    have their own buttons.</span>
+    included, except the Production Blacklist, tracked systems and the
+    Net Worth import, which have their own buttons.</span>
   <button class="primary" form="settings-form">Save settings</button>
 </div>
 </div>

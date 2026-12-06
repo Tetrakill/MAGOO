@@ -120,7 +120,16 @@ def test_ledger_page_never_pulled_and_windows(seeded_client):
     html = seeded_client.get("/ledger").get_data(as_text=True)
     assert 'class="active">Ledger</a>' in html
     assert "No sales data yet" in html
-    assert ">30 days</a>" in html and "/ledger?window=all" in html and ">All</a>" in html
+    # the view drop-down (2026-12-05): five choices, 1 year the default (user ruling 2026-12-06), no tabs
+    import re
+    assert 'id="window-pick"' in html and 'class="subnav"' not in html
+    assert re.findall(r'<option value="(\w+)" (selected)?', html) == [
+        ("1", ""), ("7", ""), ("30", ""), ("365", "selected"), ("all", "")]
+    assert '<option value="7" selected>7 days</option>' in seeded_client.get(
+        "/ledger?window=7").get_data(as_text=True)
+    # a bookmarked 90-day link still works and shows what it is showing
+    assert '<option value="90" selected>90 days</option>' in seeded_client.get(
+        "/ledger?window=90").get_data(as_text=True)
     assert "<h1>Ledger</h1>" in html
     for path in ("/ledger?window=all", "/ledger?window=bogus", "/ledger?window=7", "/ledger?rows=all"):
         assert seeded_client.get(path).status_code == 200, path

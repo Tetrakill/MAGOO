@@ -1689,7 +1689,9 @@ def test_a_fourteen_stamped_database_in_the_old_shape_gains_the_columns_and_the_
     indexes = {r["name"]: r for r in conn.execute("PRAGMA index_list(alchemy_hold_release)")}
     assert indexes["alchemy_hold_release_sale"]["unique"] == 1
     assert "alchemy_hold_release_hold" in indexes
-    assert not (tmp_path / "backups").exists()  # no bump, no snapshot
+    # Schema 15 (Net Worth) made 14 an older stamp: the upgrade is a bump
+    # now, so the pre-upgrade snapshot is taken, named for what it found.
+    assert (tmp_path / "backups" / f"magoo-pre-{store.__version__}-s14.sqlite").exists()
     row = _row(conn, run1)
     assert (row["planned_qty"], row["route_unit_cost"], row["chain_units"]) == (500, 12.5, None)
     assert row["yield_"] == store.get_settings(conn).alchemy_reprocess_yield
@@ -1845,14 +1847,18 @@ def test_a_dropped_proposal_on_an_executed_uncovered_window_is_no_plan_figure(co
     assert ferro.composite_id not in bites and bites[hyper.composite_id].remaining == 500
 
 
-def _sell_order(conn, order_id, type_id, remain, issued, owner=A):
-    """An open sell order of `owner` on the market, issued at `issued`."""
+def _sell_order(conn, order_id, type_id, remain, issued, owner=A, duration=0):
+    """An open sell order of `owner` on the market, issued at `issued`.
+    Duration 0 (unknown): holds.bites reads the listings by the wall clock,
+    and a real duration on these fixed 2026 issue dates would lapse the
+    order as the calendar moves on (ledger._order_lapsed, 2026-12-05
+    review) — the expiry rule has its own tests with an explicit now."""
     conn.execute(
         "INSERT INTO sale_order (order_id, owner_kind, owner_id, source_feed, type_id, price, "
         "volume_total, volume_remain, location_id, duration, issued, state, first_seen_at, "
-        "last_seen_at) VALUES (?, 'character', ?, 'character', ?, 1e6, ?, ?, 60003760, 90, ?, "
+        "last_seen_at) VALUES (?, 'character', ?, 'character', ?, 1e6, ?, ?, 60003760, ?, ?, "
         "'open', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
-        (order_id, owner, type_id, remain, remain, issued),
+        (order_id, owner, type_id, remain, remain, duration, issued),
     )
     conn.commit()
 
@@ -1928,6 +1934,14 @@ def test_real_listed_lots_are_attributed_by_issue_date_up_to_the_delivered_unrel
     _sell_order(conn, 2, route.composite_id, 300, "")
     assert ledger.listed_lots(conn, [route.composite_id]) == {route.composite_id: [("", 300)]}
     assert bite() == (room1 + q2, 300, room1 + q2 - 300)
+    # Still stored as open but past issued + duration (2026-12-05 review):
+    # not a listing, so it takes nothing off the hide. Issued in hold 1's
+    # life in 2026-09 for 30 days — lapsed by any wall clock from now on.
+    conn.execute("DELETE FROM sale_order")
+    conn.commit()
+    _sell_order(conn, 3, route.composite_id, 300, in_life, duration=30)
+    assert ledger.listed_lots(conn, [route.composite_id]) == {route.composite_id: []}
+    assert bite() == (room1 + q2, 0, room1 + q2)
 
 
 def _fill_world(conn, ref):

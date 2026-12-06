@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 # _MIGRATIONS grows, so an older build meets a clear refusal rather than
 # a 'no such column' traceback. Databases written before v1.21 carry 0,
 # which reads as 'older' — exactly right, since they predate the stamp.
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pipeline (
@@ -695,6 +695,59 @@ CREATE TABLE IF NOT EXISTS industry_job_pull (
 );
 -- jobs_covered walks the log in order once per window read.
 CREATE INDEX IF NOT EXISTS industry_job_pull_at ON industry_job_pull (pulled_at);
+
+-- Net Worth tab (schema 15, user request 2026-12-03): one row per ESI
+-- update that completed a whole-account capture (magoo/networth.py).
+-- A capture is all-or-nothing: a feed or price failure writes no row, so
+-- a point on the graph is never a partial sum. captured_at is UTC
+-- 'YYYY-MM-DD HH:MM:SS'. unpriced_types counts the held types no price
+-- was on file for (valued 0); gaps is json [[owner_kind, owner_id,
+-- family], ...] — feeds a counted owner could not read (no role / scope).
+-- Rows are history: nothing prunes them. source NULL = Magoo's own
+-- capture; 'jeveassets' = a point imported from jEveAssets' tracker file
+-- (user request 2026-12-04), valued at jEveAssets' prices, not Jita
+-- sell — only ever dated before Magoo's first own capture, and replaced
+-- wholesale by a re-import.
+CREATE TABLE IF NOT EXISTS net_worth_snapshot (
+    snapshot_id    INTEGER PRIMARY KEY,
+    captured_at    TEXT NOT NULL,
+    unpriced_types INTEGER NOT NULL DEFAULT 0,
+    gaps           TEXT,
+    source         TEXT
+);
+CREATE INDEX IF NOT EXISTS net_worth_snapshot_at ON net_worth_snapshot (captured_at);
+
+-- The ISK each owner held in each component at a snapshot, frozen at the
+-- prices of that moment. component: wallet / assets / sell_orders /
+-- buy_escrow / manufacturing / contracts / couriers (networth.COMPONENTS;
+-- no CHECK, so a later component needs no table rebuild). Stored per
+-- owner so the per-owner Count net worth toggle is honoured at READ time
+-- over the whole history.
+CREATE TABLE IF NOT EXISTS net_worth_value (
+    snapshot_id INTEGER NOT NULL REFERENCES net_worth_snapshot ON DELETE CASCADE,
+    owner_kind  TEXT NOT NULL CHECK (owner_kind IN ('character','corporation')),
+    owner_id    INTEGER NOT NULL,
+    component   TEXT NOT NULL,
+    isk         REAL NOT NULL,
+    PRIMARY KEY (snapshot_id, owner_kind, owner_id, component)
+);
+
+-- What the LATEST snapshot was made of, per owner x component x type —
+-- replaced wholesale by every capture (the audit view: top holdings and
+-- the unpriced list). price NULL = no price on file (valued 0);
+-- price_source: 'jita' (Jita 4-4 cheapest sell), 'structure' (the
+-- structure market's cheapest sell, only where Jita has none), 'refined'
+-- (an unrefined or compressed item: the value of what it refines into).
+CREATE TABLE IF NOT EXISTS net_worth_holding (
+    owner_kind   TEXT NOT NULL,
+    owner_id     INTEGER NOT NULL,
+    component    TEXT NOT NULL,
+    type_id      INTEGER NOT NULL,
+    quantity     INTEGER NOT NULL,
+    price        REAL,
+    price_source TEXT,
+    PRIMARY KEY (owner_kind, owner_id, component, type_id)
+);
 """
 
 # Columns added after the original schema; applied idempotently.
@@ -1169,7 +1222,7 @@ _MIGRATIONS = (
     # on_hand_qty − on_hand_from_ore_qty. NULL = planned before the
     # credit existed; every reader treats NULL as 0.
     "ALTER TABLE index_run_item ADD COLUMN on_hand_from_ore_qty INTEGER",
-    # R1 + A3: the open run is re-planned IN PLACE on every ESI update, so
+    # R1 + A3: the open run is re-planned IN PLACE by ▶ Re-plan, so
     # planned_start ("when the plan was last computed") moves forward
     # each time. opened_at is when the run was FIRST planned — the
     # engine's INSERT writes datetime('now') and the in-place replace
@@ -1181,7 +1234,7 @@ _MIGRATIONS = (
     "ALTER TABLE index_run ADD COLUMN opened_at TEXT",
     # Review 2026-09-28, reshaped by the 2026-09-29 ruling (revision 7:
     # final jobs started inside the current buying cycle are this
-    # cycle's wave; the plan sizes the rest; every ESI update re-plans
+    # cycle's wave; the plan sizes the rest; ▶ Re-plan re-plans
     # the open run — the B1 stop rule is gone): per product, one
     # [start_date, units] pair per manufacturing/reaction job ESI
     # reports (active, paused, ready AND delivered — a delivered job must
@@ -1277,6 +1330,23 @@ _MIGRATIONS = (
     "CREATE UNIQUE INDEX IF NOT EXISTS alchemy_hold_release_sale "
     "ON alchemy_hold_release (source, ref_id, index_run_id, composite_type_id) "
     "WHERE ref_id IS NOT NULL",
+    # Schema 15 (user request 2026-12-03): the Net Worth tab values the
+    # WHOLE account — every authed character and corporation, wherever
+    # its assets sit — and each owner has its own Count net worth toggle
+    # on the ESI tab, default on. Off skips that owner's capture pulls
+    # and, honoured at read time too, leaves its stored history out of
+    # the graph (networth.counted_owners).
+    "ALTER TABLE pool_character ADD COLUMN count_net_worth INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE esi_corp ADD COLUMN count_net_worth INTEGER NOT NULL DEFAULT 1",
+    # Under the unreleased schema 15 (2026-12-04, no bump): a dev copy
+    # that already has the table gains the import marker.
+    "ALTER TABLE net_worth_snapshot ADD COLUMN source TEXT",
+    # 1 while the Net Worth tab still offers the jEveAssets history
+    # import (first use); cleared by the first import or by "hide" —
+    # after that the import lives under Settings > Net Worth only (user
+    # request 2026-12-05). Read by networth.import_prompt, not by the
+    # Settings dataclass.
+    "ALTER TABLE settings ADD COLUMN networth_import_prompt INTEGER NOT NULL DEFAULT 1",
 )
 
 # Persisted ESI state so planning is decoupled from the (slow) ESI pull.
@@ -1553,20 +1623,46 @@ def _backup_before_migrating(conn: sqlite3.Connection) -> None:
     # before the stamp — still gets its own snapshot instead of finding
     # "its" file already there and writing none.
     dest = dest_dir / f"magoo-pre-{__version__}-s{_user_version(conn)}.sqlite"
-    if dest.exists():
-        return  # already snapshotted for this version; never overwrite
+    # A 0-byte file is not a snapshot (review 2026-12-05): builds before
+    # the temp-name write below left one behind when the backup failed,
+    # and it must not stand in for the real thing.
+    try:
+        if dest.exists() and dest.stat().st_size > 0:
+            return  # already snapshotted for this version; never overwrite
+    except OSError:
+        pass
+    # Written under a temp name and renamed only once whole (review
+    # 2026-12-05): sqlite3.connect creates the file before a single page
+    # is copied, so a backup that failed (disk full) or was killed left
+    # an empty or partial magoo-pre-*.sqlite that the guard above took
+    # for "already snapshotted" — the next start then ran the one-way
+    # migration with no backup at all. The temp name matches neither the
+    # guard nor _AUTO_BACKUP, so a leftover is never counted or kept.
+    tmp = _sidecar(dest, ".tmp")
+    leftovers = (tmp, _sidecar(tmp, "-journal"), _sidecar(tmp, "-wal"),
+                 _sidecar(tmp, "-shm"))
     try:
         if conn.in_transaction:
             conn.commit()
         dest_dir.mkdir(parents=True, exist_ok=True)
-        target = sqlite3.connect(dest)
+        # A killed process cannot run its own cleanup: clear what it left
+        # BEFORE connecting, or the partial file is opened as the target.
+        for path in leftovers:
+            path.unlink(missing_ok=True)
+        target = sqlite3.connect(tmp)
         try:
             conn.backup(target)
         finally:
             target.close()
+        tmp.replace(dest)
         log.info("wrote pre-upgrade backup %s", dest)
         _prune_backups(dest_dir)
     except (OSError, sqlite3.Error) as exc:
+        for path in leftovers:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
         log.warning(
             "could not write a pre-upgrade backup to %s (%s); continuing",
             dest,

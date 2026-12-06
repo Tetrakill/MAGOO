@@ -19,6 +19,9 @@ datas = [
     # Jinja loads these off disk at render time; PyInstaller does not collect
     # .html on its own, and without them every page is a TemplateNotFound.
     (str(PROJECT / "magoo" / "templates"), "magoo/templates"),
+    # Flask serves these off disk too: the vendored uPlot the Net Worth
+    # graph is drawn with (v1.32). Without them the graph is blank.
+    (str(PROJECT / "magoo" / "static"), "magoo/static"),
 ]
 # httpx verifies TLS against certifi's bundle — needed for ESI and the SDE.
 datas += collect_data_files("certifi")

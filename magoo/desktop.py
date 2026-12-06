@@ -43,6 +43,15 @@ STARTUP_TIMEOUT = 30.0
 # ---------------------------------------------------------------------------
 
 
+# The health probe never goes through a proxy (review 2026-12-05): the
+# default urllib opener takes one from HTTP_PROXY or the Windows Internet
+# Settings and has no implicit loopback bypass, so on a proxied machine
+# every probe was sent to a proxy that cannot reach this loopback and the
+# launcher reported a server that never answered. update.fetch_latest
+# keeps the default opener — that call does need the proxy.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def probe_health(port: int, timeout: float = 1.5) -> dict | None:
     """Ask whoever owns the port whether they are Magoo.
 
@@ -53,7 +62,7 @@ def probe_health(port: int, timeout: float = 1.5) -> dict | None:
     """
     url = f"http://localhost:{port}/magoo/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _LOCAL_OPENER.open(url, timeout=timeout) as resp:
             payload = json.load(resp)
     except Exception:  # noqa: BLE001 - anything here just means "not Magoo"
         return None

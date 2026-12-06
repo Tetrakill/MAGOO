@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets as pysecrets
 import sqlite3
 import threading
@@ -45,6 +46,7 @@ from . import (
     holds,
     ledger,
     market,
+    networth,
     sdeimport,
     store,
     update,
@@ -61,6 +63,27 @@ STRUCTURE_CHOICES = (
     (config.STRUCTURE_TYPE_ATHANOR, "Athanor"),
     (config.STRUCTURE_TYPE_TATARA, "Tatara"),
 )
+
+def isk_sig(value, digits: int = 4) -> str:
+    """Abbreviated ISK at `digits` significant figures — the Net Worth and
+    Ledger tabs' figure (user ruling 2026-12-05: four): 2,071B / 775.4B /
+    45.52B / 5.800B / 535.3M / 12.50K / 376. Rounded to the significant
+    figures FIRST, so 999.96M reads 1.000B, never 1,000.0M. Full figure
+    belongs in a title= next to it, as for isk_short."""
+    if value is None:
+        return "—"
+    sign = "−" if value < 0 else ""
+    v = abs(value)
+    if v == 0:
+        return "0"
+    v = float(f"{v:.{digits}g}")
+    for unit, div in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if v >= div:
+            n = v / div
+            whole = len(str(int(n + 1e-9)))            # digits before the point
+            return f"{sign}{n:,.{max(0, digits - whole)}f}{unit}"
+    return f"{sign}{v:,.0f}"
+
 
 def _sde_message(status: dict) -> str:
     """One human-readable line for an sdeimport.ImportJob status dict —
@@ -772,7 +795,13 @@ def _alchemy_section(ref, settings_, items, run_holds=None, quotes=None) -> list
         # cut trims them first, so the plan's count overstates under one.
         per_job = int(i["max_runs_per_job"] or 0) * int(i["portion_size"] or 1)
         sale_jobs = math.ceil(sale_units / per_job) if per_job and sale_units else 0
-        new_sale_qty = int(sale_units * route.composite_qty * yield_) if route else 0
+        # Review 2026-12-05: quantity x base x yield is a float product —
+        # 100 x 0.57 reads 56.99999999999999 — so the floor rounds the
+        # noise away first, as the engine's credit does.
+        new_sale_qty = (
+            math.floor(round(sale_units * route.composite_qty * yield_, 9))
+            if route else 0
+        )
         # Sell qty is the pile (plus, on the open run, the new jobs' share);
         # the ACTIVE quantity is what is still to sell — the hold's unsold
         # remainder while it lives plus the new jobs' share — and is what
@@ -846,13 +875,15 @@ def _alchemy_section(ref, settings_, items, run_holds=None, quotes=None) -> list
                     and composite["alchemy_output_qty"]
                     and not cut
                     else (
-                        int(chain_units * route.composite_qty * yield_)
+                        math.floor(
+                            round(chain_units * route.composite_qty * yield_, 9)
+                        )
                         if route
                         else 0
                     )
                 ),
                 "recovered": [
-                    (ref.type_info(m).name, int(qty * q * yield_))
+                    (ref.type_info(m).name, math.floor(round(qty * q * yield_, 9)))
                     for m, q in (route.recovered if route else ())
                 ],
                 "benchmark_unit": benchmark,
@@ -1056,7 +1087,7 @@ def _alchemy_sales(
 # What this cycle's inputs cost to BUY, what the plan counted on hand and
 # what the pool purchased — Required · On Hand · Remaining · Purchased ·
 # Ladder · Δ since revision 6 (user ruling R4 2026-09-28; the open run is
-# re-planned in place on every ESI update, so nothing is subtracted from
+# re-planned in place by ▶ Re-plan, so nothing is subtracted from
 # the plan here). Nothing is entered (user rulings 2026-09-28, R1): the
 # ESI update
 # stores the pool's wallet buys and the item exchanges it accepted, and
@@ -1708,7 +1739,7 @@ def _cycle_cut(conn) -> datetime | None:
     """The moment the current buying cycle opened — the cut every plan
     passes to engine.plan_index_run (v1.29 revision 7, user ruling
     2026-09-29: final jobs started inside the current buying cycle are
-    this cycle's wave; the plan sizes the rest; every ESI update re-plans
+    this cycle's wave; the plan sizes the rest; ▶ Re-plan re-plans
     the open run). One source: buying.buying_windows, never re-derived
     here (contract review amendment 6).
 
@@ -1741,6 +1772,20 @@ def _cycle_cut(conn) -> datetime | None:
     return max(executed) if executed else None
 
 
+def _stale_since(conn, planned_start) -> str | None:
+    """The newest ESI update's fetched_at when it is NEWER than a plan
+    made at `planned_start`, else None. Since the user's ruling of
+    2026-12-04 an ESI update never re-plans, so this is the ordinary
+    state between an update and the next ▶ Re-plan: the plan's buy list
+    nets none of the stock or purchases pulled since."""
+    newest = conn.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
+    newest_at = costing._when(newest)
+    plan_at = costing._when(planned_start)
+    if newest_at is not None and plan_at is not None and newest_at > plan_at:
+        return newest
+    return None
+
+
 def _cut_label(cut: datetime | None) -> str | None:
     """A cycle cut as the page prints it — 'YYYY-MM-DD HH:MM' UTC."""
     if cut is None:
@@ -1754,8 +1799,9 @@ def _plan_snapshot_cut(conn, planned_start) -> tuple[str | None, bool]:
     of 2026-09-28). Planning never pulls ESI: it nets the newest snapshot
     persisted by planned_start (engine.snapshot_from_state), so its
     on_hand_qty / in_progress_qty are the hangar and jobs at THAT
-    snapshot's fetched_at. After an update-time re-plan (R1 — the re-plan
-    follows the pull in the same request) that is the pull just made;
+    snapshot's fetched_at. After a ▶ Re-plan pressed right after an
+    update (it reads the snapshot that pull stored) that is the pull
+    just made;
     after a ▶ Plan it can be hours older. Snapshots are pruned to the last
     five (store.save_esi_snapshot) and index_run stores no snapshot time,
     so when none that old is left the answer falls back to planned_start
@@ -1812,9 +1858,10 @@ def _buy_tab_context(
     cycle.
 
     Revision 6 (user rulings 2026-09-28). R1: one run per buying cycle,
-    kept live — every ⟳ Update from ESI re-plans the open run IN PLACE
-    from the stock, jobs and prices it just pulled, so the plan's buy
-    list already nets everything bought that reached a tracked system.
+    re-planned IN PLACE — by ▶ Re-plan since the user's ruling of
+    2026-12-04, no longer by every ⟳ Update from ESI — from the stored
+    stock, jobs and prices, so a plan made since the last update already
+    nets everything bought that reached a tracked system.
     R4: the page therefore subtracts NOTHING from the plan —
 
     - Required (_required_of) — what the cycle needs of the item in
@@ -1866,12 +1913,10 @@ def _buy_tab_context(
     assets, so the re-plan cannot net it and it still reads as Remaining;
     a row with Purchased > 0 and Remaining > 0 carries an "in transit?"
     cue, and the page caption says so. A live plan older than the newest
-    ESI update (`stale_since`: that update's re-plan was skipped — nothing
-    to plan from — or failed; review 2026-09-28) nets nothing since it
-    was made: the captions say so instead and the transit cue is off.
-    `stale_legacy` marks a stale run no v1.29 build ever planned
-    (opened_at NULL — a v1.28 plan whose updates never re-planned
-    anything); its copy names no skipped re-plan.
+    ESI update (`stale_since` — the ordinary state between an update and
+    the next ▶ Re-plan since the user's ruling of 2026-12-04) nets
+    nothing since it was made: the captions say so instead and the
+    transit cue is off.
 
     Rows (C14.4) are revision 2's — in Minerals, Moon Materials and Gas
     the END-RESULT raws at their demand (direct + compressed-covered),
@@ -1926,33 +1971,16 @@ def _buy_tab_context(
     )
     # The On Hand title's "as of": the ESI update this plan read.
     stock_at, stock_exact = _plan_snapshot_cut(conn, planned_start)
-    # The open run is the live one (R1): only its plan follows the ESI
-    # updates, so only there can a purchase read as "still in transit".
+    # The open run is the live one: only it can still be re-planned, so
+    # only there can a purchase read as "still in transit".
     live = not superseded and run["status"] != buying.RUN_EXECUTED
-    # Review 2026-09-28: a live plan is STALE when an ESI update landed
-    # after it was planned — that update's re-plan was skipped (nothing to
-    # plan from: no active pipeline or prices) or failed and rolled back.
-    # Revision 7 (user ruling 2026-09-29) removed the final-installs stop
-    # rule, and a snapshot that did not refresh saves no newer row
-    # (esi.refresh_state saves it last), so neither can make a plan stale
-    # (contract review amendment 11). Its buy list then nets none of
-    # the stock or purchases since, so the page must not claim "what you
-    # bought is off Remaining already", nor blame transit for a purchase
-    # already in the hangar. `stale_since` is that newer update's time.
-    stale_since = None
-    if live:
-        newest = conn.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
-        newest_at = costing._when(newest)
-        plan_at = costing._when(planned_start)
-        if newest_at is not None and plan_at is not None and newest_at > plan_at:
-            stale_since = newest
-    # Pre-release review 2026-09-30: a run no v1.29 build has planned or
-    # re-planned (opened_at NULL — the engine's INSERT and the replace's
-    # COALESCE both set it) was planned when an ESI update never
-    # re-planned anything, so its staleness blames no skipped re-plan:
-    # every open run carried over from v1.28 is stale on the first view
-    # after the upgrade. The copy then says so neutrally.
-    stale_legacy = stale_since is not None and _row_value(run, "opened_at") is None
+    # A live plan is STALE when an ESI update landed after it was planned
+    # (user ruling 2026-12-04: an update never re-plans — ▶ Re-plan does).
+    # Its buy list then nets none of the stock or purchases since, so the
+    # page must not claim "what you bought is off Remaining already", nor
+    # blame transit for a purchase already in the hangar. `stale_since` is
+    # that newer update's time.
+    stale_since = _stale_since(conn, planned_start) if live else None
 
     def sources_of(lines):
         return _line_sources(
@@ -2348,7 +2376,6 @@ def _buy_tab_context(
         structure_label=structure_label,
         live=live,
         stale_since=stale_since,
-        stale_legacy=stale_legacy,
         # The margin the Settings read NOW: it is not persisted on the run,
         # so the Required title names it as today's setting, never as the
         # one this plan used (review 2026-09-28).
@@ -2851,6 +2878,10 @@ class LoginBroker:
                 del self._pending[state]
 
 
+# The largest tracker.json the jEveAssets import reads (review 2026-12-05).
+_TRACKER_MAX_BYTES = 64 * 1024 * 1024
+
+
 def _persistent_secret() -> str:
     """Stable session secret across restarts (a per-process random one
     invalidated every session — and broke in-flight SSO logins whenever
@@ -2864,10 +2895,15 @@ def _persistent_secret() -> str:
     sessions reset when Magoo restarts."""
     path = config.DATA_DIR / "secret_key"
     try:
-        secret = path.read_text().strip()
-        if secret:
+        # Review 2026-12-05: read bytes and accept only what this function
+        # writes (token_hex). read_text() decoded with the locale codec, so
+        # a damaged file raised UnicodeDecodeError out of create_app() on
+        # every launch, and a zero-filled one became an all-NUL secret. A
+        # damaged file now falls through and is rewritten.
+        secret = path.read_bytes().decode("ascii", "ignore").strip()
+        if re.fullmatch(r"[0-9a-f]{32,}", secret):
             return secret
-    except OSError:
+    except (OSError, ValueError):
         pass
     secret = pysecrets.token_hex(32)
     try:
@@ -2891,17 +2927,30 @@ def create_app() -> Flask:
     # because the dev server accepts any Host. Browsers always send Origin
     # on cross-site POSTs; same-origin fetch/form POSTs carry a loopback
     # Origin and pass. /sso/callback is a GET and unaffected.
+    # Review 2026-12-05: the Origin's PORT must be this server's too — a
+    # page served from another loopback port (a dev server, another local
+    # tool) is a different origin and must not post here either.
     _LOCAL = ("127.0.0.1", "localhost", "::1")
 
     @app.before_request
     def _local_only():
-        host = urlsplit("//" + request.host).hostname  # strips [::1] brackets and port
+        try:
+            here = urlsplit("//" + request.host)
+            host, port = here.hostname, here.port  # strips [::1] brackets
+        except ValueError:
+            abort(403)
         if host not in _LOCAL:
             abort(403)
         if request.method == "POST":
             origin = request.headers.get("Origin")
-            if origin and urlsplit(origin).hostname not in _LOCAL:
-                abort(403)
+            if origin:
+                try:
+                    there = urlsplit(origin)
+                    same = there.hostname in _LOCAL and there.port == port
+                except ValueError:  # a port that is not a number
+                    same = False
+                if not same:
+                    abort(403)
 
     @app.errorhandler(sqlite3.OperationalError)
     def _db_busy(exc):
@@ -3084,6 +3133,8 @@ def create_app() -> Flask:
         and telling those apart is what that tab is for. Tooltips only:
         the visible cell stays abbreviated (the Full-Figure Rule)."""
         return f"{value:,.2f}" if value is not None else "—"
+
+    app.add_template_filter(isk_sig, "isk4")
 
     @app.template_filter("isk_short")
     def isk_short(value):
@@ -4022,6 +4073,7 @@ def create_app() -> Flask:
             # Display order: alphabetical by label (user request
             # 2026-08-31). config.ITEM_CLASSES itself stays append-only —
             # seeding and the save loop key by name, not position.
+            jeve_imported=networth.imported_count(c),
             item_classes=sorted(config.ITEM_CLASSES, key=CLASS_LABELS.get),
             thukker_classes=config.THUKKER_CLASSES,
             structures=STRUCTURE_CHOICES,
@@ -4160,7 +4212,7 @@ def create_app() -> Flask:
     def character_toggle(character_id, flag):
         if flag not in (
             "include_assets", "include_job_slots", "count_assets",
-            "count_sales", "count_buys",
+            "count_sales", "count_buys", "count_net_worth",
         ):
             abort(400)
         c = conn()
@@ -4275,7 +4327,7 @@ def create_app() -> Flask:
     def corp_toggle(corporation_id, flag):
         if flag not in (
             "count_assets", "count_wallet", "count_jobs", "count_sales",
-            "count_buys",
+            "count_buys", "count_net_worth",
         ):
             abort(400)
         c = conn()
@@ -4371,32 +4423,40 @@ def create_app() -> Flask:
         exchanges it accepted), the alchemy settle (user rulings
         2026-10-31: the sales just pulled are matched against the for-sale
         holds, which the loader reads from the job rows the snapshot step
-        just wrote — before the re-plan reads the holds), the price
-        refresh (user request 2026-09-08 — one button keeps the Ledger's
-        quotes, undercut verdicts and contract splits current), the
-        re-plan of the open run in place (v1.29 revision 6, user ruling
-        R1 2026-09-28 — _replan_open_run: one run per buying cycle, kept
-        live; skipped with a note when no run is open, the snapshot did
-        not refresh or there is nothing to plan from — since revision 7
-        (user ruling 2026-09-29) never because the cycle's final jobs are
-        installing: the plan counts them as this cycle's wave and sizes
-        the rest), then purchase matching (buying.assign_purchases,
+        just wrote), the price refresh (user request 2026-09-08 — one
+        button keeps the Ledger's quotes, undercut verdicts and contract
+        splits current), purchase matching (buying.assign_purchases,
         contract review C1): it runs AFTER the prices so a bought
         contract's reference prices (R7) come from this refresh, and even
-        when ESI is down, since it reads local rows only. The snapshot has
+        when ESI is down, since it reads local rows only — and, since
+        schema 15, the net worth capture (_capture_net_worth).
+
+        It does NOT plan (user ruling 2026-12-04, replacing v1.29 revision
+        6's R1 "every update re-plans the open run"): the open run keeps
+        its plan until ▶ Re-plan on the Index Runs pages (run_plan), which
+        reads the snapshot and prices stored here. The flash says so when
+        a run is open, and the run pages show the plan as behind the
+        update (_stale_since).
+
+        The snapshot has
         committed before the sales step starts, the sales step never
         raises for scope, role, token, rate-limit or network trouble (each
         owner × family records its own status), a failed settle rolls
         back and is said in the flash, a price failure only leaves the
-        cache unchanged, a re-plan failure rolls back and leaves the run's
-        previous plan, and a matching failure leaves every run's purchases
-        as they were, so no step can lose another's data. One flash
-        carries all six outcomes; `next=ledger` returns to the Ledger tab
-        instead of the dashboard."""
+        cache unchanged, and a matching failure leaves every run's
+        purchases as they were, so no step can lose another's data. One
+        flash carries every outcome; `next=ledger` / `next=networth`
+        return to that tab instead of the dashboard."""
         import time as _time
 
         if request.form.get("next") == "ledger":
             target = url_for("ledger", window=request.form.get("window") or None)
+        elif request.form.get("next") == "networth":
+            target = url_for(
+                "networth_tab",
+                window=request.form.get("window") or None,
+                show=request.form.get("show") or None,
+            )
         else:
             target = url_for("dashboard")
         if not sde_ready():
@@ -4409,47 +4469,66 @@ def create_app() -> Flask:
         esi_down = False
         snapshot_fresh = False
         t0 = _time.monotonic()
-        try:
-            state = esi.refresh_state(conn(), ref())
-            snapshot_fresh = True
-            parts.append(
-                f"ESI refreshed in {_time.monotonic() - t0:.0f}s: "
-                f"{len(state['on_hand'])} types on hand, "
-                f"{sum(state['active_jobs'].values())} active jobs"
-            )
-        except httpx.TransportError as exc:
-            # ESI unreachable: the sales pull would only stack failures.
-            parts.append(
-                f"ESI refresh failed ({exc}) — the previous snapshot is "
-                "unchanged; try again once ESI recovers"
-            )
-            esi_down = True
-        except httpx.HTTPError as exc:
-            parts.append(
-                f"ESI refresh failed ({exc}) — the previous snapshot is "
-                "unchanged; try again once ESI recovers"
-            )
-        except RuntimeError as exc:
-            # A dead refresh token: retrying cannot help, so surface the
-            # re-auth guidance alone without the "once ESI recovers" tail.
-            # Other characters' sales feeds may still answer, so step 2 runs.
-            parts.append(f"{exc} — the previous snapshot is unchanged")
-        if esi_down:
-            ledger.mark_skipped(conn(), "ESI unavailable — sales pull skipped")
-            parts.append("sales pull skipped — ESI unavailable")
-        else:
+        # Net Worth (schema 15): the payloads this pull reads are kept for
+        # the capture at the end, which values the same asset pages.
+        # Review 2026-12-05: the block spans the sales step too — the
+        # Ledger files the open orders and contracts listings it read, and
+        # the capture used to fetch both again seconds later, where one
+        # 429 cost the whole snapshot. Each step keeps its own guard, so
+        # nothing escapes the block and `raw` holds whatever was filed
+        # before a step failed.
+        with esi.raw_capture() as raw:
             try:
-                parts.append(ledger.summary_line(ledger.pull_sales(conn(), ref())))
-            except Exception as exc:  # noqa: BLE001 — the _after_sde_import precedent
-                # A bug in the sales step must not 500 a request whose
-                # snapshot already saved; the stored ledger is untouched.
-                log.exception("sales pull failed")
+                state = esi.refresh_state(conn(), ref())
+                snapshot_fresh = True
                 parts.append(
-                    f"sales pull failed ({exc}) — the stored ledger is unchanged"
+                    f"ESI refreshed in {_time.monotonic() - t0:.0f}s: "
+                    f"{len(state['on_hand'])} types on hand, "
+                    f"{sum(state['active_jobs'].values())} active jobs"
                 )
+            except httpx.TransportError as exc:
+                # ESI unreachable: the sales pull would only stack failures.
+                parts.append(
+                    f"ESI refresh failed ({exc}) — the previous snapshot is "
+                    "unchanged; try again once ESI recovers"
+                )
+                esi_down = True
+            except httpx.HTTPError as exc:
+                parts.append(
+                    f"ESI refresh failed ({exc}) — the previous snapshot is "
+                    "unchanged; try again once ESI recovers"
+                )
+            except RuntimeError as exc:
+                # A dead refresh token: retrying cannot help, so surface the
+                # re-auth guidance alone without the "once ESI recovers" tail.
+                # Other characters' sales feeds may still answer, so step 2 runs.
+                parts.append(f"{exc} — the previous snapshot is unchanged")
+            if esi_down:
+                ledger.mark_skipped(conn(), "ESI unavailable — sales pull skipped")
+                parts.append("sales pull skipped — ESI unavailable")
+            else:
+                try:
+                    parts.append(ledger.summary_line(ledger.pull_sales(conn(), ref())))
+                except Exception as exc:  # noqa: BLE001 — the _after_sde_import precedent
+                    # A bug in the sales step must not 500 a request whose
+                    # snapshot already saved; the stored ledger is untouched.
+                    # Review 2026-12-05: a writer that raised mid-transaction
+                    # (anything but sqlite3.Error, which it rolls back itself)
+                    # left its rows pending on this connection, and the next
+                    # step's commit would have stored them.
+                    log.exception("sales pull failed")
+                    try:
+                        conn().rollback()
+                    except sqlite3.Error:
+                        pass
+                    parts.append(
+                        f"sales pull failed ({exc}) — the stored ledger is unchanged"
+                    )
         # User rulings 2026-10-31: the sales just pulled release the
-        # for-sale holds before the re-plan below reads them (the loader
-        # sees the snapshot step's job rows); a failed settle is said.
+        # for-sale holds — for the Ledger now and for the next ▶ Re-plan
+        # (run_plan settles again itself; the update never plans, ruling
+        # 2026-12-04). The loader sees the snapshot step's job rows; a
+        # failed settle is said.
         _matched, settle_clause = _settle_holds(conn())
         if settle_clause:
             parts.append(settle_clause)
@@ -4460,18 +4539,55 @@ def create_app() -> Flask:
                 price_message, _ok = _refresh_prices_now()
             except Exception as exc:  # noqa: BLE001 — same guard as the sales step
                 log.exception("price refresh failed")
+                try:
+                    conn().rollback()  # review 2026-12-05, as the sales step
+                except sqlite3.Error:
+                    pass
                 price_message = f"price refresh failed ({exc}) — cached prices are unchanged"
             parts.append(price_message)
-        # v1.29 revision 6 (ruling R1): the open run follows the update —
-        # re-planned in place from what was just pulled, BEFORE matching,
-        # so contract k and the unplanned-ore conversion see the fresh
-        # plan. Guarded inside; its clause says when and why it skipped.
-        parts.append(_replan_open_run(conn(), snapshot_fresh))
+        # User ruling 2026-12-04: the update no longer re-plans the open
+        # run — ▶ Re-plan on the Index Runs page does, from the snapshot
+        # and prices stored here. The flash says the plan is now behind.
+        if snapshot_fresh:
+            pending = _plan_action()
+            if pending["open_id"] is not None:
+                parts.append(
+                    f"run {pending['open_number']} not re-planned — "
+                    f"▶ Re-plan run {pending['open_number']} on Index Runs "
+                    "applies this update"
+                )
         match_message, _ok = _assign_purchases(conn())
         if match_message:
             parts.append(match_message)
+        worth_clause = _capture_net_worth(conn(), raw, snapshot_fresh)
+        if worth_clause:
+            parts.append(worth_clause)
         flash(" — ".join(parts))
         return redirect(target)
+
+    def _capture_net_worth(c, raw: dict, snapshot_fresh: bool) -> str | None:
+        """The update's last step (schema 15): one whole-account net worth
+        snapshot, valued at Jita sell (networth.capture). It runs last so
+        the structure market's rows are this update's, and only on top of
+        a snapshot pull that succeeded — a capture is whole or it is not
+        written, so a failure here costs a point on the graph and nothing
+        else. Returns the flash clause, None when there is nothing to say
+        (no character logged in, or no owner counted)."""
+        if not c.execute("SELECT 1 FROM pool_character LIMIT 1").fetchone():
+            return None
+        if not snapshot_fresh:
+            return "net worth not recorded — the ESI snapshot did not refresh"
+        try:
+            return networth.summary_line(networth.capture(c, ref(), raw))
+        except networth.CaptureSkipped as exc:
+            return f"net worth not recorded — {exc}"
+        except Exception as exc:  # noqa: BLE001 — the sales step's guard
+            log.exception("net worth capture failed")
+            c.rollback()
+            return (
+                f"net worth not recorded ({exc}) — a snapshot is whole or "
+                "not written; the next update records one"
+            )
 
     def _refresh_prices_now():
         """The price pull (parallel, ESI-guideline compliant), shared by
@@ -4634,6 +4750,15 @@ def create_app() -> Flask:
                     )
                 except Exception as exc:
                     # 403 = no docking access; keep the regional refresh.
+                    # Review 2026-12-05: the structure refresh deletes the
+                    # structure's rows before it re-inserts them and
+                    # commits last, so a failure in between is rolled back
+                    # here (the regional refresh has already committed) —
+                    # a later step's commit must not store the deletion.
+                    try:
+                        c.rollback()
+                    except sqlite3.Error:
+                        pass
                     message += f" — structure market failed: {exc}"
                 else:
                     if capital_finals:
@@ -4886,9 +5011,9 @@ def create_app() -> Flask:
 
     def _plan_inputs(c, r, settings_):
         """(snapshot, skip, notes): everything plan_index_run reads, built
-        ONE way for the ▶ Plan button and the ESI update's re-plan (v1.29
-        revision 6, contract review A4), so the two can never plan
-        differently. `skip` is None, or (kind, message) — kind
+        ONE way for the ▶ Plan button — the one planner since the user's
+        ruling of 2026-12-04 (until then the ESI update's re-plan shared
+        it: v1.29 revision 6, contract review A4). `skip` is None, or (kind, message) — kind
         'pipelines' / 'prices' / 'esi' — when there is nothing to plan
         from; `notes` are warnings to flash beside the plan (the Max Buy
         structure basis with no cached buy orders). Local rows only: no
@@ -4995,96 +5120,44 @@ def create_app() -> Flask:
             )
         return stamps
 
-    def _plan_summary(plan) -> str:
-        """"N buys, M jobs" — the re-plan's flash clause."""
-        items = plan.items.values()
-        buys = sum(
-            1 for i in items
-            if (i.recommended_buy_qty or 0) > 0
-            or (getattr(i, "compressed_covered_qty", 0) or 0) > 0
-        )
-        jobs = sum(int(i.jobs_allocated or 0) for i in items)
-        return (
-            f"{buys} buy{'s' if buys != 1 else ''}, "
-            f"{jobs} job{'s' if jobs != 1 else ''}"
-        )
+    def _plan_action() -> dict:
+        """What the ▶ Plan / ▶ Re-plan button does right now (user ruling
+        2026-12-04: planning is its own button on the Index Runs pages,
+        never a step of the ESI update). `open_id` / `open_number` — the
+        open run it would re-plan in place (buying.collecting_run_id),
+        None when the next press plans a new cycle; `blocked` — why it
+        cannot plan yet, else None; `stale_since` — the newest ESI
+        update's time when it is newer than the open run's plan (the plan
+        nets nothing pulled since), else None. Local rows only."""
+        c = conn()
+        open_id = buying.collecting_run_id(c)
+        number = planned = None
+        if open_id is not None:
+            number, planned = c.execute(
+                "SELECT run_number, planned_start FROM index_run "
+                "WHERE index_run_id = ?", (open_id,),
+            ).fetchone()
+        if not sde_ready():
+            blocked = "download the game data first — step 1 of setup"
+        elif not store.active_pipelines(c):
+            blocked = "add an active pipeline first"
+        elif store.latest_esi_snapshot(c) is None:
+            blocked = "run an ESI update first"
+        else:
+            blocked = None
+        return {
+            "open_id": open_id,
+            "open_number": number,
+            "planned_start": planned,
+            "blocked": blocked,
+            "stale_since": (
+                _stale_since(c, planned) if open_id is not None else None
+            ),
+        }
 
-    def _replan_open_run(c, snapshot_fresh: bool) -> str:
-        """The ESI update's re-plan step (v1.29 revision 6, user ruling R1
-        2026-09-28): re-plan the open run IN PLACE from the stock, jobs and
-        prices this update just pulled, so every tab reads the cycle as it
-        stands now. Returns the flash clause; never raises.
-
-        The open run is buying.collecting_run_id — the newest run while it
-        is not executed (contract review A1), the same run the matcher
-        files purchases under and a superseded run's Buy tab points at.
-        Skipped, with a clause saying why (A4): no open run (after Mark
-        executed — ▶ Plan opens the next cycle); the snapshot step did not
-        succeed in THIS request (re-planning from the previous snapshot
-        would move planned_start past purchases the plan never saw);
-        nothing to plan from (no active pipelines, prices or snapshot).
-        A failure rolls back — the engine already rolled its own write
-        back — and leaves the run's previous plan in place; a ValueError
-        (the run was executed or a newer one made meanwhile) is a skip.
-
-        Revision 7 (user ruling 2026-09-29, "the real fix"): no stop rule
-        any more. Revision 6 skipped this re-plan once the cycle's final
-        jobs were installing (review B1), because a final was planned at
-        its full requested quantity whatever its own jobs in flight. Now
-        the plan passes _cycle_cut: final jobs started after it are THIS
-        cycle's wave (engine Phase 4 sizes only the rest, and the
-        intermediates below keep their targets), so a re-plan after the
-        installs plans the remainder, not the wave again."""
-        try:
-            open_id = buying.collecting_run_id(c)
-        except Exception as exc:  # noqa: BLE001 — the sales-step precedent
-            log.exception("finding the open run failed")
-            return f"re-plan skipped ({exc})"
-        if open_id is None:
-            if c.execute("SELECT 1 FROM index_run LIMIT 1").fetchone() is None:
-                return (
-                    "no open run to re-plan — ▶ Plan index run plans the "
-                    "first cycle"
-                )
-            return (
-                "no open run to re-plan — the newest run is executed; "
-                "▶ Plan index run opens the next cycle"
-            )
-        number = c.execute(
-            "SELECT run_number FROM index_run WHERE index_run_id = ?",
-            (open_id,),
-        ).fetchone()[0]
-        if not snapshot_fresh:
-            return (
-                f"run {number} not re-planned — the ESI snapshot did not "
-                "refresh, so it keeps its previous plan"
-            )
-        try:
-            r = ref()
-            settings_ = store.get_settings(c)
-            snapshot, skip, notes = _plan_inputs(c, r, settings_)
-            if skip is not None:
-                return f"run {number} not re-planned — {skip[1]}"
-            plan = engine.plan_index_run(
-                c, r, snapshot, replace_index_run_id=open_id,
-                cycle_cut=_cycle_cut(c),
-            )
-        except ValueError as exc:
-            return f"run {number} not re-planned — {exc}"
-        except Exception as exc:  # noqa: BLE001 — the sales-step precedent
-            log.exception("re-plan failed")
-            try:
-                c.rollback()
-            except sqlite3.Error:
-                pass
-            return (
-                f"re-plan failed ({exc}) — run {number} keeps its previous "
-                "plan"
-            )
-        message = f"run {plan.run_number} re-planned: {_plan_summary(plan)}"
-        if notes:
-            message += " — " + "; ".join(notes)
-        return message
+    # The run pages' macro (m.plan_button) calls it lazily, so only the
+    # pages that draw the button pay for it.
+    app.jinja_env.globals["plan_action"] = _plan_action
 
     @app.post("/run")
     def run_plan():
@@ -5101,7 +5174,7 @@ def create_app() -> Flask:
         created only when none is open, i.e. after Mark executed.
 
         Revision 7 (user ruling 2026-09-29): it passes the same
-        _cycle_cut as the ESI update's re-plan, so final jobs started
+        _cycle_cut on every press, so final jobs started
         inside the current buying cycle count as this cycle's wave and
         the plan sizes only the rest."""
         c = conn()
@@ -5130,15 +5203,37 @@ def create_app() -> Flask:
         _matched, settle_clause = _settle_holds(c)
         if settle_clause:
             flash(settle_clause)
+        # Review 2026-12-05: a press that found no open run plans a NEW
+        # cycle — the engine refuses it (ValueError, below) when another
+        # press opened a run in the meantime, instead of adding a second.
         try:
             plan = engine.plan_index_run(
                 c, r, snapshot, replace_index_run_id=open_id,
-                cycle_cut=_cycle_cut(c),
+                cycle_cut=_cycle_cut(c), require_no_open_run=open_id is None,
             )
         except ValueError as exc:
             # The open run was executed (or a newer one made) while this
             # plan ran: nothing changed — say so and show the runs.
-            flash(f"run not re-planned — {exc}; nothing changed")
+            flash(
+                f"run not {'re-planned' if open_id is not None else 'planned'}"
+                f" — {exc}; nothing changed"
+            )
+            return redirect(url_for("runs"))
+        except Exception as exc:  # noqa: BLE001 — the sales-step precedent
+            # User ruling 2026-12-04: this button is the only thing that
+            # plans now, so it carries the guard the ESI update's re-plan
+            # step had — the engine rolled its own write back; say what
+            # failed and leave the run's previous plan in place.
+            log.exception("planning failed")
+            try:
+                c.rollback()
+            except sqlite3.Error:
+                pass
+            flash(
+                f"re-plan failed ({exc}) — "
+                + ("the open run keeps its previous plan"
+                   if open_id is not None else "no run was planned")
+            )
             return redirect(url_for("runs"))
         # A plan moves the buying windows (a new run opens its own, R2; a
         # re-plan moves planned_start, which the windows no longer read
@@ -5974,7 +6069,7 @@ def create_app() -> Flask:
         settings_ = store.get_settings(c)
         view = ledger.build_view(
             c, ref(), settings_, window,
-            fmt_isk=app.jinja_env.filters["isk_short"],
+            fmt_isk=isk_sig,
             fmt_qty=app.jinja_env.filters["qty"],
             show_all_rows=request.args.get("rows") == "all",
         )
@@ -5988,6 +6083,110 @@ def create_app() -> Flask:
             sde_build=ref().sde_build(),
             pool_size=pool_size,
         )
+
+    # -- net worth -----------------------------------------------------------
+
+    @app.route("/networth", endpoint="networth_tab")
+    def networth_tab():
+        """Net worth over time (schema 15): the snapshots every ESI update
+        records, drawn from stored rows alone. ?window= 1 / 7 / 30 / 365 /
+        all; ?show= the components the chart draws (absent = all)."""
+        c = conn()
+        pool_size = c.execute("SELECT COUNT(*) FROM pool_character").fetchone()[0]
+        window = networth.normalise_window(request.args.get("window"))
+        if not sde_ready():
+            return render_template(
+                "networth.html", view=None, window=window, sde_build=None,
+                pool_size=pool_size,
+            )
+        view = networth.build_view(
+            c, ref(), window, networth.parse_shown(request.args.get("show")),
+            fmt_isk=isk_sig,
+        )
+        return render_template(
+            "networth.html",
+            view=view,
+            window=window,
+            settings=store.get_settings(c),
+            sde_build=ref().sde_build(),
+            pool_size=pool_size,
+        )
+
+    @app.post("/networth/import-jeve")
+    def networth_import_jeve():
+        """Import jEveAssets' tracker history from the file the user
+        picked (user requests 2026-12-04 / 12-05): an upload, so nothing
+        is assumed about where jEveAssets keeps it. The owners Magoo
+        knows by name, points before Magoo's own first capture,
+        replacing any earlier import (networth.import_jeve). A
+        successful import ends the tab's first-use offer; from then on
+        the import lives under Settings."""
+        c = conn()
+        back = (
+            url_for("settings") + "#networth"
+            if request.form.get("next") == "settings"
+            else url_for("networth_tab", window="all")
+        )
+        upload = request.files.get("tracker")
+        if upload is None or not upload.filename:
+            flash("jEveAssets history not imported — choose the tracker.json file first")
+            return redirect(back)
+        # Review 2026-12-05: the upload is read with a cap (years of
+        # tracker history are a few MB; the app sets no global
+        # MAX_CONTENT_LENGTH because other forms post without a bound).
+        body = upload.read(_TRACKER_MAX_BYTES + 1)
+        if len(body) > _TRACKER_MAX_BYTES:
+            flash(
+                "jEveAssets history not imported — that file is larger than "
+                f"{_TRACKER_MAX_BYTES // (1024 * 1024)} MB, which no "
+                "tracker.json is"
+            )
+            return redirect(back)
+        try:
+            result = networth.import_jeve(c, networth.parse_jeve(body))
+        except (ValueError, OverflowError, OSError, sqlite3.IntegrityError) as exc:
+            # import_jeve skips a malformed point itself and rolls back on
+            # anything else; the wider catch is the backstop that keeps a
+            # damaged file a flash instead of a 500 (review 2026-12-05).
+            flash(f"jEveAssets history not imported — {exc}")
+            return redirect(back)
+        if not result.owners:
+            flash(
+                "jEveAssets history not imported — none of the "
+                f"{result.ignored_owners} owners in that file is a character or "
+                "corporation logged in here (they are matched by name; a "
+                "corporation appears after the first ESI update)"
+            )
+            return redirect(back)
+        if not result.snapshots:
+            flash(
+                "jEveAssets history not imported — that file holds no point "
+                "older than Magoo's own first snapshot"
+            )
+            return redirect(back)
+        networth.hide_import_prompt(c)
+        flash(
+            f"imported {result.snapshots} jEveAssets points for "
+            f"{', '.join(result.owners)} ({result.first[:10]} to "
+            f"{result.last[:10]}), at jEveAssets' own prices — "
+            f"{result.ignored_owners} other owners in the file were left out. "
+            "Import again or remove them under Settings › Net Worth"
+        )
+        return redirect(url_for("networth_tab", window="all"))
+
+    @app.post("/networth/import-jeve/hide")
+    def networth_import_jeve_hide():
+        """End the Net Worth tab's first-use offer without importing."""
+        networth.hide_import_prompt(conn())
+        return redirect(url_for("networth_tab", window=request.form.get("window") or None))
+
+    @app.post("/networth/import-jeve/remove")
+    def networth_import_jeve_remove():
+        c = conn()
+        removed = networth.remove_jeve_import(c)
+        c.commit()
+        flash(f"removed {removed} imported jEveAssets points")
+        return redirect(url_for("settings") + "#networth")
 
     @app.route("/profit")
     def profit():
@@ -6305,12 +6504,13 @@ def create_app() -> Flask:
         # Reopening moves the window bound back (R2): re-file now (C1).
         message = "run reopened — excluded from cost history"
         # v1.29 revision 6 (contract review A6): reopening the newest run
-        # makes it the OPEN run again, and the next ESI update re-plans it
-        # in place — its executed plan is not kept. Say so.
+        # makes it the OPEN run again, and the next ▶ Re-plan re-plans it
+        # in place (user ruling 2026-12-04: an ESI update no longer does)
+        # — its executed plan is then not kept. Say so.
         if buying.collecting_run_id(c) == index_run_id:
             message += (
-                "; it is the open run again — the next ESI update re-plans "
-                "it from current stock"
+                "; it is the open run again — ▶ Re-plan re-plans it from "
+                "current stock"
             )
         # User rulings 2026-10-31: a hold the ending run's Mark executed
         # dropped is live again (ruling b) — say so (review #125).

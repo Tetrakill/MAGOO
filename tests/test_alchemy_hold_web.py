@@ -342,8 +342,11 @@ def _refresh(client, monkeypatch, scenario: Scenario) -> str:
     test_runs_list pattern): the snapshot step writes the scenario's job
     rows (the pull logged now, as refresh_state does) and a snapshot with
     its hangar / in-flight / job starts; the sales pull stores the
-    scenario's wallet sells and logs itself; prices stay cached. Returns
-    the flash page, unescaped."""
+    scenario's wallet sells and logs itself; prices stay cached. Then,
+    while a run is open, ▶ Re-plan (POST /run) — since the user's ruling
+    of 2026-12-04 the update itself never re-plans, and these scenarios
+    are "pull, then re-plan". Returns the update's flash page followed by
+    the re-plan's, unescaped."""
     monkeypatch.setattr(market, "refresh_prices", lambda *a, **k: (0, 0, 0))
     monkeypatch.setattr(market, "fetch_adjusted_prices", lambda: {})
     monkeypatch.setattr(esi, "character_with_scope", lambda conn, scope: None)
@@ -386,7 +389,13 @@ def _refresh(client, monkeypatch, scenario: Scenario) -> str:
     monkeypatch.setattr(ledger, "pull_sales", fake_pull)
     resp = client.post("/esi/refresh", follow_redirects=True)
     assert resp.status_code == 200
-    return _u(resp.get_data(as_text=True))
+    page = _u(resp.get_data(as_text=True))
+    assert "re-planned:" not in page  # the update plans nothing
+    if "applies this update" in page:  # a run is open
+        replan = client.post("/run", follow_redirects=True)
+        assert replan.status_code == 200
+        page += _u(replan.get_data(as_text=True))
+    return page
 
 
 def _install_run(w: World, sc: Scenario, *, first_job_id=90000, hulls=True):
@@ -649,7 +658,7 @@ def test_installs_seen_by_the_update_anchor_the_hold_and_the_re_plan_lists_no_ph
     sc = Scenario()
     ids, end = _install_run(w, sc, hulls=False)
     flash = _refresh(seeded_client, monkeypatch, sc)
-    assert "run 1 re-planned: " in flash and "not re-planned" not in flash
+    assert "index run 1 re-planned in place" in flash and "run not re-planned" not in flash
     hold = _hold(ref, w.run_id, w.composite)
     assert hold.installed_units == w.jobs * w.per
     assert hold.for_sale_unrefined == w.sale_units
@@ -2556,7 +2565,7 @@ def test_the_esi_update_settles_holds_after_the_sales_pull_and_before_the_prices
 def test_a_failed_settle_is_said_and_rolled_back(seeded_client, monkeypatch):
     """Reviews #34 / #96: a settle that raises leaves no open transaction
     and no partial row; the update's flash names the failure and the
-    prices and re-plan still run."""
+    prices still run."""
     c = _state()
     _add_character(c)
     c.close()
@@ -2579,4 +2588,4 @@ def test_a_failed_settle_is_said_and_rolled_back(seeded_client, monkeypatch):
     monkeypatch.setattr(ledger, "settle_alchemy_holds", boom)
     page = _u(seeded_client.post("/esi/refresh", follow_redirects=True).get_data(as_text=True))
     assert "alchemy holds not settled (database is locked) — hold figures lag until the next update" in page
-    assert calls == ["prices"] and "re-plan" in page
+    assert calls == ["prices"]

@@ -81,7 +81,14 @@ def test_disabled_actions_explain_their_prerequisites(fresh_client):
     html = fresh_client.get("/").get_data(as_text=True)
     # ESI refresh gates on the game data existing first.
     assert "download the game data first" in html
-    assert "needs pipelines and an ESI update first" in html
+    # Review 2026-12-05: the dashboard's plan button is the run pages'
+    # macro (m.plan_button over web._plan_action) — one reason, the first
+    # thing missing, instead of the dashboard's own hand-rolled copy.
+    assert (
+        '<button class="primary" disabled '
+        'title="download the game data first — step 1 of setup">'
+    ) in " ".join(html.split())
+    assert "▶ Plan index run</button>" in " ".join(html.split())
     # The prices-only button is gone from the dashboard (user ruling
     # 2026-09-11): the ESI update already pulls prices as its third step,
     # and the Planning profit view keeps a button for prices alone.

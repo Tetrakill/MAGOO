@@ -22,10 +22,11 @@ realized costing (costing._apply_purchases) prices what was actually paid.
   freeze. Reopen / re-execute moves the bound.
 
   Revision 6 (user ruling R1, 2026-09-28; contract review A3): the open
-  run is re-planned IN PLACE on every ESI update, which moves its
-  planned_start to "now" each time. The first window therefore opens at
+  run is re-planned IN PLACE by ▶ Re-plan, which moves its
+  planned_start to the snapshot's fetched_at each time (now when there
+  is none). The first window therefore opens at
   opened_at — written once when the run is first planned and never moved
-  by a re-plan — not at planned_start; otherwise every update would empty
+  by a re-plan — not at planned_start; otherwise every re-plan would empty
   the open run's window and the first executed run would lose the
   cycle's earlier purchases. planned_start keeps meaning "when the plan
   was last computed" (costing's pre-plan cut). A run superseded by a NEW

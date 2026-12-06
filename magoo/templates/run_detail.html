@@ -19,14 +19,19 @@
     in cost history. What it bought, and what you paid, is on the
     <a href="{{ url_for('run_detail', index_run_id=run.index_run_id, view='buy') }}">Buy tab</a>.</span>
   {% else %}
-  {# v1.29 revision 6 (rulings R1, R2; contract review A8): the open run is
-     re-planned in place on every ESI update, always against the whole
-     configured slot pools — jobs already installed count through their
-     output in progress, not as busy slots. #}
+  {# User ruling 2026-12-04: the open run is re-planned in place by
+     ▶ Re-plan, never by an ESI update — always against the whole
+     configured slot pools (v1.29 revision 6, R2): jobs already installed
+     count through their output in progress, not as busy slots. #}
+  {% set pa = plan_action() %}
+  {% set is_open = pa.open_id == run.index_run_id %}
   <span class="cap">Which jobs to install this cycle, sized from your stock,
     in-flight jobs and prices as they stood when this run was last planned
-    ({{ run.planned_start }} UTC){% if not superseded %} — every ⟳ Update
-    from ESI re-plans it in place from current stock. The slot counts
+    ({{ run.planned_start }} UTC){% if is_open and pa.stale_since %}. The
+    ESI update of {{ pa.stale_since }} UTC is newer: stock, jobs and
+    prices pulled since are not counted until you ▶ Re-plan{% elif is_open %} — the
+    newest ESI update. An ESI update does not re-plan it; ▶ Re-plan
+    does{% endif %}{% if not superseded %}. The slot counts
     assume every configured line is free: jobs you already installed count
     through their output in progress, not as busy slots{% endif %}. What to
     buy for them — and where — is on
@@ -35,6 +40,7 @@
     cycle.</span>
   {% endif %}
   <div class="actions">
+    {% if run.status != 'complete' and is_open is defined and is_open %}{{ m.plan_button(pa) }}{% endif %}
     {% if run.status != 'complete' %}
     <form method="post"
           action="{{ url_for('run_complete', index_run_id=run.index_run_id) }}"

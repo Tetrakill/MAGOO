@@ -4,10 +4,10 @@
 
 {# The Buy tab (v1.29; revision 6, user rulings 2026-09-28): what this
    cycle needs to buy, what ESI says you hold and what you purchased —
-   with nothing to enter. One run per buying cycle, kept live (R1): every
-   ⟳ Update from ESI re-plans the open run in place from the stock, jobs
-   and prices it just pulled, so the page subtracts nothing from the plan
-   (R4). Columns: Required (what the cycle needs in total) · On Hand (the
+   with nothing to enter. One run per buying cycle (R1), re-planned in
+   place by ▶ Re-plan (user ruling 2026-12-04 — no longer by every
+   ⟳ Update from ESI) from the stored stock, jobs and prices, so the page
+   subtracts nothing from the plan (R4). Columns: Required (what the cycle needs in total) · On Hand (the
    stock the plan counted) · Remaining (the plan's buy — every Multibuy
    block lists it) · Purchased (the cycle's purchases, from ESI) · Ladder ·
    Δ. Realized costing (the Profit tab, the Ledger's cost vintages) prices
@@ -84,27 +84,18 @@
   <h1>{{ m.run_title(run, superseded) }}</h1>
   {% if live and stale_since %}
   <span class="cap">What this cycle still needs to buy — as last planned,
-    {{ run.planned_start }} UTC. {% if stale_legacy %}This plan was made
-    before Magoo re-planned the open run on every ESI update (or that
-    update could not re-plan it), so it predates the ESI update of
-    {{ stale_since }} UTC: stock and purchases since then are not netted,
-    and Remaining and the Multibuy can list units you already hold.
-    ▶ Re-plan run {{ run.run_number }} on the dashboard, or ⟳ Update from
-    ESI, applies them.{% else %}The ESI update of {{ stale_since }} UTC did
-    not re-plan it (its flash said why: nothing to plan from — no active
-    pipeline or prices — or the re-plan failed), so stock and purchases
-    since then are not netted: Remaining and the
-    Multibuy can list units you already hold. ▶ Re-plan on the dashboard
-    applies them.{% endif %} Purchased is this cycle's wallet buys and accepted item
+    {{ run.planned_start }} UTC. The ESI update of {{ stale_since }} UTC
+    is newer, so stock and purchases since then are not netted: Remaining
+    and the Multibuy can list units you already hold. ▶ Re-plan run
+    {{ run.run_number }} applies them. Purchased is this cycle's wallet buys and accepted item
     exchanges of every character and corporation with Count buys on
     (<a href="{{ url_for('characters') }}">ESI tab</a>); realized cost —
     the Profit tab and the Ledger's cost vintages — prices those units at
     what was paid.</span>
   {% elif live %}
-  <span class="cap">What this cycle still needs to buy. Every ⟳ Update from
-    ESI re-plans this run in place from the stock, jobs and prices it
-    pulls — last planned {{ run.planned_start }} UTC — and Required, On
-    Hand, Remaining and the Multibuy follow it: what you bought that
+  <span class="cap">What this cycle still needs to buy — planned
+    {{ run.planned_start }} UTC from the newest ESI update, so Required, On
+    Hand, Remaining and the Multibuy are current: what you bought that
     reached a tracked system is on hand, so it is off Remaining already.
     On Hand counts only stock ESI shows in your tracked systems — units
     bought but still in transit (a courier from Jita) are not on hand yet
@@ -121,6 +112,7 @@
     the buying cycle it falls in. Realized cost — the Profit tab and the
     Ledger's cost vintages — prices those units at what was paid.</span>
   {% endif %}
+  {% if live %}<div class="actions">{{ m.plan_button(plan_action()) }}</div>{% endif %}
 </div>
 {% set active = 'buy' %}
 {% include "_run_subnav.html" %}
@@ -147,7 +139,7 @@
   <div class="stat">
     <span class="label">Remaining</span>
     <span class="value {% if buy_summary.units_remaining %}warn{% endif %}"
-          title="{{ buy_summary.remaining_total|isk }} ISK — the {{ buy_summary.units_remaining|qty }} units the plan buys, at the ladder's landed price{% if live and stale_since %}; the plan predates the ESI update of {{ stale_since }} UTC ({{ 'it was not re-planned then' if stale_legacy else 'its re-plan was skipped' }}), so stock and purchases since are not netted — ▶ Re-plan applies them{% elif live %}; stock that reached a tracked system is already off it, units still in transit are not{% endif %}">{{ buy_summary.remaining_total|isk_short }}</span>
+          title="{{ buy_summary.remaining_total|isk }} ISK — the {{ buy_summary.units_remaining|qty }} units the plan buys, at the ladder's landed price{% if live and stale_since %}; the plan predates the ESI update of {{ stale_since }} UTC (an update does not re-plan), so stock and purchases since are not netted — ▶ Re-plan applies them{% elif live %}; stock that reached a tracked system is already off it, units still in transit are not{% endif %}">{{ buy_summary.remaining_total|isk_short }}</span>
   </div>
   <div class="stat">
     <span class="label">Purchased</span>
@@ -187,10 +179,10 @@
 {% if multibuy_all['items'] %}
 <p class="muted">The plan's buy list, at its sell-ladder split between the
   two markets.{% if live and stale_since %} It predates the ESI update of
-  {{ stale_since }} UTC{{ ' and has not been re-planned since' if stale_legacy else ', which did not re-plan it' }}: what you bought or
+  {{ stale_since }} UTC: what you bought or
   received since is NOT off it — check Purchased, or ▶ Re-plan to net
-  it.{% elif live %} Every ⟳ Update from ESI re-plans it from
-  current stock, so what you bought that reached a tracked system is off
+  it.{% elif live %} It was planned from the newest ESI update, so
+  what you bought that reached a tracked system is off
   it already — units still in transit are not (check Purchased).{% endif %}
   Units the plan could not source are in neither block here (each
   group's own list, below, carries them).</p>

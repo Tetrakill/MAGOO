@@ -7,6 +7,17 @@
    from the calling template's context. plan_time=false switches the
    ledger phrasing for the live view. #}
 
+{# ▶ Plan / ▶ Re-plan (user ruling 2026-12-04: planning is its own
+   button on the Index Runs pages — an ESI update no longer re-plans).
+   `pa` is plan_action(): the open run it would re-plan in place, why it
+   cannot plan yet, and whether the plan is behind the newest update. #}
+{% macro plan_button(pa) -%}
+    <form method="post" action="{{ url_for('run_plan') }}">
+      <button class="primary" {% if pa.blocked %}disabled title="{{ pa.blocked }}"{% elif pa.open_id %}title="re-plan run {{ pa.open_number }} in place from the stored ESI snapshot and prices — no network{% if pa.stale_since %}; the ESI update of {{ pa.stale_since }} UTC is newer than its plan{% endif %}. A new run starts after you mark this one executed"{% else %}title="plan the next cycle's run from the stored ESI snapshot and prices — no network"{% endif %}>
+        {% if pa.open_id %}▶ Re-plan run {{ pa.open_number }}{% else %}▶ Plan index run{% endif %}</button>
+    </form>
+{%- endmacro %}
+
 {% macro run_title(run, superseded) -%}
   Index Run {{ run.run_number }}
     <span class="badge {% if run.status == 'complete' %}good{% else %}accent{% endif %}">{{ run.status }}</span>{% if superseded %}

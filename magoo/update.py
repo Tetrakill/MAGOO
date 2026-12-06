@@ -31,11 +31,40 @@ log = logging.getLogger(__name__)
 CHECK_INTERVAL = timedelta(hours=24)
 TIMEOUT_SECONDS = 5.0
 
-# The first <entry> of the Atom feed is the newest release; its title is the
-# tag, with or without a leading "v".
-_ENTRY_TITLE = re.compile(
-    r"<entry>.*?<title>\s*v?([0-9][0-9.]*)\s*</title>", re.DOTALL
+# Every <entry> of the Atom feed is a release and its title carries the
+# tag, with or without a leading "v". ALL of them are read and the
+# numerically highest wins (review 2026-12-05): the feed is ordered by
+# commit date, not version (see is_newer), and the old first-match
+# pattern also ran straight past a newest entry whose title was not a
+# bare version ("Magoo v1.32.0") and silently took an older one.
+_ENTRY = re.compile(r"<entry>(.*?)(?:</entry>|\Z)", re.DOTALL)
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.DOTALL)
+# The lookahead keeps a version glued to a suffix out ("v1.32.0-rc1",
+# "v1.32.0rc1", "v1.32.0-beta.2"): the old bare-title pattern never read
+# a pre-release as a release, and reading the whole title must not start
+# to — the banner links to /releases/latest, which would not show it. It
+# also stops the match backtracking to a shorter number ("1.32").
+_TITLE_VERSION = re.compile(
+    r"v?(\d+(?:\.\d+)+)(?![0-9A-Za-z]|[-+.][0-9A-Za-z])"
 )
+_BARE_VERSION = re.compile(r"\s*v?(\d+)\s*")
+
+
+def _newest_in_feed(body: str) -> str | None:
+    """The highest version any entry title names, None if none does."""
+    best = None
+    for entry in _ENTRY.finditer(body):
+        title = _TITLE.search(entry.group(1))
+        if title is None:
+            continue
+        found = _TITLE_VERSION.search(title.group(1)) or _BARE_VERSION.fullmatch(
+            title.group(1)
+        )
+        if found is None or parse_version(found.group(1)) is None:
+            continue
+        if best is None or is_newer(found.group(1), best):
+            best = found.group(1)
+    return best
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -88,8 +117,7 @@ def fetch_latest(etag: str | None = None) -> tuple[str | None, str | None]:
             new_etag = resp.headers.get("ETag") or etag
     except Exception:  # noqa: BLE001 - offline, 304, rate limit: all the same
         return None, etag
-    found = _ENTRY_TITLE.search(body)
-    return (found.group(1) if found else None), new_etag
+    return _newest_in_feed(body), new_etag
 
 
 # ---------------------------------------------------------------------------

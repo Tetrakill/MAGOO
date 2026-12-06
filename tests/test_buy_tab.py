@@ -2537,7 +2537,7 @@ def test_only_the_live_run_asks_whether_a_purchase_is_in_transit(seeded_client):
     assert badge.startswith("40 purchased this cycle, and the plan still buys 100")
     flat = " ".join(html.unescape(page).split())
     assert "units bought but still in transit (a courier from Jita) are not on hand yet" in flat
-    assert "Every ⟳ Update from ESI re-plans this run in place" in flat
+    assert "from the newest ESI update, so Required, On Hand, Remaining and the Multibuy are current" in flat
     c.execute(
         "UPDATE index_run SET status = 'complete', completed_at = "
         "'2026-09-22 00:00:00' WHERE index_run_id = ?", (run_id,),
@@ -2593,58 +2593,58 @@ def _group_header(page, label):
 def test_a_live_plan_older_than_the_last_esi_update_says_nothing_is_netted(
     seeded_client,
 ):
-    """Review 2026-09-28 (P1): when an ESI update landed after the live
-    plan — its re-plan was skipped (nothing to plan from) or failed — the
-    plan nets none of the stock or purchases since. The page must not say
-    what was bought "is off Remaining already", nor ask whether a
-    purchase already in the hangar is in transit: the caption, the
-    Remaining title and the Multibuy text name the newer update and
-    ▶ Re-plan instead. With no newer update the live wording returns.
-
-    v1.29 revision 7 (user ruling 2026-09-29; contract review amendment
-    11): the final-installs stop rule is gone and a snapshot that did not
-    refresh saves no newer row, so the caption names only the two causes
-    left — never the cycle's final jobs installing."""
+    """User ruling 2026-12-04 (the copy dates from the review of
+    2026-09-28, P1): an ESI update never re-plans, so a live plan older
+    than the newest update nets none of the stock or purchases since.
+    The page must not say what was bought "is off Remaining already", nor
+    ask whether a purchase already in the hangar is in transit: the
+    caption, the Remaining title and the Multibuy text name the newer
+    update and ▶ Re-plan instead — the button is on the page — and blame
+    no skipped or failed re-plan. One wording, whatever build opened the
+    run (opened_at set or NULL). With no newer update the live wording
+    returns."""
     c = _state()
     run_id = _run(c)          # planned 2026-09-20; the fixture pulled later
-    # A run a v1.29 build planned (opened_at set): its newer update's
-    # re-plan really was skipped. The legacy wording is the next test's.
-    c.execute(
-        "UPDATE index_run SET opened_at = '2026-09-20' WHERE index_run_id = ?",
-        (run_id,),
-    )
-    c.commit()
     _item(c, run_id, TRITANIUM, qty=100, price=10.0)
     _buy(c, run_id, _line(TRITANIUM, 40, 9.0))
     newest = c.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
-    page = _buy_page(seeded_client, run_id)
-    flat = " ".join(html.unescape(page).split())
-    assert f"The ESI update of {newest} UTC did not re-plan it" in flat
-    assert "UTC (its re-plan was skipped)" in html.unescape(_stat(page, "Remaining")[1])
-    assert f"It predates the ESI update of {newest} UTC, which did not re-plan it" in flat
-    assert (
-        "its flash said why: nothing to plan from — no active pipeline or "
-        "prices — or the re-plan failed"
-    ) in flat
-    cap = page[page.index('<span class="cap">'):]
-    cap = " ".join(html.unescape(cap[:cap.index("</span>")]).split())
-    assert "final jobs" not in cap and "being installed" not in cap
-    assert "did not refresh" not in cap
-    assert "stock and purchases since then are not netted" in flat
-    assert "off Remaining already" not in flat
-    assert "off it already" not in flat
-    assert "in transit?" not in page
-    title = html.unescape(_stat(page, "Remaining")[1])
-    assert f"the plan predates the ESI update of {newest} UTC" in title
-    assert "already off it" not in title
-    assert f"It predates the ESI update of {newest} UTC" in flat
-    # an executed run is never live: the plan-as-was caption, no stale note
+    for opened_at in (None, "2026-09-20"):
+        c.execute(
+            "UPDATE index_run SET opened_at = ? WHERE index_run_id = ?",
+            (opened_at, run_id),
+        )
+        c.commit()
+        page = _buy_page(seeded_client, run_id)
+        flat = " ".join(html.unescape(page).split())
+        cap = page[page.index('<span class="cap">'):]
+        cap = " ".join(html.unescape(cap[:cap.index("</span>")]).split())
+        assert f"The ESI update of {newest} UTC is newer" in cap
+        assert "stock and purchases since then are not netted" in cap
+        assert "▶ Re-plan run 1 applies them" in cap
+        assert "▶ Re-plan run 1</button>" in flat
+        for gone in ("did not re-plan", "re-plan was skipped", "its flash said why",
+                     "This plan was made before Magoo", "re-plan failed"):
+            assert gone not in flat, gone
+        assert "final jobs" not in cap and "did not refresh" not in cap
+        assert "off Remaining already" not in flat
+        assert "off it already" not in flat
+        assert "in transit?" not in page
+        title = html.unescape(_stat(page, "Remaining")[1])
+        assert (
+            f"the plan predates the ESI update of {newest} UTC (an update "
+            "does not re-plan)"
+        ) in title
+        assert "already off it" not in title
+        assert f"It predates the ESI update of {newest} UTC:" in flat
+    # an executed run is never live: the plan-as-was caption, no stale
+    # note and no button
     c.execute(
         "UPDATE index_run SET status = 'complete', completed_at = "
         "'2026-09-22 00:00:00' WHERE index_run_id = ?", (run_id,),
     )
     c.commit()
-    assert "did not re-plan it" not in _buy_page(seeded_client, run_id)
+    page = " ".join(html.unescape(_buy_page(seeded_client, run_id)).split())
+    assert "is newer" not in page and "▶ Re-plan" not in page
     c.execute(
         "UPDATE index_run SET status = 'planned', completed_at = NULL "
         "WHERE index_run_id = ?", (run_id,),
@@ -2653,58 +2653,10 @@ def test_a_live_plan_older_than_the_last_esi_update_says_nothing_is_netted(
     _no_newer_update(c)
     page = _buy_page(seeded_client, run_id)
     flat = " ".join(html.unescape(page).split())
-    assert "did not re-plan it" not in flat
+    assert "is newer" not in flat and "predates" not in flat
     assert "so it is off Remaining already" in flat
     assert "in transit?" in page
-    c.close()
-
-
-def test_a_stale_plan_from_before_v129_blames_no_skipped_replan(seeded_client):
-    """Pre-release review 2026-09-30: every open run carried over from
-    v1.28 (opened_at NULL — no v1.29 build planned it) is older than the
-    ESI updates v1.28 made, which never re-planned anything. The first
-    Buy tab view after the upgrade must still say nothing since the plan
-    is netted and point at ▶ Re-plan, but name no skipped or failed
-    re-plan and no flash that never existed."""
-    c = _state()
-    run_id = _run(c)          # opened_at NULL, planned 2026-09-20
-    assert c.execute(
-        "SELECT opened_at FROM index_run WHERE index_run_id = ?", (run_id,)
-    ).fetchone()[0] is None
-    _item(c, run_id, TRITANIUM, qty=100, price=10.0)
-    _buy(c, run_id, _line(TRITANIUM, 40, 9.0))
-    newest = c.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
-    page = _buy_page(seeded_client, run_id)
-    flat = " ".join(html.unescape(page).split())
-    cap = page[page.index('<span class="cap">'):]
-    cap = " ".join(html.unescape(cap[:cap.index("</span>")]).split())
-    assert (
-        "This plan was made before Magoo re-planned the open run on every "
-        f"ESI update (or that update could not re-plan it), so it predates "
-        f"the ESI update of {newest} UTC"
-    ) in cap
-    assert "stock and purchases since then are not netted" in cap
-    assert "▶ Re-plan run 1 on the dashboard, or ⟳ Update from ESI" in cap
-    assert "its flash said why" not in flat
-    assert "did not re-plan it" not in flat
-    title = html.unescape(_stat(page, "Remaining")[1])
-    assert f"predates the ESI update of {newest} UTC (it was not re-planned then)" in title
-    assert "skipped" not in title
-    assert (
-        f"It predates the ESI update of {newest} UTC and has not been "
-        "re-planned since"
-    ) in flat
-    assert "in transit?" not in page
-    # Once a v1.29 build plans it (opened_at set) the ordinary wording
-    # returns while it is still stale.
-    c.execute(
-        "UPDATE index_run SET opened_at = planned_start WHERE index_run_id = ?",
-        (run_id,),
-    )
-    c.commit()
-    flat = " ".join(html.unescape(_buy_page(seeded_client, run_id)).split())
-    assert f"The ESI update of {newest} UTC did not re-plan it" in flat
-    assert "This plan was made before Magoo" not in flat
+    assert "▶ Re-plan run 1</button>" in flat
     c.close()
 
 

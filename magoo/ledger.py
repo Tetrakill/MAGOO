@@ -66,8 +66,14 @@ from . import charts, config, costing, esi, market, store
 
 log = logging.getLogger(__name__)
 
-WINDOWS = (7, 30, 90)
-DEFAULT_WINDOW = 30
+# The views (user ruling 2026-12-05: the same drop-down as the Net Worth
+# tab — 1 day / 7 days / 30 days / 1 year / All, 1 year the default since 2026-12-06 — in
+# place of the 7 / 30 / 90 / All tabs). 90 is no longer offered but is
+# still honoured, so a bookmarked ?window=90 keeps its meaning.
+WINDOWS = (1, 7, 30, 90, 365)
+WINDOW_MENU = (("1", "1 day"), ("7", "7 days"), ("30", "30 days"), ("365", "1 year"), ("all", "All"))
+# User ruling 2026-12-06: both tabs open on 1 year, not All.
+DEFAULT_WINDOW = "365"
 LEDGER_ROWS_SHOWN = 300
 FAMILIES = ("orders", "transactions", "contracts")
 # Only a finished item exchange has changed hands for its price; the
@@ -401,8 +407,13 @@ def _pull_family(
             "the ESI tab",
         )
     group, budget = _group_budget(owner.kind, family)
-    if group in ctx.group_stop:
-        return fail("skipped", ctx.group_stop[group])
+    # One key on both sides of a 429 stop: the orders endpoints sit in no
+    # rate group, so their stop was stored under a fallback key that
+    # nothing read and every later owner still called (2026-12-05 review).
+    # Per owner kind, like the char-/corp- split of the real groups.
+    stop_key = group or f"{owner.kind}-{family}"
+    if stop_key in ctx.group_stop:
+        return fail("skipped", ctx.group_stop[stop_key])
     if group is not None and ctx.group_calls.get(group, 0) >= budget:
         return fail("partial", "rate budget reached — the next refresh continues")
 
@@ -437,10 +448,17 @@ def _pull_family(
                 status, message = "skipped", f"ESI unavailable ({code}) — the next refresh retries"
             elif code == 429:
                 message = _rate_limited_message(exc.response.headers)
-                ctx.group_stop[group or f"{owner.kind}-{family}"] = message
+                ctx.group_stop[stop_key] = message
                 status = "skipped"
             else:
                 status, message = "error", str(exc)
+            break
+        except _BudgetHit as exc:
+            # An earlier candidate spent the group's last token and then
+            # failed (no role, dead token): this one's first spend is
+            # refused. It is this family's partial, never the whole pull's
+            # failure (2026-12-05 review).
+            status, message = "partial", str(exc)
             break
         except httpx.TransportError as exc:
             ctx.esi_down = True
@@ -570,6 +588,30 @@ def _resolve_locations(ctx: _PullCtx, cid: int, location_ids) -> None:
 # -- family: orders ---------------------------------------------------------
 
 
+def _file_listing(family: str, owner: _Owner, cid: int, listing: list) -> None:
+    """File one owner's OPEN orders or contracts listing for the net worth
+    capture that ends the same ESI update (review 2026-12-05). The capture
+    used to fetch both endpoints again seconds after this pull, with the
+    ledger's no-retry 429 rule — one 429 from the shared 15-minute rate
+    group and the all-or-nothing capture wrote no snapshot. Filed under
+    ("char_orders" / "char_contracts", character_id) and ("corp_orders" /
+    "corp_contracts", corporation_id), the keys networth.gather reads,
+    and only inside esi.raw_capture() (a no-op anywhere else).
+
+    Called only with a listing its fetcher RETURNED: the fetchers raise on
+    any failed page, so what is filed is every page ESI has, and a pull
+    stopped earlier (rate budget, 429, ESI down, no role) files nothing —
+    the capture then fetches for itself. The rows are ESI's own,
+    untouched: net worth reads fields the ledger's normalised rows drop
+    (buy orders and their escrow, courier collateral). A corporation's
+    contracts also file the member that answered, the login the capture
+    asks for a listed contract's items."""
+    prefix = "char" if owner.kind == "character" else "corp"
+    esi._remember(f"{prefix}_{family}", owner.id, listing)
+    if owner.kind == "corporation" and family == "contracts":
+        esi._remember("corp_contracts_via", owner.id, cid)
+
+
 def _order_owner(ctx: _PullCtx, owner: _Owner, cid: int, row: dict, division: int):
     """Where an order row is stored: a character-feed order flagged
     is_corporation belongs to the character's (current) corporation."""
@@ -584,11 +626,13 @@ def _fetch_orders(ctx: _PullCtx, owner: _Owner, division: int, cid: int) -> dict
     conn = ctx.conn
     if owner.kind == "character":
         open_rows = esi.fetch_character_orders(conn, cid)
+        _file_listing("orders", owner, cid, open_rows)
         history = esi.fetch_character_order_history(conn, cid)
     else:
         open_rows = esi.fetch_corp_orders(conn, cid, owner.id)
         if open_rows is None:
             raise _NoRole()
+        _file_listing("orders", owner, cid, open_rows)
         history = esi.fetch_corp_order_history(conn, cid, owner.id)
         if history is None:
             raise _NoRole()
@@ -623,6 +667,22 @@ def _fetch_orders(ctx: _PullCtx, owner: _Owner, division: int, cid: int) -> dict
         "calls": 2,
         "both_ok": True,
     }
+
+
+def _order_lapsed(issued, duration, now: datetime) -> bool:
+    """Whether a row still stored as open is past issued + duration days
+    and so cannot be open (2026-12-05 review): the one test unrealized(),
+    open_orders() and listed_lots() share, whatever missing_since says —
+    an owner whose orders feed never answers ok again is never stamped. A
+    zero or missing duration (the fetch stores 0 for an absent one) or an
+    unreadable issue date proves nothing, so the row stays."""
+    try:
+        days = int(duration or 0)
+        if days <= 0:
+            return False
+        return _parse_ts(issued) + timedelta(days=days) < now
+    except (ValueError, TypeError):
+        return False
 
 
 def _estimated_close(issued: str, duration: int, now: str) -> str:
@@ -696,6 +756,29 @@ def _write_orders(ctx: _PullCtx, owner: _Owner, division: int, via: int, bundle:
             conn.executemany(
                 "UPDATE sale_order SET missing_since = ? WHERE order_id = ?",
                 [(now, oid) for oid in missing],
+            )
+        # An unconfirmed row past its own expiry cannot be open, and once
+        # the close has aged out of ESI's 90-day history no feed will ever
+        # say so: close it here (2026-12-05 review). Whether it filled or
+        # lapsed is unknowable, so it keeps its last-seen volume_remain.
+        try:
+            now_dt = _parse_ts(now)
+        except (ValueError, TypeError):
+            now_dt = None
+        lapsed = [] if now_dt is None else [
+            (_estimated_close(r["issued"], r["duration"], now), r["order_id"])
+            for r in conn.execute(
+                "SELECT order_id, issued, duration FROM sale_order WHERE owner_kind = ? "
+                "AND owner_id = ? AND state = 'open' AND missing_since IS NOT NULL",
+                (owner.kind, owner.id),
+            ).fetchall()
+            if r["order_id"] not in seen and _order_lapsed(r["issued"], r["duration"], now_dt)
+        ]
+        if lapsed:
+            conn.executemany(
+                "UPDATE sale_order SET state = 'expired', "
+                "history_seen_at = COALESCE(history_seen_at, ?) WHERE order_id = ?",
+                lapsed,
             )
     after = conn.execute("SELECT COUNT(*) FROM sale_order").fetchone()[0]
     _record_pull(
@@ -827,6 +910,11 @@ def _fetch_transactions(ctx: _PullCtx, owner: _Owner, division: int, cid: int) -
                 lo = min(ids)
     except _BudgetHit as exc:
         budget_hit = str(exc)
+    if budget_hit is not None and not seen and lo is None and hi is None:
+        # The budget refused the very first page of a wallet with no
+        # cursor yet: nothing was read, so it is neither connected nor an
+        # empty wallet to call ok (2026-12-05 review).
+        connected = False
 
     if not sales_on:
         sells.clear()  # read for the buys and the cursor only (C7)
@@ -978,6 +1066,7 @@ def _fetch_contracts(ctx: _PullCtx, owner: _Owner, division: int, cid: int) -> d
         listing = esi.fetch_corp_contracts(conn, cid, owner.id)
         if listing is None:
             raise _NoRole()
+    _file_listing("contracts", owner, cid, listing)
     sales_on = _sales_on(ctx, owner)
     rows = []
     bought = []
@@ -1286,30 +1375,53 @@ def _write_contracts(ctx: _PullCtx, owner: _Owner, division: int, via: int, bund
 
 @dataclass(frozen=True)
 class Window:
-    key: str          # '7' | '30' | '90' | 'all'
+    key: str          # '1' | '7' | '30' | '90' | '365' | 'all'
     days: int | None
     since: date | None
     until: date
     since_ts: str | None
 
     @property
+    def rolling(self) -> bool:
+        """True for the 1-day view, which runs from now − 24 h to now
+        rather than from a UTC midnight (review 2026-12-05)."""
+        return self.days == 1
+
+    @property
     def label(self) -> str:
-        return "all time" if self.days is None else f"last {self.days} days"
+        if self.days is None:
+            return "all time"
+        if self.days == 365:
+            return "last year"
+        return "last 24 hours" if self.rolling else f"last {self.days} days"
 
 
 def window_bounds(window, now: datetime) -> Window:
     """Calendar-aligned UTC windows, today included, so the filter, the
-    chart axis and the bucket count agree."""
-    today = now.astimezone(timezone.utc).date()
+    chart axis and the bucket count agree — except the 1-day view, which
+    is the last 24 hours to the second (review 2026-12-05). Day-aligned,
+    "1 day" was "since midnight UTC": at 01:00 UTC it showed one hour,
+    while the same drop-down entry on the Net Worth tab is a rolling 24
+    hours. Its ``since`` is the UTC date that instant falls on, so the
+    charts draw the (normally two) UTC dates the span touches; every
+    filter reads ``since_ts``, which carries the exact instant."""
+    now = now.astimezone(timezone.utc)
+    today = now.date()
     key = str(window or DEFAULT_WINDOW)
-    if key == "all":
+    if key.strip().lower() == "all":
         return Window("all", None, None, today, None)
     try:
         days = int(key)
     except ValueError:
-        days = DEFAULT_WINDOW
+        days = None
     if days not in WINDOWS:
-        days = DEFAULT_WINDOW
+        days = int(DEFAULT_WINDOW)  # anything unknown is the default view
+    if days == 1:
+        start = now - timedelta(hours=24)
+        # _iso, not _now_iso (review 2026-12-05): the bound is a function
+        # of the ``now`` given, never of the pull clock — which the pull
+        # tests replace with one fixed instant, and the bound went with it.
+        return Window("1", 1, start.date(), today, _iso(start))
     since = today - timedelta(days=days - 1)
     return Window(str(days), days, since, today, since.isoformat() + "T00:00:00Z")
 
@@ -2046,11 +2158,12 @@ class Unrealized:
         return self.value if self.units else None
 
 
-def unrealized(conn, finals_map, quotes, enabled) -> Unrealized:
+def unrealized(conn, finals_map, quotes, enabled, now: datetime | None = None) -> Unrealized:
     final_ids = set(finals_map)
     u = Unrealized()
     if not final_ids:
         return u
+    now = now or datetime.now(timezone.utc)
     ph = _placeholders(final_ids)
     for o in conn.execute(
         f"SELECT * FROM sale_order WHERE state = 'open' AND type_id IN ({ph})",
@@ -2058,6 +2171,8 @@ def unrealized(conn, finals_map, quotes, enabled) -> Unrealized:
     ):
         if (o["owner_kind"], o["owner_id"]) not in enabled or o["volume_remain"] <= 0:
             continue
+        if _order_lapsed(o["issued"], o["duration"], now):
+            continue  # past its expiry: not a listing (2026-12-05 review)
         u.orders += 1
         u.value += o["price"] * o["volume_remain"]
         u.units += o["volume_remain"]
@@ -2123,6 +2238,8 @@ def open_orders(conn, ref, settings, finals_map, enabled, quotes_full, quote_age
     ):
         if (o["owner_kind"], o["owner_id"]) not in enabled:
             continue
+        if _order_lapsed(o["issued"], o["duration"], now):
+            continue  # past its expiry: not a listing (2026-12-05 review)
         # Compare with the book the order actually sits in: the hub cache
         # for an NPC station, the structure cache for the configured
         # structure market, nothing for any other structure.
@@ -2156,7 +2273,7 @@ def open_orders(conn, ref, settings, finals_map, enabled, quotes_full, quote_age
                 f" (quotes {quote_age.get(o['type_id']) or 'of unknown age'}) — lower the order or wait",
             ))
         if o["missing_since"]:
-            badges.append(("unconfirmed", "warn", f"not listed by ESI's open or history feed since {o['missing_since']} — cache skew, resolves within the hour"))
+            badges.append(("unconfirmed", "warn", f"not listed by ESI's open or history feed since {o['missing_since']} — usually cache skew, which a later ESI update clears; the order drops off this list once it is past its expiry"))
         if o["volume_remain"] < o["volume_total"]:
             badges.append(("partial", "", f"{o['volume_total'] - o['volume_remain']} of {o['volume_total']} sold so far"))
         try:
@@ -2420,6 +2537,14 @@ def chart_data(sales, products_by_type, window: Window, since: date, until: date
     caption_step = {1: "daily buckets", 7: "7-day buckets", 30: "30-day buckets"}[step]
     if (until - since).days + 1 != n * step:
         caption_step += ", last one partial"
+    if window.rolling:
+        # The last 24 hours straddle a UTC midnight, so the one day is
+        # drawn as the two UTC dates it touches (review 2026-12-05) —
+        # said here, or two bars under "1 day" read as a mistake.
+        caption_step = (
+            "the last 24 hours, one bar per UTC date they touch "
+            "(each bar is only the part of that date inside them)"
+        )
     return [
         charts.build_chart(
             "Revenue & net income", labels,
@@ -2458,26 +2583,31 @@ def _default_qty(v) -> str:
 _RUN_EXECUTED = "complete"
 
 
-def listed_lots(conn, type_ids) -> dict[int, list[tuple]]:
+def listed_lots(conn, type_ids, now: datetime | None = None) -> dict[int, list[tuple]]:
     """Per type, the lots that have left ESI assets without being sold yet
     (plan D3, 2026-10-31), each as (issue date text, units): OPEN sell
     orders (volume_remain, `issued`), and the included items of outstanding
     / in-progress item-exchange and courier contracts we issued (a hauled
     pile in transit; `date_issued`) — Count-sales owners only, like every
     Ledger read. holds.bites attributes each lot by its issue date to the
-    hold whose life contains it. Every requested id is a key."""
+    hold whose life contains it. Every requested id is a key. An order
+    row past issued + duration is not a listing even while still stored
+    as open (_order_lapsed, 2026-12-05 review)."""
     ids = sorted({int(t) for t in type_ids})
     out: dict[int, list[tuple]] = {t: [] for t in ids}
     if not ids:
         return out
+    now = now or datetime.now(timezone.utc)
     enabled = enabled_owners(conn)
     ph = _placeholders(ids)
     for o in conn.execute(
-        f"SELECT owner_kind, owner_id, type_id, volume_remain, issued FROM sale_order "
-        f"WHERE state = 'open' AND type_id IN ({ph})",
+        f"SELECT owner_kind, owner_id, type_id, volume_remain, issued, duration "
+        f"FROM sale_order WHERE state = 'open' AND type_id IN ({ph})",
         ids,
     ):
         units = int(o["volume_remain"] or 0)
+        if _order_lapsed(o["issued"], o["duration"], now):
+            continue
         if units > 0 and (o["owner_kind"], o["owner_id"]) in enabled:
             out[o["type_id"]].append((o["issued"], units))
     for c in conn.execute(
@@ -2862,7 +2992,7 @@ def build_view(conn, ref, settings, window, now: datetime | None = None,
                      quote_age=quote_age)
     contracts_open_rows = open_contracts(conn, ref, finals_map, enabled, names, now)
     tot = totals(prods, sales, len(contracts_open_rows))
-    unreal = unrealized(conn, finals_map, quotes, enabled)
+    unreal = unrealized(conn, finals_map, quotes, enabled, now)
     orders = open_orders(conn, ref, settings, finals_map, enabled, quotes_full,
                          {t: (f"from {a}" if a else None) for t, a in quote_age.items()}, names, now)
     history = order_history(conn, ref, finals_map, enabled, win, names)
@@ -2881,16 +3011,27 @@ def build_view(conn, ref, settings, window, now: datetime | None = None,
         (r["owner_kind"], r["owner_id"])
         for r in conn.execute("SELECT DISTINCT owner_kind, owner_id FROM sales_pull")
     } & current_owners(conn)
-    if ever_pulled and not (owners_pulled & enabled):
+    # Decided from the toggles, not from who happens to have been pulled:
+    # a character added with Count sales on and not read yet is not "off".
+    # And the wallet and contracts ARE still read for an owner with Count
+    # buys on (_family_wanted), so the note no longer says nothing is read
+    # (2026-12-05 review).
+    if ever_pulled and not (enabled & current_owners(conn)):
         notes.append(
             "Count sales is off for every character and corporation (ESI tab) — "
-            "nothing is read"
+            "no sales are counted (wallets and contracts are still read for "
+            "owners with Count buys on)"
+        )
+    elif ever_pulled and not (owners_pulled & enabled):
+        notes.append(
+            "No character or corporation with Count sales on has been read yet — "
+            "the next ESI update reads them"
         )
     rows_total = len(sales)
     shown = sales if show_all_rows else sales[:LEDGER_ROWS_SHOWN]
     return {
         "window": win,
-        "windows": WINDOWS,
+        "windows": WINDOW_MENU,
         "since": since,
         "sales_at": pulled,
         "ever_pulled": ever_pulled,

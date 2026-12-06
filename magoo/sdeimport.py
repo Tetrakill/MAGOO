@@ -187,23 +187,37 @@ def download_sde_zip(client: httpx.Client, build: int, progress=None) -> Path:
     # legitimately race on the same build, and on Windows a shared .part
     # means one writer truncates the other mid-stream.
     tmp = dest.with_suffix(f".{os.getpid()}.part")
-    with client.stream("GET", url) as resp:
-        resp.raise_for_status()
-        total = int(resp.headers.get("content-length", 0))
-        done = 0
-        with open(tmp, "wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                fh.write(chunk)
-                done += len(chunk)
-                _report(progress, stage="download", done=done, total=total)
-                if total and logsetup.is_tty():
-                    print(
-                        f"\r  {done / 1e6:,.0f} / {total / 1e6:,.0f} MB",
-                        end="",
-                        flush=True,
-                    )
-        if logsetup.is_tty():
-            print()
+    _sweep_stale_parts()
+    # An interrupted download removes its own temp file (review
+    # 2026-12-05): the name is per-process, so a retry after a restart
+    # wrote a NEW .part and nothing ever deleted the old ~100 MB one.
+    # BaseException so a KeyboardInterrupt at the CLI cleans up too; the
+    # unlink runs after `with open` has closed the handle (Windows cannot
+    # delete an open file).
+    try:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", 0))
+            done = 0
+            with open(tmp, "wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                    fh.write(chunk)
+                    done += len(chunk)
+                    _report(progress, stage="download", done=done, total=total)
+                    if total and logsetup.is_tty():
+                        print(
+                            f"\r  {done / 1e6:,.0f} / {total / 1e6:,.0f} MB",
+                            end="",
+                            flush=True,
+                        )
+            if logsetup.is_tty():
+                print()
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         tmp.replace(dest)
     except OSError:
@@ -214,6 +228,31 @@ def download_sde_zip(client: httpx.Client, build: int, progress=None) -> Path:
             raise
         tmp.unlink(missing_ok=True)
     return dest
+
+
+_SDE_PART_GLOB = "eve-online-static-data-*-jsonl.*.part"
+_SDE_PART_MAX_AGE = 3600.0  # seconds
+
+
+def _sweep_stale_parts() -> None:
+    """Delete .part downloads a killed process left behind (review
+    2026-12-05): it cannot run its own cleanup, and the per-process name
+    means no later download overwrites the file. Age-gated by mtime so a
+    download in flight in ANOTHER process (the CLI importer beside the
+    dashboard button) is never removed — a live writer touches its file
+    every chunk. Best-effort, never raises."""
+    cutoff = time.time() - _SDE_PART_MAX_AGE
+    try:
+        found = list(config.SDE_CACHE_DIR.glob(_SDE_PART_GLOB))
+    except OSError:
+        return
+    for part in found:
+        try:
+            if part.stat().st_mtime < cutoff:
+                part.unlink()
+                log.info("removed abandoned download %s", part.name)
+        except OSError:
+            pass
 
 
 def _read_dataset(zf: zipfile.ZipFile, dataset: str):
@@ -908,6 +947,9 @@ def _prune_sde_cache(current_build: int, keep_previous: int = 1) -> None:
             log.info("pruned cached %s", stale.name)
         except OSError:
             pass
+    # An import served from the cached archive never downloads, so the
+    # abandoned-download sweep runs here as well (review 2026-12-05).
+    _sweep_stale_parts()
 
 
 # ---------------------------------------------------------------------------
