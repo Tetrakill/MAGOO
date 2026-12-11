@@ -121,6 +121,15 @@ class Snapshot:
     # scalar format, which store normalises to None: nothing counts as
     # installed and the plan sizes the full wave.
     job_starts: dict[int, list] | None = None
+    # User ruling 2026-12-11 (▶ Update stock; review 2026-12-11): the
+    # build / buy SPLITS the run was decided at — {type_id: (units the
+    # market beat the build on, units left to build, units of it already
+    # installed this cycle then)} for every row the fill-aware rule
+    # split (decided_splits). The saved ladders still hold the cheap
+    # rungs the cycle's own purchases have since taken, so _market_split
+    # caps the bought share at what the decided build leaves instead of
+    # walking them again. Empty = no decided split: every other plan.
+    decided_splits: dict[int, tuple[int, int, int]] = field(default_factory=dict)
 
     def price(self, type_id: int) -> float | None:
         return self.prices.get(type_id)
@@ -275,6 +284,11 @@ class PlanItem:
     # for-sale row at a fill — holds.write_plan_holds keeps a stored cost
     # across a plan that bought nothing of the route (ruling (f)).
     alchemy_cost_from_fills: bool = False
+    # Transient (never persisted; user ruling 2026-12-11): the units the
+    # fill-aware rule left to BUILD when it split this row — the cycle
+    # quantity less the units the market beat, before the jobs' own
+    # rounding. decided_splits records it; None on a row not split.
+    split_build_units: int | None = None
     # Compressed sourcing (v1.25). On a compressed buy row (a synthetic
     # raw the pass injects): what the purchase is FOR — ((material_id,
     # units out at the yield, units used to cover demand), …) — plus the
@@ -382,6 +396,13 @@ class Plan:
     # v1.25: landed ISK the compressed pass saved against buying every
     # covered raw direct (None when the pass changed nothing).
     compressed_saving_isk: float | None = None
+    # User ruling 2026-12-11 (the Re-Plan @ Today's $$$ pop-up): what one
+    # for-sale job of each alchemy route is worth at THIS plan's prices —
+    # {unrefined type: {'composite_type_id', 'net_unit', 'route_unit',
+    # 'out_per_job', 'profit_per_job'}} for every route the profit tail
+    # could price, profitable or not (the last alchemy pass's figures).
+    # Transient: never persisted. Empty when the tail did not run.
+    alchemy_sale_candidates: dict[int, dict] = field(default_factory=dict)
 
     def by_action(self, action: str) -> list[PlanItem]:
         return sorted(
@@ -1480,6 +1501,44 @@ def _saturating_reaction(ref, item: PlanItem) -> bool:
     )
 
 
+def _skip_cheapest(taken: list, skip: int) -> list:
+    """`taken` (costing.rungs_taken: cheapest landed first) less its
+    first `skip` units — the rungs a decided split's purchases already
+    took (see _market_split). A rung is dropped or shortened in place."""
+    left = []
+    for landed, price, take, venue in taken:
+        if skip >= take:
+            skip -= take
+            continue
+        left.append((landed, price, take - skip, venue))
+        skip = 0
+    return left
+
+
+def decided_splits(items: dict[int, PlanItem]) -> dict[str, list[int]]:
+    """The build / buy splits of a plan just decided, JSON-ready for the
+    run's price set — {type id: [units the market beat the build on,
+    units left to build, units of the row already installed this cycle]}
+    for every row _market_split split with something left to build. The
+    build figure is the EXACT share (PlanItem.split_build_units: the
+    cycle quantity less the bought units), not the jobs' rounded output:
+    capped against the rounded figure, an ▶ Update stock with nothing
+    changed bought the rounding slack less than the plan it was holding
+    (20,800 for 20,898) instead of reproducing it. A row the market beat
+    outright, or built outright, records nothing: walked again it
+    decides the same."""
+    return {
+        str(item.type_id): [
+            int(item.market_buy_qty),
+            int(item.split_build_units),
+            int(item.installed_qty or 0),
+        ]
+        for item in items.values()
+        if item.market_buy_qty > 0 and (item.split_build_units or 0) > 0
+        and item.alchemy_for_type_id is None
+    }
+
+
 def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     """Fill-aware build-vs-buy (v1.26, 2026-09-06). Walk the item's
     merged sell ladders for its whole cycle quantity: every unit whose
@@ -1520,6 +1579,27 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     taken = ladders.rungs_taken(item.type_id, units)
     if not taken:
         return
+    decided = ladders.snapshot.decided_splits.get(item.type_id)
+    if decided is not None:
+        # ▶ Update stock (review 2026-12-11): this row was SPLIT when the
+        # run was decided — `bought` units cheaper on the market, `build`
+        # units to build. The ladder walked here is the one saved then,
+        # and it still holds the cheap rungs the cycle's own purchases
+        # have taken since: walked again over the smaller deficit they
+        # would be bought a second time, the build share shrinking with
+        # every purchase that lands (14,760 bought of 44,280 → 14,760
+        # "more", then the row flipped to buy outright). The decided
+        # build stands — less what this cycle has installed of it since —
+        # so the market's share is what the deficit leaves beyond it, and
+        # the cheap units past that are the ones already bought: they are
+        # skipped, and the walk continues on the rungs behind them.
+        _bought, build, installed = decided
+        build_left = max(0, build - max(0, item.installed_qty - installed))
+        cap = max(0, units - build_left)
+        cheap_now = sum(take for landed, _p, take, _v in taken if landed <= chain_cost)
+        if cheap_now > cap:
+            skip = cheap_now - cap
+            taken = _skip_cheapest(ladders.rungs_taken(item.type_id, units + skip), skip)
     cheaper = dearer = 0
     cheaper_cost = dearer_cost = 0.0
     for landed, _price, take, _venue in taken:
@@ -1547,6 +1627,7 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     item.market_fallback_qty = dearer + (walked_cheaper - cheaper)
     if cheaper > 0:
         item.market_buy_qty = cheaper
+        item.split_build_units = units - cheaper
         _resize_build(ref, item, units - cheaper)
     item.build_savings_per_unit = (
         dearer_cost / dearer - chain_cost if dearer else None
@@ -1987,8 +2068,13 @@ def _restamp_route_costs(conn, ref, merged: dict[int, PlanItem], snapshot: Snaps
 def _alchemy_pass(
     conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, *,
     running_reactions: int = 0, installed_jobs: dict[int, int] | None = None,
+    sale_candidates: dict[int, dict] | None = None,
 ):
     """Substitute alchemy for direct composite reactions in spare slots.
+
+    `sale_candidates` (user ruling 2026-12-11): when given, emptied and
+    refilled with every route the profit tail could price this pass —
+    Plan.alchemy_sale_candidates. Recording only; no decision reads it.
 
     `running_reactions`: reaction jobs started this cycle that still hold
     a line — the profit tail's capacity is the spare less these (ruling
@@ -2019,6 +2105,8 @@ def _alchemy_pass(
     2026-09-11 and 2026-09-12). The output lands at the END of the
     cycle, so only the part of the purchase no startable consumer draws
     this cycle may be replaced."""
+    if sale_candidates is not None:
+        sale_candidates.clear()  # each pass re-derives them; the last stands
     settings = store.get_settings(conn)
     if (
         not settings.alchemy_enabled
@@ -2502,6 +2590,14 @@ def _alchemy_pass(
             route_unit = _route_unit_cost(
                 ref, settings, snapshot, merged, route, figures["max_runs"], setting, landed,
             )
+            if sale_candidates is not None and route_unit is not None:
+                sale_candidates[route.unrefined_id] = {
+                    "composite_type_id": composite_id,
+                    "net_unit": net_unit,
+                    "route_unit": route_unit,
+                    "out_per_job": figures["out_per_job"],
+                    "profit_per_job": (net_unit - route_unit) * figures["out_per_job"],
+                }
             if route_unit is None or net_unit <= route_unit:
                 continue
             for_sale.append(
@@ -4744,6 +4840,131 @@ def invention_type_ids(conn, ref) -> set[int]:
     return market | adjusted
 
 
+# The Snapshot fields that are PRICES, keyed by type id — everything a
+# plan's decisions read besides the stock, the pools and the settings.
+_PRICE_MAP_FIELDS = (
+    "prices", "adjusted_prices", "buy_venue", "structure_units_cheaper",
+    "hub_prices", "structure_prices",
+)
+
+
+def price_inputs(snapshot: Snapshot, items: dict[int, PlanItem] | None = None) -> dict:
+    """The price side of `snapshot` as one JSON-ready dict (user ruling
+    2026-12-11): what the run's price set keeps for the run just decided
+    at it, and with_price_inputs turns back. Type ids become string
+    keys; the ladders keep their rungs verbatim. `sell_quotes` (the
+    finals' sell reference) rides beside the buy side. `splits`: the
+    build / buy splits that go with those prices — decided_splits of
+    `items` (the plan just decided at `snapshot`), or with no `items`
+    the ones `snapshot` already carries (an ▶ Update stock saving its
+    set back keeps the splits it was decided with)."""
+    return {
+        "v": 1,
+        "splits": (
+            decided_splits(items) if items is not None
+            else {str(t): list(v) for t, v in snapshot.decided_splits.items()}
+        ),
+        **{
+            name: {str(t): v for t, v in getattr(snapshot, name).items()}
+            for name in _PRICE_MAP_FIELDS
+        },
+        "region_wide": sorted(int(t) for t in snapshot.region_wide),
+        "sell_ladders": {
+            venue: {str(t): [list(rung) for rung in ladder] for t, ladder in by_type.items()}
+            for venue, by_type in snapshot.sell_ladders.items()
+        },
+        "sell_quotes": {str(t): v for t, v in snapshot.sell_quotes.items()},
+    }
+
+
+def with_price_inputs(snapshot: Snapshot, saved: dict) -> tuple[Snapshot, int]:
+    """(`snapshot` with its price side replaced by `saved`, the number of
+    types today's prices had to stand in for) — the DECISION snapshot of
+    ▶ Update stock (user ruling 2026-12-11): the stock, pools and job
+    record of `snapshot` (the live one), priced as the run was last
+    decided.
+
+    Per type, never per field: a type the saved set priced (it has a
+    `prices` entry) takes EVERY price field from the saved set — a field
+    the set lacks for it is absent, as it was when the run was decided —
+    and a type the set never priced (a pipeline added since, an input
+    with no quote at the time) takes every field from today's. Two
+    fields go by their OWN keys instead, so nothing the set recorded
+    floats: the finals' sell quotes, and CCP's adjusted prices (the
+    install-fee basis — recorded for types with no market quote too).
+    The count is every type or final that took today's figure; the
+    caller saves the merged set back when it is non-zero, so they are
+    frozen from then on. The decided build / buy splits come back as
+    Snapshot.decided_splits. An unreadable `saved` (not this format, or
+    a document of the wrong shape) raises ValueError — the caller
+    re-decides at today's prices and says so."""
+    if not isinstance(saved, dict) or saved.get("v") != 1:
+        raise ValueError("unknown price-set format")
+    try:
+        return _with_price_inputs(snapshot, saved)
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise ValueError(f"malformed price set ({exc})") from exc
+
+
+def _with_price_inputs(snapshot: Snapshot, saved: dict) -> tuple[Snapshot, int]:
+    def ints(mapping) -> dict:
+        return {int(t): v for t, v in (mapping or {}).items()}
+
+    saved_maps = {name: ints(saved.get(name)) for name in _PRICE_MAP_FIELDS}
+    frozen = set(saved_maps["prices"])
+    live_only = {t for t in snapshot.prices if t not in frozen}
+
+    merged_maps = {}
+    for name in _PRICE_MAP_FIELDS:
+        live = getattr(snapshot, name)
+        merged_maps[name] = {
+            **{t: v for t, v in live.items() if t not in frozen},
+            **{t: v for t, v in saved_maps[name].items() if t in frozen},
+        }
+    # By its own keys: an adjusted price the set recorded stands whether
+    # or not the type had a market quote then.
+    merged_maps["adjusted_prices"] = {
+        **{
+            t: v for t, v in snapshot.adjusted_prices.items()
+            if t not in saved_maps["adjusted_prices"] and t not in frozen
+        },
+        **saved_maps["adjusted_prices"],
+    }
+    region_wide = {int(t) for t in saved.get("region_wide") or () if int(t) in frozen} | {
+        t for t in snapshot.region_wide if t not in frozen
+    }
+    saved_ladders = saved.get("sell_ladders") or {}
+    sell_ladders: dict[str, dict[int, list]] = {}
+    for venue in set(saved_ladders) | set(snapshot.sell_ladders):
+        by_type = {
+            t: ladder
+            for t, ladder in snapshot.sell_ladders.get(venue, {}).items()
+            if t not in frozen
+        }
+        for t, ladder in (saved_ladders.get(venue) or {}).items():
+            if int(t) in frozen:
+                by_type[int(t)] = [tuple(rung) for rung in ladder]
+        sell_ladders[venue] = by_type
+    saved_quotes = ints(saved.get("sell_quotes"))
+    new_quotes = {t: v for t, v in snapshot.sell_quotes.items() if t not in saved_quotes}
+    sell_quotes = {**new_quotes, **saved_quotes}
+    splits = {}
+    for t, figures in (saved.get("splits") or {}).items():
+        bought, build, installed = (int(v) for v in figures)
+        splits[int(t)] = (bought, build, installed)
+    return (
+        replace(
+            snapshot,
+            region_wide=region_wide,
+            sell_ladders=sell_ladders,
+            sell_quotes=sell_quotes,
+            decided_splits=splits,
+            **merged_maps,
+        ),
+        len(live_only | set(new_quotes)),
+    )
+
+
 def snapshot_from_state(
     conn, prices=None, adjusted=None, region_wide=None,
     buy_venue=None, structure_units_cheaper=None, sell_ladders=None,
@@ -5066,9 +5287,33 @@ def plan_index_run(
     replace_index_run_id: int | None = None,
     cycle_cut: datetime | str | None = None,
     require_no_open_run: bool = False,
+    fill_snapshot: Snapshot | None = None,
+    save_price_set: dict | None = None,
 ) -> Plan:
     """Run planning phases 2-7 (with the consumption feedback loop) and
-    (optionally) persist the index run. output_qty (built-scale expansion
+    (optionally) persist the index run.
+
+    fill_snapshot (user ruling 2026-12-11, ▶ Update stock): the prices
+    the purchases still to make are FILLED at — Phase 7.5 alone walks its
+    ladders and quotes, so what is left to buy is priced and routed at
+    today's book — while every decision (Phases 4-7: build or buy, the
+    slot allocation, the alchemy routes and the profit tail, and after
+    the sourcing pass the route re-stamp's Phase 1 fallback and the
+    install check's ranking) reads `snapshot`, which the web route builds
+    from the prices the run was last decided at (with_price_inputs). Only
+    its price side is read; None = one snapshot for both, the plan every
+    other caller gets.
+
+    save_price_set (same ruling; review 2026-12-11): write the run's
+    price set — `snapshot`'s price side, store.write_run_price_set — in
+    the SAME transaction as the plan, so a run is never left decided at
+    one price set and stamped with another (saved afterwards, a failed
+    save left the previous set in force and the next ▶ Update stock
+    silently undid the re-plan). A dict: `stamps` (the caches' ages),
+    `priced_at` (None = now; an ▶ Update stock filling gaps passes the
+    set's own) and `decided` (True: record this plan's build / buy
+    splits; False: keep the ones `snapshot` carries). Needs persist=True;
+    None = the set is left alone. output_qty (built-scale expansion
     override, see _expand_and_merge), alchemy=False (skip the
     substitution pass regardless of the setting), sourcing=False
     (skip the v1.25 sourcing pass — fill pricing and compressed
@@ -5169,10 +5414,12 @@ def plan_index_run(
     )
     _size_jobs(conn, ref, merged)
     _allocate_slots(conn, ref, merged, snapshot, backfill=backfill)
+    sale_candidates: dict[int, dict] = {}
     if alchemy:
         _alchemy_pass(
             conn, ref, merged, snapshot,
             running_reactions=running_reactions, installed_jobs=installed_jobs,
+            sale_candidates=sale_candidates,
         )
     _finalize(conn, ref, merged, snapshot)
 
@@ -5301,6 +5548,7 @@ def plan_index_run(
             item.recommended_action = None
             item.capacity_limited = False
             item.market_buy_qty = 0
+            item.split_build_units = None
             item.market_fallback_qty = None
             item.low_stock = False
             item.alchemy_output_qty = 0
@@ -5326,6 +5574,7 @@ def plan_index_run(
             _alchemy_pass(
                 conn, ref, merged, snapshot,
                 running_reactions=running_reactions, installed_jobs=installed_jobs,
+                sale_candidates=sale_candidates,
             )
         _finalize(conn, ref, merged, snapshot)
 
@@ -5334,8 +5583,14 @@ def plan_index_run(
     # the minerals / moon materials / gas from compressed purchases where
     # that is cheaper. Buy sizing never feeds job sizing, so this runs
     # ONCE, outside the loop (whose passes would only churn the rows).
+    # User ruling 2026-12-11: ▶ Update stock fills what is left to buy at
+    # today's book (fill_snapshot) while the decisions above stood at the
+    # prices the run was decided at.
     compressed_saving = (
-        _sourcing_pass(conn, ref, merged, snapshot) if sourcing else None
+        _sourcing_pass(
+            conn, ref, merged, fill_snapshot if fill_snapshot is not None else snapshot
+        )
+        if sourcing else None
     )
     # Ruling (f), 2026-10-31: the for-sale rows' cost of goods follows the
     # fills just priced; their choice and ranking stood at the Phase 1
@@ -5380,6 +5635,7 @@ def plan_index_run(
             items=merged,
             invention=invention,
             compressed_saving_isk=compressed_saving,
+            alchemy_sale_candidates=sale_candidates,
         )
 
     # Contract C2 (2026-09-05): the plan-time courier rates ride the
@@ -5622,6 +5878,15 @@ def plan_index_run(
                 for row in invention.values()
             ],
         )
+        if save_price_set is not None:
+            store.write_run_price_set(
+                conn, index_run_id,
+                price_inputs(
+                    snapshot, merged if save_price_set.get("decided", True) else None
+                ),
+                stamps=save_price_set.get("stamps"),
+                priced_at=save_price_set.get("priced_at"),
+            )
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -5632,6 +5897,7 @@ def plan_index_run(
         items=merged,
         invention=invention,
         compressed_saving_isk=compressed_saving,
+        alchemy_sale_candidates=sale_candidates,
     )
 
 

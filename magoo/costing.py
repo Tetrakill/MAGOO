@@ -418,6 +418,7 @@ def net_proceeds_at_venue(
     venue: str | None,
     capital: bool = False,
     freight_exempt: bool = False,
+    contract: bool = False,
 ) -> float:
     """What one sold hull banks given WHERE it sold (the Ledger, v1.27.0).
     A hub sale pays the NPC-station broker fee and Accounting sales tax
@@ -428,44 +429,41 @@ def net_proceeds_at_venue(
     freighted); a sub-cap pays freight-out per m³ to the hub or the
     structure leg per m³, waived for the freight-exempt XL hulls. No
     venue: the class rule of net_proceeds_per_hull, which the Planning tab
-    also uses."""
+    also uses.
+
+    ``contract`` (user ruling 2026-12-11): the sale was an item-exchange
+    contract, which pays no sales tax, no percentage broker fee and no SCC
+    surcharge — the market's fees are not a contract's. Only the movement
+    term is deducted, chosen exactly as for a market sale at that venue
+    (no venue: the class rule's movement). The contract's flat 10,000 ISK
+    broker fee is per contract, not per hull, and is left out."""
+    if capital:
+        movement = settings.capital_movement_cost_isk  # flown, never freighted
+    elif freight_exempt:
+        movement = 0.0
+    elif venue == SALE_VENUE_STRUCTURE:
+        movement = packaged_volume * settings.structure_freight_in_isk_per_m3
+    else:  # the hub, and the class rule's freight-out with no venue
+        movement = packaged_volume * settings.freight_out_isk_per_m3
+    if contract:
+        return price - movement
     if venue is None:
         return net_proceeds_per_hull(
             price, packaged_volume, settings, capital=capital, freight_exempt=freight_exempt
         )
     if venue == SALE_VENUE_STRUCTURE:
-        if capital:
-            movement = settings.capital_movement_cost_isk
-        else:
-            movement = 0.0 if freight_exempt else (
-                packaged_volume * settings.structure_freight_in_isk_per_m3
-            )
-        return (
-            price
-            * (
-                1.0
-                - settings.capital_sales_tax
-                - settings.capital_broker_rate
-                - settings.capital_scc_surcharge
-            )
-            - movement
+        fees = (
+            settings.capital_sales_tax
+            + settings.capital_broker_rate
+            + settings.capital_scc_surcharge
         )
-    if capital:
-        movement = settings.capital_movement_cost_isk  # flown, never freighted
     else:
-        movement = 0.0 if freight_exempt else (
-            packaged_volume * settings.freight_out_isk_per_m3
+        fees = (
+            sales_tax_rate(settings)
+            + broker_fee_rate(settings)
+            + settings.capital_scc_surcharge
         )
-    return (
-        price
-        * (
-            1.0
-            - sales_tax_rate(settings)
-            - broker_fee_rate(settings)
-            - settings.capital_scc_surcharge
-        )
-        - movement
-    )
+    return price * (1.0 - fees) - movement
 
 
 @dataclass

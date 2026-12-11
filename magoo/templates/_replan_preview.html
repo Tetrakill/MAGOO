@@ -1,0 +1,136 @@
+{# The Re-Plan @ Today's $$$ pop-up (user ruling 2026-12-11) — an HTML
+   fragment GET /run/preview returns and the plan button's dialog loads.
+   `diff` is web._replan_diff: the open run decided again at today's
+   prices (nothing persisted) against the plan on the page. Apply is the
+   POST /run with mode=prices; closing the dialog changes nothing. #}
+<div class="dialog-head">
+  <h2 id="replan-title">Re-Plan @ Today's $$${% if not error %} <span class="muted">— run {{ run_number }}</span>{% endif %}</h2>
+  <form method="dialog"><button class="mini">close</button></form>
+</div>
+{% if error %}
+<p class="muted" style="margin:.6rem 0 0">{{ error }}. Nothing was changed.</p>
+{% else %}
+<p class="muted" style="margin:.4rem 0 .6rem; max-width:90ch">What deciding
+  run {{ run_number }} again at today's prices would change, against the
+  plan on the page{% if priced_at %} (decided at the prices of
+  {{ priced_at[:16] }} UTC){% endif %}{% if stamps %} — {{ stamps|join('; ') }}{% endif %}.
+  Nothing changes until you press Apply; ▶ Update stock keeps the current
+  decisions.</p>
+{% for note in notes %}<p class="muted" style="margin:0 0 .5rem">{{ note }}</p>{% endfor %}
+{% if stale_since %}
+<p style="margin:0 0 .6rem"><span class="badge warn" title="the plan on the page predates the ESI update of {{ stale_since }} UTC">stock not counted yet</span>
+  <span class="muted">The plan on the page predates the ESI update of
+  {{ stale_since }} UTC, so these figures also include the stock that
+  update brought — press ▶ Update stock first for a like-for-like
+  comparison.</span></p>
+{% endif %}
+<div class="totals">
+  <div class="stat">
+    <span class="label">New purchases</span>
+    <span class="value {% if diff.added %}warn{% endif %}" title="{{ diff.added_isk|isk }} ISK — bought items whose quantity rises, at today's price">{{ diff.added_isk|isk_short }}<span class="sub">{{ diff.added|length }} item{{ '' if diff.added|length == 1 else 's' }}</span></span>
+  </div>
+  <div class="stat">
+    <span class="label">No longer needed</span>
+    <span class="value" title="{{ diff.dropped_isk|isk }} ISK — bought items whose quantity falls, at today's price">{{ diff.dropped_isk|isk_short }}<span class="sub">{{ diff.dropped|length }} item{{ '' if diff.dropped|length == 1 else 's' }}</span></span>
+  </div>
+  {% if diff.for_sale %}
+  <div class="stat">
+    <span class="label">For-sale alchemy, at today's prices</span>
+    {% if diff.for_sale_now is not none and diff.for_sale_after is not none %}
+    {% set gain = diff.for_sale_after - diff.for_sale_now %}
+    <span class="value {% if gain > 0 %}good{% elif gain < 0 %}bad{% endif %}" title="expected profit of the for-sale jobs at today's prices: {{ diff.for_sale_now|isk }} ISK as planned now, {{ diff.for_sale_after|isk }} ISK re-planned">{{ diff.for_sale_now|isk_short }} → {{ diff.for_sale_after|isk_short }}</span>
+    {% else %}
+    <span class="value" title="a for-sale route in one of the two plans has no figure at today's prices — no quote, the route is switched off, or the re-plan leaves no spare reaction slot to price it in — so the totals cannot be compared">—</span>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if diff.unpriced %}
+  <div class="stat">
+    <span class="label">&nbsp;</span>
+    <span class="badge warn" title="{{ diff.unpriced }} changed purchase line(s) have no price on record and count as 0 in the totals">{{ diff.unpriced }} unpriced</span>
+  </div>
+  {% endif %}
+</div>
+
+{# The decision sits under the totals, above the detail: the cost is
+   read and answered without scrolling. Full-size buttons — a `mini
+   primary` label is dim on the accent fill. #}
+<div class="dialog-actions" style="justify-content:flex-start; margin:.8rem 0 .2rem">
+  <form method="post" action="{{ url_for('run_plan') }}">
+    <input type="hidden" name="mode" value="prices">
+    <button class="primary" title="decide run {{ run_number }} again at today's prices and save them — the new purchases below join the Buy tab">Apply — Re-Plan @ Today's $$$</button>
+  </form>
+  <form method="dialog"><button title="close this and leave run {{ run_number }} as it is">Keep current plan</button></form>
+</div>
+
+{% if diff.unchanged %}
+<p style="margin:.8rem 0 0">Today's prices change nothing: the same
+  purchases and the same decisions.</p>
+{% endif %}
+{% if diff.resourced %}
+<p class="muted" style="margin:.6rem 0 0; max-width:90ch">How
+  {{ diff.resourced }} material{{ '' if diff.resourced == 1 else 's' }}
+  would be sourced differs — the split between compressed ore and direct
+  purchases, or which ore — without changing how much of the end material
+  is bought. ▶ Update stock re-sources what is left at today's book as
+  well, so this is not something only the re-plan does.</p>
+{% endif %}
+
+{% if diff.added %}
+<h3 style="margin:.9rem 0 .3rem">New purchases</h3>
+<div class="tablewrap">
+<table class="sortable aligned">
+  <thead><tr><th>Item</th><th class="num">Buying now</th><th class="num">After</th><th class="num">Extra ISK</th></tr></thead>
+  {% for line in diff.added %}
+  <tr><td>{{ line.name }}</td>
+    <td class="num" data-sort="{{ line.now }}">{{ line.now|qty }}</td>
+    <td class="num" data-sort="{{ line.after }}">{{ line.after|qty }}</td>
+    <td class="num" data-sort="{{ line.isk or 0 }}" title="{% if line.isk is not none %}{{ line.isk|isk }} ISK{% else %}no price on record{% endif %}">{% if line.isk is not none %}{{ line.isk|isk_short }}{% else %}—{% endif %}</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
+
+{% if diff.dropped %}
+<h3 style="margin:.9rem 0 .3rem">No longer needed</h3>
+<div class="tablewrap">
+<table class="sortable aligned">
+  <thead><tr><th>Item</th><th class="num">Buying now</th><th class="num">After</th><th class="num">ISK off the list</th></tr></thead>
+  {% for line in diff.dropped %}
+  <tr><td>{{ line.name }}</td>
+    <td class="num" data-sort="{{ line.now }}">{{ line.now|qty }}</td>
+    <td class="num" data-sort="{{ line.after }}">{{ line.after|qty }}</td>
+    <td class="num" data-sort="{{ line.isk or 0 }}" title="{% if line.isk is not none %}{{ line.isk|isk }} ISK{% else %}no price on record{% endif %}">{% if line.isk is not none %}{{ line.isk|isk_short }}{% else %}—{% endif %}</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
+
+{% if diff.for_sale_changed or diff.flips or diff.chain_alchemy %}
+<h3 style="margin:.9rem 0 .3rem">Decisions that change</h3>
+<div class="tablewrap">
+<table class="aligned">
+  <thead><tr><th>Item</th><th>Now</th><th>After</th><th>At today's prices</th></tr></thead>
+  {% for line in diff.for_sale %}{% if line.now != line.after %}
+  <tr><td>{{ line.name }} <span class="badge accent" title="alchemy run for sale, in the spare reaction slots">for sale</span></td>
+    <td>{{ line.now|qty }} job{{ '' if line.now == 1 else 's' }}</td>
+    <td>{{ line.after|qty }} job{{ '' if line.after == 1 else 's' }}</td>
+    <td>{% if line.profit_per_job is not none %}<span title="{{ line.profit_per_job|isk }} ISK expected profit per job">{{ line.profit_per_job|isk_short }} profit per job</span>{% else %}<span class="muted" title="no figure for this route at today's prices: no quote, the route is switched off, or the re-plan leaves no spare reaction slot to price it in">no figure</span>{% endif %}</td></tr>
+  {% endif %}{% endfor %}
+  {% for line in diff.chain_alchemy %}
+  <tr><td>{{ line.name }} <span class="badge" title="alchemy covering the chain's own composite">for the chain</span></td>
+    <td>{{ line.now|qty }} job{{ '' if line.now == 1 else 's' }}</td>
+    <td>{{ line.after|qty }} job{{ '' if line.after == 1 else 's' }}</td>
+    <td class="muted">—</td></tr>
+  {% endfor %}
+  {% for flip in diff.flips %}
+  <tr><td>{{ flip.name }}</td>
+    <td>{{ flip.now }}</td>
+    <td>{{ flip.after }}</td>
+    <td>{% if flip.saving_per_unit is none %}<span class="muted">—</span>{% elif flip.saving_per_unit > 0 %}<span title="{{ flip.saving_per_unit|isk }} ISK per unit">building is {{ flip.saving_per_unit|isk_short }}/unit cheaper</span>{% else %}<span title="{{ (-flip.saving_per_unit)|isk }} ISK per unit">buying is {{ (-flip.saving_per_unit)|isk_short }}/unit cheaper</span>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endif %}
+
+{% endif %}

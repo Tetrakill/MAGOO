@@ -7,15 +7,57 @@
    from the calling template's context. plan_time=false switches the
    ledger phrasing for the live view. #}
 
-{# ▶ Plan / ▶ Re-plan (user ruling 2026-12-04: planning is its own
-   button on the Index Runs pages — an ESI update no longer re-plans).
-   `pa` is plan_action(): the open run it would re-plan in place, why it
-   cannot plan yet, and whether the plan is behind the newest update. #}
+{# ▶ Plan index run, or — while a run is open — ▶ Update stock and
+   Re-Plan @ Today's $$$ (user ruling 2026-12-11, splitting the ▶ Re-plan
+   of 2026-12-04: planning is its own button on the Index Runs pages; an
+   ESI update never re-plans). ▶ Update stock re-counts the open run
+   against the stored ESI snapshot and keeps every decision (POST /run,
+   mode=stock); Re-Plan @ Today's $$$ opens a pop-up that loads
+   GET /run/preview — what today's prices would change — whose Apply is
+   POST /run with mode=prices. `pa` is plan_action(): the open run, why
+   it cannot plan yet, whether the plan is behind the newest update and
+   when its decisions were priced. One call per page (the dialog's id). #}
 {% macro plan_button(pa) -%}
+  {% if pa.open_id %}
     <form method="post" action="{{ url_for('run_plan') }}">
-      <button class="primary" {% if pa.blocked %}disabled title="{{ pa.blocked }}"{% elif pa.open_id %}title="re-plan run {{ pa.open_number }} in place from the stored ESI snapshot and prices — no network{% if pa.stale_since %}; the ESI update of {{ pa.stale_since }} UTC is newer than its plan{% endif %}. A new run starts after you mark this one executed"{% else %}title="plan the next cycle's run from the stored ESI snapshot and prices — no network"{% endif %}>
-        {% if pa.open_id %}▶ Re-plan run {{ pa.open_number }}{% else %}▶ Plan index run{% endif %}</button>
+      <input type="hidden" name="mode" value="stock">
+      <button class="primary" {% if pa.blocked %}disabled title="{{ pa.blocked }}"{% else %}title="re-count run {{ pa.open_number }} against the stock, jobs and purchases of the last ESI update — no network, and it does not pull ESI. Every decision stays as it was{% if pa.priced_at %} (priced {{ pa.priced_at[:16] }} UTC){% else %} — this run has no saved prices yet, so this first press decides at today's{% endif %}; what is left to buy is priced and sourced at today's book{% if pa.stale_since %}. The ESI update of {{ pa.stale_since }} UTC is newer than its plan{% endif %}"{% endif %}>▶ Update stock</button>
     </form>
+    <button type="button" {% if pa.blocked %}disabled title="{{ pa.blocked }}"{% else %}onclick="openReplan()" title="decide run {{ pa.open_number }} again at today's prices — which routes to run, what to build or buy. Shows what it would add to the buy list first; nothing changes until you press Apply"{% endif %}>Re-Plan @ Today's $$$</button>
+    <dialog id="replan" class="breakdown wide" aria-labelledby="replan-title"></dialog>
+    <script>
+    // The pop-up's body is the /run/preview fragment: a head while it
+    // loads (the plan takes a few seconds), the fragment once it is in.
+    function openReplan() {
+      const d = document.getElementById("replan");
+      d.innerHTML = '<div class="dialog-head"><h2 id="replan-title">Re-Plan @ Today\'s $$$</h2>'
+        + '<form method="dialog"><button class="mini">close</button></form></div>'
+        + '<p class="muted" id="replan-wait" style="margin:.6rem 0 0">Working out what today\'s prices would change…</p>';
+      d.showModal();
+      fetch({{ url_for('run_plan_preview')|tojson }}, {cache: "no-store"})
+        .then(function (r) {
+          // A busy database answers a GET with a redirect to the page it
+          // came from: never put that whole page inside the dialog.
+          if (r.redirected) { throw new Error("the app was busy — close this and try again"); }
+          if (!r.ok) { throw new Error("HTTP " + r.status); }
+          return r.text();
+        })
+        .then(function (html) {
+          d.innerHTML = html;
+          if (typeof initSortable === "function") { initSortable(d); }
+          if (typeof convertTips === "function") { convertTips(d); }
+        })
+        .catch(function (err) {
+          const wait = document.getElementById("replan-wait");
+          if (wait) { wait.textContent = "Could not load the preview (" + err.message + "). Nothing was changed."; }
+        });
+    }
+    </script>
+  {% else %}
+    <form method="post" action="{{ url_for('run_plan') }}">
+      <button class="primary" {% if pa.blocked %}disabled title="{{ pa.blocked }}"{% else %}title="plan the next cycle's run from the stored ESI snapshot and today's prices — no network"{% endif %}>▶ Plan index run</button>
+    </form>
+  {% endif %}
 {%- endmacro %}
 
 {% macro run_title(run, superseded) -%}

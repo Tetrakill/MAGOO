@@ -116,11 +116,27 @@ anywhere, iterates quickly, and owns its own data pipeline.
    ruling of 2026-12-04** — "decouple the index run update from the ESI
    update. Make it a separate button on the index run page"): the
    *open run* (`buying.collecting_run_id` — the newest run, while it is
-   not executed) is re-planned IN PLACE by ▶ Re-plan run N — on the
+   not executed) is re-planned IN PLACE by its own buttons — on the
    Index Runs list, the open run's Industry Jobs and Buy tabs, and the
    dashboard (`POST /run`; no network, it reads the stored snapshot and
    prices) — and **never by ⟳ Update from ESI**, whose flash names the
-   open run as not re-planned. Same `index_run_id` and `run_number`,
+   open run as not re-planned. **Two buttons since the user's ruling of
+   2026-12-11** ("Instead of re-plan, make it update stock. The other
+   button will be Re-Plan @ Todays $$$" — a re-plan before an install
+   session flipped routes and build / buy on price moves and listed new
+   purchases for a plan already bought for): **▶ Update stock** re-counts
+   the open run against the stored ESI snapshot and keeps every DECISION
+   — build or buy, the slot allocation, the alchemy routes and the
+   for-sale tail — by taking them at the prices the run was last decided
+   at (the run's saved price set, §6 `index_run_price_set`), while what
+   is still to buy is filled at today's book; it pulls nothing from ESI.
+   **Re-Plan @ Today's $$$** decides the run again at today's prices —
+   what ▶ Re-plan did — behind a pop-up that first shows what it would
+   change (new purchases, purchases no longer needed, the decisions that
+   flip, the for-sale alchemy's worth either way); nothing changes until
+   Apply. A new run (none open) is always decided at today's prices. In
+   the text below "▶ Re-plan" names an in-place re-plan by either
+   button. Same `index_run_id` and `run_number`,
    `planned_start` moved to the fetched_at of the ESI snapshot the plan
    read (costing's pre-plan cut — a ▶ Plan from a stored snapshot hours
    old never saw the purchases made since; review 2026-09-28), its
@@ -405,9 +421,10 @@ anywhere, iterates quickly, and owns its own data pipeline.
     freight-exempt XL hulls pay no per-m³ term; the undercut badge on an
     open order compares with the book the order sits in (Jita for an NPC
     station, the structure cache for the configured market, no verdict
-    elsewhere); a contract without a location falls back to the
-    Planning tab's class rule; contracts pay the same estimates as an
-    approximation. The **cost basis** of a sale is `costing.hull_cost`
+    elsewhere); an item-exchange contract pays **no market fees** (no
+    broker fee, sales tax or SCC — user ruling 2026-12-11): only the
+    movement term comes off its price, and one without a location takes
+    the Planning tab's class movement. The **cost basis** of a sale is `costing.hull_cost`
     on the latest run executed on or before the sale (v1.27.1, user
     ruling 2026-09-09 — `ledger.CostVintages`; every sale took the
     latest executed run until then), so executing a new run never
@@ -1798,6 +1815,36 @@ form's "Never run" grid; the hidden `alchemy_blacklist_present` marker says
 the grid was rendered, so a form served before the game data was
 downloaded never clears the list.
 
+**`index_run_price_set`** (user ruling 2026-12-11) — one row per run:
+`index_run_id` (PK), `run_number`, `run_opened`, `priced_at`, `stamps`,
+`payload`. The prices the run's DECISIONS were last made at — the whole
+price side of the engine's `Snapshot` as one JSON document
+(`engine.price_inputs`: `prices`, `adjusted_prices`, `buy_venue`,
+`structure_units_cheaper`, `hub_prices`, `structure_prices`,
+`region_wide`, both venues' `sell_ladders`, the finals' `sell_quotes`;
+`v: 1`) plus `splits`, the build / buy splits decided at them
+(`engine.decided_splits`: per split row, the units the market beat the
+build on, the units left to build, and the units of the row already
+installed this cycle). Written whenever a run is decided at today's
+prices (a new run, Re-Plan @ Today's $$$, or an ▶ Update stock that
+found no usable set) and read by ▶ Update stock — **inside the plan's
+own transaction** (`plan_index_run(save_price_set=)` →
+`store.write_run_price_set`, no commit of its own; review 2026-12-11:
+saved after the plan, a failed save left the previous set stamped on a
+run decided at today's, and the next ▶ Update stock undid the
+re-plan). `priced_at` is that decision's time
+(`stamps` the price caches' ages then); an ▶ Update stock that had to
+take today's price for types the set never priced saves the merged set
+back with `priced_at` unchanged. `run_number` + `run_opened` (the
+run's `opened_at` when the set was saved) identify the run the set was
+taken for: `index_run_id` is reused when the newest
+run is discarded and the next planned, and a set whose stamp does not
+match the run is never used (`store.run_price_set`). Only the two
+newest runs keep a set (`PRICE_SETS_KEPT` — the open run and, for
+Reopen, the one before it); discarding a run drops its set. Additive
+(`CREATE TABLE IF NOT EXISTS`, no `_MIGRATIONS` entry): `SCHEMA_VERSION`
+stays 15 and an older build ignores the table.
+
 **`alchemy_hold`** / **`alchemy_hold_release`** (schema 14, user rulings
 2026-10-31; rebuilt after the review of the same day) — one row per
 (run, composite) a plan proposed for-sale alchemy jobs on, storing
@@ -2462,6 +2509,71 @@ INSERTs write the new plan; one commit. `run_purchase` and
 or replace) rolls back and re-raises — `ledger._begin` does not open a
 transaction when one is already open, so the matcher that runs next would
 otherwise commit a half-deleted run.
+
+**Decision prices and fill prices (user ruling 2026-12-11).** Every
+price a plan reads arrives on the `Snapshot` — the engine never reads a
+market table — so the prices a plan DECIDES at are an input, not the
+clock. `POST /run` has two modes for the open run:
+
+- `mode=stock` (▶ Update stock): the live snapshot (stock, jobs, pools,
+  today's prices) is the FILL snapshot; the DECISION snapshot is the
+  same stock with its price side replaced by the run's saved set
+  (`engine.with_price_inputs`) — per type, never per field: a type the
+  set priced (it has a `prices` entry) takes every price field from the
+  set, absent where the set has none; a type the set never priced (a
+  pipeline added since, an input with no quote then) takes every field
+  from today's, is counted in the flash, and joins the saved set. Two
+  fields go by their own keys so nothing recorded floats: the finals'
+  sell quotes and CCP's adjusted prices (recorded for types with no
+  market quote too).
+  `plan_index_run(…, fill_snapshot=)` hands the fill snapshot to Phase
+  7.5 alone — the sourcing pass walks today's ladders, so what is left
+  to buy is priced, split between the venues and compressed-sourced at
+  today's book — and the decision snapshot to everything else: Phases
+  4-7 and the feedback loop (build or buy, the market split, the slot
+  allocation, the alchemy savings moves and the profit tail), the route
+  re-stamp's Phase 1 fallback and the install check's ranking.
+  **Split rows keep their decided build** (review 2026-12-11): the
+  saved ladders still hold the cheap rungs this cycle's own purchases
+  took, and the fill-aware rule (`_market_split`) walking them again
+  over the smaller deficit bought them a second time — 14,760 of 44,280
+  bought and landed, 14,760 "more" listed and the jobs halved; that
+  bought too, the row flipped to buy outright at a fill far above its
+  build cost. With a decided split on record the bought share is capped
+  at what the deficit leaves beyond the decided build — `build` less the
+  units installed of it since (`installed_qty` − the decision's) — and
+  the cheap units past the cap, the ones already bought, are skipped so
+  the walk continues on the rungs behind them (`_skip_cheapest`). So a
+  purchase that landed comes off the bought share first and the jobs
+  stand; a purchase still in transit is relisted, never built for; with
+  the jobs installed only the purchase is left. A row the market beat
+  outright, or built outright, records no split — walked again it
+  decides the same. With the
+  prices held, the buy list moves only with the stock: replaying the
+  five ESI snapshots of 2026-11-16…30 on production data at one price
+  set, the 137 B list fell to 9.5 B as purchases landed and no line
+  grew beyond 0.19 B in total (isotopes burned as fuel; three for-sale
+  jobs that fitted once slots freed).
+- `mode=prices`, and the route's default (Re-Plan @ Today's $$$): one
+  snapshot for both, as before the ruling; the set is saved again.
+
+A run with no usable set (planned before the table; a set stamped for
+another run; an unreadable document) is decided at today's prices on
+its first ▶ Update stock, which says so and saves them. Settings are
+never frozen: a changed pool, pipeline, blacklist or rate reshapes the
+plan on either button. `GET /run/preview` — the pop-up — plans the
+open run at today's prices with `persist=False`, settles and writes
+nothing, and diffs the result against the run's persisted rows
+(`web._replan_diff`): a raw at its whole purchase (direct units + the
+units a compressed buy covers; the ore itself never a line — a change
+of SOURCING alone, ore against direct or one ore against another, is
+counted in `resourced` and said in a note, since ▶ Update stock
+re-sources what is left at today's book as well), action
+flips among build / buy / both with the re-plan's own saving per unit,
+and the profit tail's jobs per route valued at
+`Plan.alchemy_sale_candidates` — what one job of each route the tail
+could price is worth at the plan's prices (transient; recorded by the
+alchemy pass, read by no decision).
 
 ### Phase 1 — Snapshot inputs
 
@@ -5063,6 +5175,18 @@ already in the hangar, and a for-sale hold is created or resized only
 at a re-plan (sales still settle on every update). A planning failure
 flashes and keeps the previous plan.
 
+**Two buttons on the open run (user ruling 2026-12-11).** ▶ Re-plan
+run N became **▶ Update stock** — the same in-place re-plan with every
+decision held at the prices the run was last decided at — and
+**Re-Plan @ Today's $$$**, the full re-decision, behind a pop-up that
+shows what it would change before Apply (feature 5, §7 "Decision
+prices and fill prices"). The cause, measured on production: with the
+stock held at 2026-11-30 and only the prices moved to 2026-12-11, the
+re-plan added 7.7 B of purchases and dropped 9.2 B — the for-sale tail
+went from 46 Unrefined Promethium Mercurite jobs (Mercury) to 48
+Unrefined Ferrofluid (Cadmium), and three reactions flipped build →
+buy with their inputs already in the hangar.
+
 **Review 2026-12-05 — what changed in behaviour.** Planner: the
 quantity × yield floors share one float guard (a yield such as 0.57
 dropped a unit); the alchemy savings comparison skips a route with an
@@ -5472,8 +5596,10 @@ station pays the high-sec hub fee pair + SCC + `freight_out_isk_per_m3`
 `structure_freight_in_isk_per_m3` × m³, capital-class hulls the flat
 `capital_movement_cost_isk` at either venue (the review caught 975 M of
 freighter hauling on a Thanatos at Jita), freight-exempt XL hulls no
-per-m³ term, a contract without a location the Planning tab's class
-rule. The cost basis is `costing.hull_cost` on the latest executed run
+per-m³ term. An item-exchange contract (`contract=True`, user ruling
+2026-12-11) pays no fee pair and no SCC — only that movement term — and
+one without a location takes the class rule's movement; the alchemy
+for-sale releases sold by contract follow the same rule. The cost basis is `costing.hull_cost` on the latest executed run
 with attributable hulls (a zero-total basis is none). The header strip —
 **Revenue · Cost of goods sold · Net income · Margin · Unrealized profit
 · Units sold · Contracts closed** — where net income = net proceeds −
@@ -5692,6 +5818,7 @@ user's Windows machine against the live database.
 | Transactions are the units-sold truth (v1.27.0) | Wallet sale transactions count units and revenue; order history is stored and classified (filled / partial / expired / cancelled) but never summed; no fallback estimate when a wallet feed is degraded | A filled order already produced its fill transactions; a closed order has neither fill dates nor prices and would double the moment the role is granted |
 | Contract attribution (v1.27.0) | A finished, priced item exchange with an external acceptor whose items are only finals credits its whole price to them pro rata by cached quote × qty (equal per unit + *estimated split* without quotes); a *mixed* (other items included) or *swap* (items asked back) contract counts its hulls as units only, never revenue; auctions never count; item-less contracts are counted in the *partial data* note, never listed | A fitted-hull bundle credited wholesale posted a 780 % margin and a hull-for-hull trade a 200 M loss in the adversarial pass — units are certain, the price split is not |
 | Sell fees estimated, by venue (v1.27.0) | `costing.net_proceeds_at_venue` at the realized unit price: the sale's ESI location picks the fee pair and the movement term — NPC station → hub broker/tax + SCC + `freight_out_isk_per_m3` × m³; structure → the null-sec market pair + SCC + `structure_freight_in_isk_per_m3` × m³ (sub-caps); capital-class hulls take `capital_movement_cost_isk` at EITHER venue (a Thanatos at Jita 4-4 charged 1.3M m³ of freight-out was the review's finding — capitals fly themselves); freight-exempt XL hulls pay no per-m³ term; no location → the class rule (`net_proceeds_per_hull`, which Planning keeps); applied to contract sales too | The user asked for "estimated profit" and then that freight follow where the hull sold (2026-09-08) — the per-leg rates already existed in Settings; any structure other than the configured market is charged its rates (the only structure rates on record); journal-based actual fees are the documented follow-up |
+| Contract sales pay no market fees (user ruling 2026-12-11) | `net_proceeds_at_venue(contract=True)`: a finished item-exchange contract nets price − movement only — no sales tax, no percentage broker fee, no SCC — with the movement term picked exactly as for a market sale at that venue (capital-class flat cost; sub-cap per-m³ leg; freight-exempt none; no location → the class rule's movement). Applies to the Ledger's contract sales and to alchemy for-sale releases whose source is `contract` (Ledger Alchemy sales, a run's Profit tab). The flat 10,000 ISK contract fee is per contract and left out. Supersedes "applied to contract sales too" in the row above; market sales, Planning and the Profit tab's hull cards are unchanged | The user, comparing the Profit tab with the Ledger on production: 433 B of contract sales (the capitals) were charged 5.87% they never paid, ~25 B over the history — the Ledger's margin read 20.0% where 23.4% was banked |
 | Cost basis = latest executed run (v1.27.0) | `costing.hull_cost` on the newest `complete` run where the pipeline had `qty_attributable > 0` for its final (two pipelines sharing a final: the newest run, tie → lowest pipeline id); a basis totalling 0 (every line unpriced) is no basis; per-sale-date vintages are a follow-up | The user's words; the lag walk already prices that run's inputs at their vintages |
 | Cost basis per sale date (v1.27.1, user ruling 2026-09-09) | `ledger.CostVintages`: every executed run with attributable hulls of a final, by `completed_at`; a sale is costed at the latest run executed on or before it (`at`; among several the newest run number, tie → lowest pipeline id), a sale before the first executed run at that earliest run (`pre_history`, the *pre-history* badge); `latest` (= `cost_bases`) still prices the unsold listings and the products table's cost-per-unit column; per-(run, pipeline) hull costs computed once, on demand; `Product.cogs` / `cost_units` / `runs_used` carry the window's vintages and the products table says which runs | The user: \"the ledger always uses the cost basis marked on the executed run at the time of sale — executing a new run doesn't go back and change that price\"; it did, so now it does not |
 | Store every type, sell side only (v1.27.0) | The pull persists every sell-side row it sees; the Ledger filters to finals at read time; buys are read only to drive the transactions cursor | A pipeline added later sees its past sales; buys have no consumer (cost basis is the price snapshot, decision "Cost basis") |
@@ -5786,6 +5913,7 @@ user's Windows machine against the live database.
 | A new run's planned_start is the snapshot it read, too (pre-release review 2026-09-30) | `engine._insert_run_row` stamps `planned_start` with the replace's expression — the Snapshot's `fetched_at`, or `datetime('now')` when there is none or it reads later than now — and `opened_at` with `datetime('now')`. A new run's `planned_start` can therefore precede its `opened_at` and the previous run's `completed_at` | The usual cycle turn (⟳ Update → Mark executed → buy → ▶ Plan) creates the run from the pre-execution snapshot; stamping now classed purchases made after Mark executed as stock the plan had netted, and an immediate second ▶ Plan moved the cut backwards. The buying windows read `opened_at`, so the first window still opens at the click |
 | A stale plan from before v1.29 blames no skipped re-plan (pre-release review 2026-09-30) | **Superseded 2026-12-04: no update re-plans any more, so every stale plan reads the same and `stale_legacy` is gone.** When the open run is older than the newest ESI snapshot and its `opened_at` is NULL (no v1.29 build has planned or re-planned it), the Buy tab's caption, Remaining title and Multibuy All text say the plan was made before Magoo re-planned the open run on every ESI update (or that update could not re-plan it) and point at ▶ Re-plan or ⟳ Update; with `opened_at` set the skipped / failed wording stands | Every open run carried over from v1.28 is older than updates that never re-planned anything, so the first view after the upgrade named a skipped re-plan and a flash that never existed |
 | Planning is its own button; the ESI update never re-plans (user ruling 2026-12-04 — "decouple the index run update from the ESI update. Make it a separate button on the index run page"; supersedes the update half of revision 6's R1) | `/esi/refresh` is the snapshot pull, sales pull, alchemy settle, price refresh, purchase matching and net worth capture — `_replan_open_run` is deleted. `POST /run` (unchanged: stored snapshot + price cache, no network, in place while a run is open) is drawn by one macro (`m.plan_button` over `web._plan_action`) on the Index Runs list, the open run's Industry Jobs and Buy tabs, and still on the dashboard. `web._stale_since` (newest `esi_snapshot.fetched_at` > `planned_start`) drives the "plan is behind the update of …" copy on those pages; the update's flash says "run N not re-planned — ▶ Re-plan run N on Index Runs applies this update" | The user chooses when the plan moves: an update taken to refresh the Ledger, prices or net worth no longer rewrites the buy list and jobs under them. Cost: between an update and the next ▶ Re-plan the open run's Remaining / Multibuy can list units already in the hangar, purchase matching reads the older plan, and a for-sale alchemy hold is created or resized only at the re-plan (the settle still runs on every update) |
+| ▶ Update stock keeps the decisions; Re-Plan @ Today's $$$ re-decides behind a pop-up (user ruling 2026-12-11 — "there is a cost when I have to stop my index run and go buy new materials when I update"; "Instead of re-plan, make it update stock. The other button will be Re-Plan @ Todays $$$"; splits the ▶ Re-plan of 2026-12-04) | `POST /run` takes `mode`: `stock` re-plans the open run in place with its decisions taken at the run's saved price set (`index_run_price_set` → `engine.with_price_inputs`) and Phase 7.5 alone filled at today's book (`plan_index_run(fill_snapshot=)`); `prices` — the default — is the re-plan as it was and saves the set. `GET /run/preview` feeds the pop-up from a `persist=False` plan and writes nothing; Apply is the `mode=prices` POST. No stickiness inside a re-decision: Re-Plan @ Today's $$$ still prices owned inputs at the market | Rejected: counting owned inputs as free when comparing routes (on the 2026-12-11 replay it would have kept 46 Promethium Mercurite jobs worth 80 M each over 48 Ferrofluid jobs worth 120 M — about 2 B forgone; ~95% of the Mercury returns from the reprocess either way) and a percentage switching threshold (the user judges the trade in the pop-up instead of tuning a setting). Freezing the price INPUTS rather than pinning each decision keeps the engine's phases untouched and is what the replay measured |
 | Executed-run Profit tab counts the hulls ESI shows installed (user ruling 2026-10-24 — "I want the profit tab on index runs to reflect the jobs that were actually installed"; installs beyond the plan's figure count too) | `costing.hull_cost`: `hulls_per_cycle` = this pipeline's share of the final units whose jobs the durable `industry_job` record (schema 13, §6) shows STARTED inside the run's buying window `(lo, hi]` (`buying.run_window` — the window its purchases are filed under), statuses active / paused / ready / delivered, never cancelled / reverted; pro rata to the cycle demand where another pipeline consumes the final, rounded up, NOT capped at the plan (`share_installed`); `hulls_planned` keeps the plan's count (`runs_allocated × portion + installed_qty`, capped as before); `HullCost.hulls_from_esi` says which figure Units are. Where `store.jobs_covered(lo, hi)` is false — the logged ESI pulls (`industry_job_pull`, each reaching 90 days back) do not chain over the whole window: a run executed before the record existed whose cycle the first pull's history did not reach in full, an idle gap longer than the history, a run executed after the last pull, a legacy inverted window — the old started figure (`install_runs` else `runs_allocated`, × portion, + `installed_qty`) stands and the tab says so. The ESI-sourced figure is "as of the last ESI update" (`store.last_job_pull`, shown in the note): installs after it and before Mark executed count once the next update records them (the same review). `esi.refresh_state` upserts every manufacturing / reaction job it sees (every status, so an earlier-active job stops counting once cancelled) through the `job_starts` filter and dedup; `installed_qty` / `job_starts` keep their planning role. The Profit tab: `short` badge + the plan's count on hover where fewer were installed, the plan's count on hover alone where more, and the "How this is computed" note names the figure's source. Resolves the two 2026-09-29 Profit-tab limits (a late install counting on both runs; the relisted rest of a slot-limited final counting as started). `SCHEMA_VERSION` 13 | The started figure was the install check's, which counts the plan's own buys as available, so a job the Industry Jobs tab listed counted as started whether or not it was installed — a real material shortfall never lowered Units — and a re-plan after a partial install relisted the rest as startable, bringing the count back to the plan's. The user's installs are an ESI fact (the plan is advisory; ESI is the ledger), and the same window rule that files purchases files jobs, so no hull counts twice. A durable record rather than the snapshot's `job_starts` because ESI forgets a job 90 days after it completes and the snapshot keeps five pulls; rather than re-stamping `installed_qty` at Mark executed because that would lose every job installed after the last update. Uncapped because a hull built is a hull built, at this per-hull cost; the Ledger sells what exists |
 | Index Runs list: opening Buy total, revenue and profit per run (user ruling 2026-10-24 — "add to the index header page a revenue and profit total for each index run. I want the buy total to reflect how much needs to be purchased when the index was first made") | `index_run.opening_buy_total_isk` / `opening_buys_unpriced` (ALTERs under the unreleased schema 13) are the opening plan's `Σ recommended_buy_qty × price_snapshot` and unpriced count, stamped by `engine.plan_index_run`'s INSERT path only and never by the in-place replace; `/runs` shows them as Buy total (the live sum, badged `latest`, on runs opened before the columns) while the run's own pages and the wallet check keep the live figure. Two new columns, Revenue and Profit per cycle: an executed run's from its Profit tab's cards (`web._profit_cards`, factored out of `_run_profit_context`) through `costing.cycle_totals` — net proceeds at today's quotes and profit — with `N unquoted` where finals lack a quote; the open run's from Planning → Profit's what-if (`web._whatif_cards`, factored out of `planning()`), badged `est.`; a superseded plan's a dash, an executed run with nothing attributable a dash, a row whose costing raised a dash (logged — the list never fails as a whole); the realized tooltips say whether the units are the ESI job record's or the plan's started figure (`hulls_from_esi`), and name the Profit tab's stat, since the Ledger's "Revenue" is gross. Live on every load (0.4 s per executed run at 43 pipelines) | The list's Buy total was the live sum of the current plan, which the v1.29 in-place re-plans shrink as bought stock lands (run 2 read 2.56B beside run 1's 335.6B), so it no longer answered "what did this cycle ask me to buy"; the opening figure is not recoverable after the fact, hence a stamp at the INSERT. Revenue and profit reuse the two existing profit computations rather than a third definition, so the list, the Profit tab and Planning → Profit agree to the ISK (since 2026-10-31 the open run's row also carries its own for-sale hold at today's quote, which Planning → Profit — hulls only, no run to read — does not); the estimate for the open run because every row should carry a number and the what-if already exists |
 | Alchemy blacklist (user request 2026-10-30 — "a blacklist for alchemy types so they will not be run", checkboxes under the alchemy settings) | `alchemy_blacklist (composite_type_id)`, keyed like `refdata.alchemy_routes`; a "Never run" grid of the 17 routes, each labelled by its unrefined product ("Unrefined Ferrofluid" — user wording 2026-10-30, no sub-label), inside the Settings form, saved with it behind a hidden `alchemy_blacklist_present` marker so a form served without game data never clears it. `_alchemy_pass` skips a blocked route before the candidate loop (no savings move, no for-sale job, no comparison stamped); `_add_alchemy_ids` prices nothing of its own; unrefined stock on hand still credits the composite | Keyed by the composite because that is the routes' key and survives SDE drift; stock credits kept because an item in the hangar is stock whatever the user thinks of the route; the marker because unchecked boxes never post |
@@ -5965,6 +6093,38 @@ user's Windows machine against the live database.
   Ledger sale and releases no hold — Mark sold; (11) the pile sold as
   the UNREFINED product (never reprocessed) matches no composite sale,
   so the hold keeps hiding composite units until Mark sold or expiry.
+- **Known limits of ▶ Update stock** (2026-12-11): (1) the saved
+  prices age — the decisions are never revisited until Re-Plan @ Today's
+  $$$, however far the market has moved (the buttons' tooltips and the
+  flash carry the decision's date); (2) a type priced when the run was
+  decided keeps that state — an input that had a price but no ladder
+  then is still judged without one, and a for-sale route that was
+  unprofitable then stays out; (3) a purchase with no stored ladder at
+  either venue keeps its saved single quote on the Buy tab (the fill has
+  nothing to walk); (4) the pop-up compares against the plan on the
+  page, so while that plan is behind the newest ESI update its figures
+  include the stock that update brought (it says so); (5) purchases in
+  transit are still relisted by either button until ESI shows them in a
+  tracked system (the item below); (6) the pop-up gives the for-sale
+  alchemy's worth and each flip's saving per unit at today's prices,
+  not one total gain for the re-plan — a slot-allocation change is
+  visible only through the purchase lines, and a sourcing change only as
+  the pop-up's note; (7) sourcing is NOT a frozen decision: ▶ Update
+  stock runs the whole Phase 7.5 pass on today's book, so which
+  compressed ore covers a raw, and which market fills a line, can change
+  between presses for the units still to buy — with a purchase in
+  transit that can list a different ore for units already bought;
+  (8) a split row's cap reads the units INSTALLED of it this cycle from
+  the ESI job record: jobs started before the cycle cut, or a record
+  that does not reach them, leave the decided build standing in full;
+  (9) the for-sale stat reads "—" when the re-plan leaves no spare
+  reaction slot (the tail never runs, so no route is priced).
+- **Unpriced contract releases are still estimated net of market fees**
+  (review 2026-12-11): a run's Profit tab values alchemy units sold in a
+  contract with no attributable price at today's Jita quote NET of the
+  hub fee pair, although a contract sale pays none since the ruling of
+  2026-12-11. An estimate on a rare row (bundled or swap contracts);
+  left as it was.
 - **Busy lines after the installs — confirm with the user** (review of
   v1.29 revision 7, 2026-09-29): slot pools are the configured pools
   (ruling R2, 2026-09-28), so once the cycle's installs fill every line a

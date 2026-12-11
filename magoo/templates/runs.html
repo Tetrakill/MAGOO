@@ -3,19 +3,28 @@
 {% import "_macros.html" as m with context %}
 {% block content %}
 {# User ruling 2026-12-04: planning lives here, its own button — an ESI
-   update no longer re-plans the open run. #}
+   update no longer re-plans the open run. Ruling 2026-12-11: two buttons
+   on the open run — ▶ Update stock and Re-Plan @ Today's $$$. #}
 {% set pa = plan_action() %}
 <div class="pagehead">
   <h1>Index Runs</h1>
   {% if pa.open_id and pa.stale_since %}
   <span class="cap">Run {{ pa.open_number }} was last planned
     {{ pa.planned_start }} UTC; the ESI update of {{ pa.stale_since }} UTC
-    is newer, so its buy list and jobs do not count stock, jobs or prices
-    pulled since. ▶ Re-plan run {{ pa.open_number }} applies them.</span>
+    is newer, so its buy list and jobs do not count the stock, jobs and
+    purchases pulled since. ▶ Update stock counts them{% if pa.priced_at %} and keeps the
+    plan's decisions{% else %}; this run has no saved prices yet, so its
+    first press also decides at that day's prices, and later ones keep
+    those decisions{% endif %}. Re-Plan @ Today's $$$ decides it again at
+    current prices.</span>
   {% elif pa.open_id %}
   <span class="cap">Run {{ pa.open_number }} is this cycle's open run,
     planned {{ pa.planned_start }} UTC from the newest ESI update. An ESI
-    update does not re-plan it — ▶ Re-plan does.</span>
+    update does not re-plan it: ▶ Update stock counts new stock{% if pa.priced_at %} and keeps
+    the plan's decisions (priced {{ pa.priced_at[:16] }} UTC){% else %}; this
+    run has no saved prices yet, so its first press also decides at that
+    day's prices, and later ones keep those decisions{% endif %}.
+    Re-Plan @ Today's $$$ decides it again at current prices.</span>
   {% else %}
   <span class="cap">No run is open — ▶ Plan index run plans the next
     cycle from the stored ESI snapshot and prices.</span>

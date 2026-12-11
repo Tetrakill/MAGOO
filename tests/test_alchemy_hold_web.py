@@ -2422,6 +2422,141 @@ def test_the_settle_matches_a_contract_by_its_issue_date_before_a_later_market_s
     assert "transaction 7001" not in page
 
 
+def test_a_contract_sale_books_no_market_fees_on_the_profit_tab_and_the_ledger(
+    seeded_client, monkeypatch, ref,
+):
+    """User ruling 2026-12-11: an item-exchange contract pays no sales
+    tax, broker fee or SCC — only the movement term comes off. Half the
+    pile sold by contract at a station: the run's Profit tab Realized net
+    and the Ledger's Alchemy sales row both book price − freight-out per
+    unit, above what a market sale at the same station banks, and say
+    so in the cell's wording."""
+    w = _world(seeded_client, ref)
+    s = _db_settings()
+    sc = Scenario()
+    ids, _end = _install_run(w, sc)
+    _refresh(seeded_client, monkeypatch, sc)
+    sc.deliver(ids, w.opened + timedelta(days=2), to_hangar={w.composite: w.planned})
+    _refresh(seeded_client, monkeypatch, sc)
+    half, price = w.planned // 2, 950_000.0
+    c = _state()
+    _seed_contract(
+        c, 5001, [(w.composite, half)], half * price,
+        issued=w.opened + timedelta(days=3), completed=w.opened + timedelta(days=4),
+    )
+    c.close()
+    _refresh(seeded_client, monkeypatch, sc)
+    [(run, source, ref_id, qty, unit_price, _cost)] = _releases()
+    assert (run, source, ref_id, qty) == (w.run_id, "contract", 5001, half)
+    assert unit_price == pytest.approx(price)
+    w.execute()
+    _refresh(seeded_client, monkeypatch, sc)
+
+    info = ref.type_info(w.composite)
+    per_unit = price - info.freight_volume * s.freight_out_isk_per_m3
+    assert per_unit > _net_unit(ref, s, w.composite, price, STATION)  # a market sale there pays the fees
+    assert per_unit == pytest.approx(costing.net_proceeds_at_venue(
+        price, info.freight_volume, s, costing.SALE_VENUE_HUB,
+        freight_exempt=costing.freight_out_exempt(w.composite), contract=True,
+    ))
+    realized = per_unit * half
+    row = _profit_row(w.get("profit"), w.name)
+    assert (row["planned"], row["sold"]) == (w.planned, half)
+    assert row["realized"] == _whole(realized)
+    assert "contract sales after freight only" in row["realized_title"]
+    page = seeded_client.get("/ledger?window=all").get_data(as_text=True)
+    [sale] = _ledger_rows(page, 10)
+    assert "item-exchange contract 5001" in sale[9][1]
+    assert _isk_of(_attr(sale[4][0], "title")) == _whole(realized)
+    assert "a contract: no market fees" in _attr(sale[4][0], "title")
+
+
+def test_update_stock_holds_the_for_sale_route_and_the_pop_up_prices_the_change(
+    seeded_client, ref,
+):
+    """User ruling 2026-12-11 — the case that prompted it. The run is
+    decided with for-sale alchemy jobs on a route that pays; the
+    composite's Jita quote then collapses, so at today's prices the
+    route loses money. ▶ Update stock keeps the jobs (the inputs are
+    bought for them); the Re-Plan @ Today's $$$ pop-up lists the route
+    going to 0 jobs with what one job is worth today — from the alchemy
+    pass's own candidates — and Apply drops them."""
+    w = _world(seeded_client, ref)
+    assert w.profit_jobs > 0
+    c = _state()
+    # _world re-dates the run's opening after planning: the set follows it.
+    c.execute(
+        "UPDATE index_run_price_set SET run_opened = "
+        "(SELECT opened_at FROM index_run WHERE index_run_id = ?)", (w.run_id,),
+    )
+    c.commit()
+    assert store.run_priced_at(c, w.run_id) is not None
+    seed_quote(c, w.composite, 1.0)  # far below the route's cost per unit
+
+    resp = seeded_client.post("/run", data={"mode": "stock"}, follow_redirects=True)
+    assert "stock updated — its decisions stand as priced" in html_mod.unescape(
+        resp.get_data(as_text=True)
+    )
+    held = _item(c, w.run_id, w.unrefined)
+    assert held["alchemy_profit_jobs"] == w.profit_jobs and held["jobs_allocated"] == w.jobs
+
+    plan = engine.plan_index_run(c, ref, engine.snapshot_from_state(
+        c, prices={
+            row["type_id"]: row["price"]
+            for row in c.execute("SELECT type_id, price FROM market_price")
+        },
+    ), persist=False)
+    assert all(not item.alchemy_profit_jobs for item in plan.items.values())
+
+    flat = " ".join(html_mod.unescape(
+        seeded_client.get("/run/preview").get_data(as_text=True)
+    ).split())
+    route_name = ref.type_info(w.unrefined).name
+    decisions = flat[flat.index("Decisions that change"):]
+    assert f"{route_name} <span" in decisions and ">for sale</span>" in decisions
+    assert f"<td>{w.profit_jobs:,} job{'' if w.profit_jobs == 1 else 's'}</td> <td>0 jobs</td>" in decisions
+    # The stat: what the planned jobs are worth at today's prices against
+    # the re-plan's none — a loss turned to nothing — or, where the route
+    # cannot be priced at all today, the honest dash.
+    stat = flat[flat.index("For-sale alchemy, at today's prices"):flat.index("</div>", flat.index("For-sale alchemy, at today's prices"))]
+    assert "→" in stat or "—" in stat
+
+    resp = seeded_client.post("/run", data={"mode": "prices"}, follow_redirects=True)
+    assert "re-planned in place at today's prices" in html_mod.unescape(
+        resp.get_data(as_text=True)
+    )
+    dropped = _item(c, w.run_id, w.unrefined)
+    assert dropped is None or not dropped["alchemy_profit_jobs"]
+    c.close()
+
+
+def test_the_alchemy_pass_records_what_one_for_sale_job_is_worth(seeded_client, ref):
+    """Plan.alchemy_sale_candidates is the pop-up's price for a for-sale
+    job: every route the tail could price, with the figures it ranked
+    by — and recording them changes no decision."""
+    w = _world(seeded_client, ref)
+    c = _state()
+    snap = engine.snapshot_from_state(
+        c,
+        prices={
+            row["type_id"]: row["price"]
+            for row in c.execute("SELECT type_id, price FROM market_price")
+        },
+    )
+    plan = engine.plan_index_run(c, ref, snap, persist=False)
+    candidate = plan.alchemy_sale_candidates[w.unrefined]
+    row = plan.items[w.unrefined]
+    assert row.alchemy_profit_jobs > 0
+    assert candidate["composite_type_id"] == w.composite
+    assert candidate["net_unit"] == pytest.approx(row.alchemy_sale_net_unit)
+    assert candidate["out_per_job"] > 0
+    assert candidate["profit_per_job"] == pytest.approx(
+        (candidate["net_unit"] - candidate["route_unit"]) * candidate["out_per_job"]
+    )
+    assert candidate["profit_per_job"] > 0
+    c.close()
+
+
 # --- the Settings save -----------------------------------------------------------------
 
 

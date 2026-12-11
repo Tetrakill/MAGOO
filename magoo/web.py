@@ -1735,6 +1735,174 @@ def _records_from_lines(purchases, names, ref, in_plan, structure_label) -> list
     return sorted(records.values(), key=lambda rec: rec["date"], reverse=True)
 
 
+_DECIDED_ACTIONS = ("build", "buy", "both")
+
+
+def _replan_diff(ref, current_rows, plan) -> dict:
+    """What `plan` (the open run decided again at today's prices, not
+    persisted) changes against `current_rows` (the run's persisted
+    index_run_item rows — the plan on the page): the Re-Plan @ Today's
+    $$$ pop-up's figures (user ruling 2026-12-11).
+
+    * `added` / `dropped`: bought types whose quantity rises / falls —
+      a raw at its whole purchase, direct units plus the units a
+      compressed buy covers, the compressed ore itself never a line (the
+      Buy tab's rule); ISK at the re-plan's price for the type (today's),
+      the current row's where the re-plan no longer lists it.
+    * `flips`: buildable rows whose action changes among build / buy /
+      both, with the re-plan's own saving per unit (positive: building
+      is cheaper than buying landed; negative: buying is).
+    * `for_sale`: the profit tail's jobs per route now and after, each
+      valued at the re-plan's figure for one job of that route at
+      today's prices (Plan.alchemy_sale_candidates; None when the tail
+      could not price the route) — `for_sale_now` / `for_sale_after` are
+      the totals, None when any counted route is unpriced.
+    * `chain_alchemy`: the alchemy jobs covering the chain's own
+      composites, per route, where the count changes.
+    * `resourced`: how many materials are SOURCED differently — a raw
+      whose compressed-covered share moves, or a compressed ore bought
+      in a different quantity — with no change a line above would show
+      (a raw is one line at its whole purchase; review 2026-12-11: an
+      ore swap read "today's prices change nothing"). ▶ Update stock
+      re-sources at today's book too, so this is not a decision the
+      re-plan alone makes; the pop-up says so.
+
+    A plan on the page older than the newest ESI update also differs by
+    the stock that update brought; the caller says so beside the figures."""
+    def name_of(type_id: int) -> str:
+        try:
+            return ref.type_info(type_id).name
+        except Exception:  # noqa: BLE001 — a type the SDE dropped still lists
+            return str(type_id)
+
+    def get(row, key):
+        """One figure of a persisted row (sqlite3.Row) or a PlanItem."""
+        if row is None:
+            return None
+        if isinstance(row, engine.PlanItem):
+            return getattr(row, key, None)
+        try:
+            return row[key]
+        except (KeyError, IndexError):
+            return None
+
+    def num(row, key):
+        return get(row, key) or 0
+
+    now = {row["type_id"]: row for row in current_rows}
+    after = dict(plan.items)
+
+    def bought(row) -> int:
+        if row is None or get(row, "compressed_outputs"):
+            return 0
+        return num(row, "recommended_buy_qty") + num(row, "compressed_covered_qty")
+
+    added, dropped = [], []
+    for type_id in set(now) | set(after):
+        before_qty, after_qty = bought(now.get(type_id)), bought(after.get(type_id))
+        if before_qty == after_qty:
+            continue
+        price = get(after.get(type_id), "price_snapshot")
+        if price is None:
+            price = get(now.get(type_id), "price_snapshot")
+        line = {
+            "type_id": type_id,
+            "name": name_of(type_id),
+            "now": before_qty,
+            "after": after_qty,
+            "isk": abs(after_qty - before_qty) * price if price is not None else None,
+        }
+        (added if after_qty > before_qty else dropped).append(line)
+    for lines in (added, dropped):
+        lines.sort(key=lambda line: (-(line["isk"] or 0.0), line["name"]))
+
+    flips = []
+    for type_id in set(now) & set(after):
+        was, will = get(now[type_id], "recommended_action"), after[type_id].recommended_action
+        if was == will or was not in _DECIDED_ACTIONS or will not in _DECIDED_ACTIONS:
+            continue
+        if get(now[type_id], "alchemy_for_type_id") or after[type_id].alchemy_for_type_id:
+            continue
+        flips.append({
+            "type_id": type_id,
+            "name": name_of(type_id),
+            "now": was,
+            "after": will,
+            "saving_per_unit": after[type_id].build_savings_per_unit,
+        })
+    flips.sort(key=lambda flip: flip["name"])
+
+    candidates = plan.alchemy_sale_candidates or {}
+    for_sale, chain_alchemy = [], []
+    for type_id in set(now) | set(after):
+        before_row, after_row = now.get(type_id), after.get(type_id)
+        if not (get(before_row, "alchemy_for_type_id") or get(after_row, "alchemy_for_type_id")):
+            continue
+        sale_now = num(before_row, "alchemy_profit_jobs") if before_row is not None else 0
+        sale_after = num(after_row, "alchemy_profit_jobs") if after_row is not None else 0
+        jobs_now = num(before_row, "jobs_allocated") if before_row is not None else 0
+        jobs_after = num(after_row, "jobs_allocated") if after_row is not None else 0
+        if sale_now or sale_after:
+            per_job = (candidates.get(type_id) or {}).get("profit_per_job")
+            for_sale.append({
+                "type_id": type_id,
+                "name": name_of(type_id),
+                "now": sale_now,
+                "after": sale_after,
+                "profit_per_job": per_job,
+            })
+        if jobs_now - sale_now != jobs_after - sale_after:
+            chain_alchemy.append({
+                "type_id": type_id,
+                "name": name_of(type_id),
+                "now": jobs_now - sale_now,
+                "after": jobs_after - sale_after,
+            })
+    for_sale.sort(key=lambda line: line["name"])
+    chain_alchemy.sort(key=lambda line: line["name"])
+
+    def worth(side: str) -> float | None:
+        total = 0.0
+        for line in for_sale:
+            if not line[side]:
+                continue
+            if line["profit_per_job"] is None:
+                return None
+            total += line[side] * line["profit_per_job"]
+        return total
+
+    def total(lines) -> float:
+        return sum(line["isk"] or 0.0 for line in lines)
+
+    resourced = 0
+    for type_id in set(now) | set(after):
+        before_row, after_row = now.get(type_id), after.get(type_id)
+        if get(before_row, "compressed_outputs") or get(after_row, "compressed_outputs"):
+            if num(before_row, "recommended_buy_qty") != num(after_row, "recommended_buy_qty"):
+                resourced += 1
+        elif num(before_row, "compressed_covered_qty") != num(after_row, "compressed_covered_qty"):
+            resourced += 1
+
+    return {
+        "added": added,
+        "dropped": dropped,
+        "added_isk": total(added),
+        "dropped_isk": total(dropped),
+        "unpriced": sum(1 for line in added + dropped if line["isk"] is None),
+        "flips": flips,
+        "for_sale": for_sale,
+        "for_sale_changed": any(line["now"] != line["after"] for line in for_sale),
+        "for_sale_now": worth("now"),
+        "for_sale_after": worth("after"),
+        "chain_alchemy": chain_alchemy,
+        "resourced": resourced,
+        "unchanged": not (
+            added or dropped or flips or chain_alchemy
+            or any(line["now"] != line["after"] for line in for_sale)
+        ),
+    }
+
+
 def _cycle_cut(conn) -> datetime | None:
     """The moment the current buying cycle opened — the cut every plan
     passes to engine.plan_index_run (v1.29 revision 7, user ruling
@@ -4553,8 +4721,7 @@ def create_app() -> Flask:
             if pending["open_id"] is not None:
                 parts.append(
                     f"run {pending['open_number']} not re-planned — "
-                    f"▶ Re-plan run {pending['open_number']} on Index Runs "
-                    "applies this update"
+                    "▶ Update stock on Index Runs applies this update"
                 )
         match_message, _ok = _assign_purchases(conn())
         if match_message:
@@ -5153,6 +5320,12 @@ def create_app() -> Flask:
             "stale_since": (
                 _stale_since(c, planned) if open_id is not None else None
             ),
+            # User ruling 2026-12-11: when the open run's decisions were
+            # last made at the then-current prices (None: planned before
+            # price sets were kept — its first ▶ Update stock re-decides).
+            "priced_at": (
+                store.run_priced_at(c, open_id) if open_id is not None else None
+            ),
         }
 
     # The run pages' macro (m.plan_button) calls it lazily, so only the
@@ -5176,7 +5349,27 @@ def create_app() -> Flask:
         Revision 7 (user ruling 2026-09-29): it passes the same
         _cycle_cut on every press, so final jobs started
         inside the current buying cycle count as this cycle's wave and
-        the plan sizes only the rest."""
+        the plan sizes only the rest.
+
+        User ruling 2026-12-11 — two buttons on the open run, told apart
+        by the form's `mode`:
+
+        * ▶ Update stock (`mode` = 'stock'): the re-plan in place above,
+          but its DECISIONS — build or buy, the slot allocation,
+          the alchemy routes and the for-sale tail — are taken at the
+          prices the run was last decided at (store.run_price_set through
+          engine.with_price_inputs), so the stock that landed is counted
+          and nothing is re-decided; what is still to buy is filled at
+          today's book (plan_index_run's fill_snapshot). A run with no
+          saved set (planned before the table, or an unreadable set) is
+          decided at today's prices once, and says so.
+        * Re-Plan @ Today's $$$ (`mode` = 'prices', and the route's
+          default — what it always did): every decision again at today's
+          prices, as ▶ Re-plan did until this ruling. The button opens
+          the /run/preview pop-up first; this POST is its Apply.
+
+        A new run (none open) is always decided at today's prices. Every
+        plan decided at today's prices saves its price set."""
         c = conn()
         if not sde_ready():
             flash(
@@ -5206,10 +5399,40 @@ def create_app() -> Flask:
         # Review 2026-12-05: a press that found no open run plans a NEW
         # cycle — the engine refuses it (ValueError, below) when another
         # press opened a run in the meantime, instead of adding a second.
+        reprice = request.form.get("mode") != "stock"
+        decision, fill, saved, gaps = snapshot, None, None, 0
+        if open_id is not None and not reprice:
+            saved = store.run_price_set(c, open_id)
+            if saved is not None:
+                try:
+                    decision, gaps = engine.with_price_inputs(
+                        snapshot, saved["payload"]
+                    )
+                    fill = snapshot
+                except ValueError:
+                    saved = None  # unreadable: decide at today's, say so below
+        # Both caches drive a plan's buy quotes: how old each is rides
+        # the flash and, for a plan decided at them, the saved set.
+        stamps = _plan_stamps(c, settings_)
+        # The price set is written INSIDE the plan's transaction (review
+        # 2026-12-11): a plan decided at today's prices records them and
+        # its build / buy splits; an ▶ Update stock that priced new types
+        # at today's saves the merged set under its own decision time; an
+        # ▶ Update stock that changed no price leaves the set alone.
+        if saved is None:
+            price_set = {"stamps": "; ".join(stamps) or None, "decided": True}
+        elif gaps:
+            price_set = {
+                "stamps": saved["stamps"], "priced_at": saved["priced_at"],
+                "decided": False,
+            }
+        else:
+            price_set = None
         try:
             plan = engine.plan_index_run(
-                c, r, snapshot, replace_index_run_id=open_id,
+                c, r, decision, replace_index_run_id=open_id,
                 cycle_cut=_cycle_cut(c), require_no_open_run=open_id is None,
+                fill_snapshot=fill, save_price_set=price_set,
             )
         except ValueError as exc:
             # The open run was executed (or a newer one made) while this
@@ -5240,15 +5463,89 @@ def create_app() -> Flask:
         # but the pre-plan cut does): re-file the purchases now, before
         # either tab is viewed (review 2026-09-28).
         match_message, match_ok = _assign_purchases(c, settings_)
-        # Both caches drove this plan's buy quotes: say how old each is.
-        stamps = _plan_stamps(c, settings_)
+        stamp_text = f" ({'; '.join(stamps)})" if stamps else ""
+        if open_id is None:
+            what = f"index run {plan.run_number} planned{stamp_text}"
+        elif reprice:
+            what = (
+                f"index run {plan.run_number} re-planned in place at today's "
+                f"prices{stamp_text}"
+            )
+        elif saved is None:
+            what = (
+                f"index run {plan.run_number} had no saved prices — decided "
+                f"at today's{stamp_text}; ▶ Update stock keeps these "
+                "decisions from now on"
+            )
+        else:
+            what = (
+                f"index run {plan.run_number}: stock updated — its decisions "
+                f"stand as priced {saved['priced_at'][:16]} UTC; what is left "
+                "to buy is filled at today's book"
+                + (
+                    f"; {gaps} item{'s' if gaps != 1 else ''} it had no price "
+                    "for took today's"
+                    if gaps else ""
+                )
+            )
         flash(
-            f"index run {plan.run_number} "
-            + ("re-planned in place" if open_id is not None else "planned")
-            + (f" ({'; '.join(stamps)})" if stamps else "")
+            what
             + (f" — {match_message}" if not match_ok and match_message else "")
         )
         return redirect(url_for("run_detail", index_run_id=plan.index_run_id))
+
+    @app.get("/run/preview")
+    def run_plan_preview():
+        """The Re-Plan @ Today's $$$ pop-up (user ruling 2026-12-11): what
+        deciding the open run again at today's prices would change, as an
+        HTML fragment the button's dialog loads — the purchases it adds
+        and drops against the plan on the page, the decisions that flip,
+        and the for-sale alchemy's worth at today's prices either way.
+        Plans with persist=False and writes NOTHING (no hold settle, no
+        purchase pass): Apply is the POST /run with mode=prices."""
+        c = conn()
+
+        def cannot(message):
+            return render_template("_replan_preview.html", error=message)
+
+        if not sde_ready():
+            return cannot("download the game data first")
+        r = ref()
+        settings_ = store.get_settings(c)
+        open_id = buying.collecting_run_id(c)
+        if open_id is None:
+            return cannot("no run is open — ▶ Plan index run plans the next one")
+        snapshot, skip, notes = _plan_inputs(c, r, settings_)
+        if skip is not None:
+            return cannot(skip[1])
+        try:
+            plan = engine.plan_index_run(
+                c, r, snapshot, persist=False, cycle_cut=_cycle_cut(c),
+            )
+        except Exception as exc:  # noqa: BLE001 — a fragment, never a 500 page
+            log.exception("re-plan preview failed")
+            try:
+                c.rollback()
+            except sqlite3.Error:
+                pass
+            return cannot(f"could not work out the re-plan ({exc})")
+        run = c.execute(
+            "SELECT run_number, planned_start FROM index_run WHERE index_run_id = ?",
+            (open_id,),
+        ).fetchone()
+        current = c.execute(
+            "SELECT * FROM index_run_item WHERE index_run_id = ?", (open_id,)
+        ).fetchall()
+        return render_template(
+            "_replan_preview.html",
+            error=None,
+            run_number=run["run_number"],
+            diff=_replan_diff(r, current, plan),
+            notes=notes,
+            stamps=_plan_stamps(c, settings_),
+            priced_at=store.run_priced_at(c, open_id),
+            stale_since=_stale_since(c, run["planned_start"]),
+        )
 
     # -- purchases from ESI (v1.29 revision 3, user rulings 2026-09-28) ------
     #
@@ -5604,6 +5901,7 @@ def create_app() -> Flask:
         c.execute(
             "DELETE FROM index_run WHERE index_run_id = ?", (index_run_id,)
         )
+        store.delete_run_price_set(c, index_run_id)
         c.commit()
         # Discarding the newest plan makes the previous run the newest
         # again, which moves its window (R2): re-file now (review
@@ -5672,7 +5970,8 @@ def create_app() -> Flask:
         observed units, the by-hand marks apart, so Planned = Sold + By
         hand + Still held; Realized = Σ observed priced releases' net at
         the sale's venue + Σ priced by-hand price × qty (ruling d: as
-        entered, no fee or freight term — the Ledger books the same);
+        entered, no fee or freight term — the Ledger books the same; a contract sale pays no market
+        fees, only the movement term — user ruling 2026-12-11);
         Est. net = units sold in contracts with no attributable price at
         today's net quote (live or not: the sale happened) + the
         remainder at today's quote while the hold is live, 0 once it
@@ -5706,6 +6005,7 @@ def create_app() -> Flask:
                     x["unit_price"], info.freight_volume, settings_,
                     costing.sale_venue(x["location_id"]),
                     capital=False, freight_exempt=costing.freight_out_exempt(type_id),
+                    contract=x["source"] == "contract",
                 ) * qty
             price, net_unit, _capital = sell_quote(c, settings_, type_id)
             remaining = hold.remaining
@@ -6509,8 +6809,8 @@ def create_app() -> Flask:
         # — its executed plan is then not kept. Say so.
         if buying.collecting_run_id(c) == index_run_id:
             message += (
-                "; it is the open run again — ▶ Re-plan re-plans it from "
-                "current stock"
+                "; it is the open run again — ▶ Update stock re-plans it "
+                "from current stock"
             )
         # User rulings 2026-10-31: a hold the ending run's Mark executed
         # dropped is live again (ruling b) — say so (review #125).

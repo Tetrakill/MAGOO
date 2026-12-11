@@ -19,8 +19,9 @@
     in cost history. What it bought, and what you paid, is on the
     <a href="{{ url_for('run_detail', index_run_id=run.index_run_id, view='buy') }}">Buy tab</a>.</span>
   {% else %}
-  {# User ruling 2026-12-04: the open run is re-planned in place by
-     ▶ Re-plan, never by an ESI update — always against the whole
+  {# User ruling 2026-12-04: the open run is re-planned in place by its
+     own buttons (▶ Update stock / Re-Plan @ Today's $$$, ruling
+     2026-12-11), never by an ESI update — always against the whole
      configured slot pools (v1.29 revision 6, R2): jobs already installed
      count through their output in progress, not as busy slots. #}
   {% set pa = plan_action() %}
@@ -29,9 +30,13 @@
     in-flight jobs and prices as they stood when this run was last planned
     ({{ run.planned_start }} UTC){% if is_open and pa.stale_since %}. The
     ESI update of {{ pa.stale_since }} UTC is newer: stock, jobs and
-    prices pulled since are not counted until you ▶ Re-plan{% elif is_open %} — the
-    newest ESI update. An ESI update does not re-plan it; ▶ Re-plan
-    does{% endif %}{% if not superseded %}. The slot counts
+    purchases pulled since are not counted until you ▶ Update stock{% elif is_open %} — the
+    newest ESI update. An ESI update does not re-plan it; ▶ Update stock
+    does{% endif %}{% if is_open and pa.priced_at %}. Which routes to run and what
+    to build or buy stay as decided at the prices of {{ pa.priced_at[:16] }} UTC
+    until you Re-Plan @ Today's $$${% elif is_open %}. This run has no saved prices
+    yet: its first ▶ Update stock decides at that day's prices, and later
+    ones keep those decisions until you Re-Plan @ Today's $$${% endif %}{% if not superseded %}. The slot counts
     assume every configured line is free: jobs you already installed count
     through their output in progress, not as busy slots{% endif %}. What to
     buy for them — and where — is on
