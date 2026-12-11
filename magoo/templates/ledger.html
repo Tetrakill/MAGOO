@@ -91,9 +91,10 @@
   {{ settings.capital_movement_cost_isk|isk }}/hull at either venue — they
   fly themselves; Keepstars, Palatine Keepstars and Sotiyos pay no per-m³
   term at all. Any structure other than {{ settings.structure_market_label() }}
-  is charged its rates too (the only structure rates in Settings); a
-  contract ESI gives no location for falls back to the Planning tab's
-  class rule. Contracts pay the same estimates, as an approximation. <b>Cost per unit</b> is the lag-based
+  is charged its rates too (the only structure rates in Settings); an
+  item-exchange <b>contract pays no market fees</b> — no broker fee, sales
+  tax or SCC — so only the movement term comes off its price (one ESI
+  gives no location for takes the Planning tab's class movement). <b>Cost per unit</b> is the lag-based
   cost of the latest executed index run that built the product (a
   deleted pipeline loses its run history); <b>cost of goods sold</b> costs
   each sale at the latest priced run executed before it (a run planned
@@ -383,7 +384,7 @@ version need a re-login for the new scopes.</p>
   sale is matched to the run whose for-sale jobs had delivered (oldest
   first) when the ESI update sees it on the market or in a finished
   item-exchange contract; net is after the fees and freight of where it
-  sold, cost is that run's route cost per unit when the sale was matched
+  sold (a contract pays freight only, no market fees), cost is that run's route cost per unit when the sale was matched
   (inputs landed plus the job fee, less what the reprocess gave back).
   Units marked sold by hand with a price count that price as revenue, no
   fees deducted; without one they free the stock and count neither revenue
@@ -393,7 +394,7 @@ version need a re-login for the new scopes.</p>
   <div class="stat"><span class="label">Units sold</span>
     <span class="value" title="market and contract sales matched to the holds{% if alch.totals.manual_priced_units %}, plus {{ alch.totals.manual_priced_units|qty }} marked by hand at a price (the Profit tab counts those apart from Sold){% endif %}{% if alch.totals.unpriced_units %}; {{ alch.totals.unpriced_units|qty }} of them sold by contract without an attributable price{% endif %}">{{ alch.totals.units|qty }}{% if alch.totals.manual_units %}<span class="sub">+ {{ alch.totals.manual_units|qty }} by hand, no price</span>{% endif %}</span></div>
   <div class="stat"><span class="label">Net (est.)</span>
-    <span class="value" title="{{ alch.totals.net|isk }} ISK after sell fees and freight where each sold; by-hand prices as entered">{{ alch.totals.net|isk4 }}</span></div>
+    <span class="value" title="{{ alch.totals.net|isk }} ISK after sell fees and freight where each sold (contracts: freight only); by-hand prices as entered">{{ alch.totals.net|isk4 }}</span></div>
   <div class="stat"><span class="label">Route cost</span>
     <span class="value" title="{{ alch.totals.cost|isk }} ISK — the route cost of the units with a net figure, so Net − Route cost = Net income{% if alch.totals.unpriced %}; the {{ alch.totals.unpriced_units|qty }} units sold without an attributable price are left out{% endif %}">{{ alch.totals.cost|isk4 }}</span></div>
   <div class="stat"><span class="label">Net income (est.)</span>

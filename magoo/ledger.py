@@ -18,8 +18,9 @@ contain, mixed or swap contracts count units only. Fees are estimated with costi
 price — the fee pair and movement term follow the sale's ESI location
 (NPC station: hub rates + freight-out per m³; structure: the structure-
 market rates + the structure leg per m³; capital-class hulls take the
-flat movement cost at either venue; a contract without a location keeps
-the class rule of net_proceeds_per_hull); each sale's cost basis is
+flat movement cost at either venue; an item-exchange contract pays no
+market fees — only that movement term, user ruling 2026-12-11 — and one
+without a location takes the class rule's movement); each sale's cost basis is
 costing.hull_cost on the latest PRICED run executed on or before it
 (v1.27.1, ledger.CostVintages), while the unsold listings and the
 products table's cost-per-unit column read the latest executed run.
@@ -1730,22 +1731,32 @@ def final_quote(conn, ref, settings, type_id: int):
 
 
 def _net_for(ref, settings, type_id: int, unit_price: float, quantity: int,
-             location_id=None) -> float:
+             location_id=None, contract: bool = False) -> float:
     """Net proceeds for one sale event, fees and freight by WHERE it sold
     (costing.net_proceeds_at_venue); the class rule when ESI gave no
-    location."""
+    location. ``contract`` (user ruling 2026-12-11): an item-exchange
+    contract pays no market fees — only the movement term comes off."""
     return costing.net_proceeds_at_venue(
         unit_price, ref.type_info(type_id).freight_volume, settings,
         costing.sale_venue(location_id),
         capital=costing.is_capital_priced(ref, type_id),
         freight_exempt=costing.freight_out_exempt(type_id),
+        contract=contract,
     ) * quantity
 
 
-def venue_label(venue: str | None, settings) -> str:
+def venue_label(venue: str | None, settings, contract: bool = False) -> str:
     """The RATE SET a sale was charged, not the place: any NPC station
     pays the high-sec hub rates, any structure the configured structure
-    market's rates (the only structure rates in Settings)."""
+    market's rates (the only structure rates in Settings). A contract
+    (user ruling 2026-12-11) was charged no market fees at all — the
+    label names the movement term it kept."""
+    if contract:
+        if venue == costing.SALE_VENUE_STRUCTURE:
+            return "a structure (a contract: no market fees, movement only)"
+        if venue == costing.SALE_VENUE_HUB:
+            return "an NPC station (a contract: no market fees, movement only)"
+        return "no location on record (a contract: no market fees, the class rule's movement only)"
     if venue == costing.SALE_VENUE_STRUCTURE:
         return f"a structure (the {settings.structure_market_label()} rates)"
     if venue == costing.SALE_VENUE_HUB:
@@ -1889,7 +1900,8 @@ def sales_rows(conn, ref, settings, finals_map, window: Window, internal, quotes
             priced = unit_price is not None
             gross = unit_price * qty if priced else None
             net = (
-                _net_for(ref, settings, type_id, unit_price, qty, c["start_location_id"])
+                _net_for(ref, settings, type_id, unit_price, qty, c["start_location_id"],
+                         contract=True)
                 if priced else None
             )
             uc, basis_run, pre = cost_at(type_id, when)
@@ -1903,7 +1915,7 @@ def sales_rows(conn, ref, settings, finals_map, window: Window, internal, quotes
                 system=_system_name(ref, c["solar_system_id"]), ref_id=c["contract_id"],
                 flags=tuple(flags), counted=counted, priced=priced,
                 contract_price=c["price"], detail=detail,
-                venue=venue, venue_label=venue_label(venue, settings),
+                venue=venue, venue_label=venue_label(venue, settings, contract=True),
                 basis_run=basis_run, unit_cost=uc, pre_history=pre,
             ))
     sales.sort(key=lambda s: (s.when, s.ref_id), reverse=True)
@@ -2835,7 +2847,8 @@ def alchemy_sales_view(conn, ref, settings, window: Window) -> dict:
     """The Ledger's alchemy section (user rulings (c) and (d), plan D7,
     2026-10-31). `sales`: the release rows released_at inside the window,
     newest first — an observed sale's net is by where it sold
-    (costing.net_proceeds_at_venue), a by-hand row WITH a price is revenue
+    (costing.net_proceeds_at_venue; a contract sale pays no market fees,
+    only the movement term — user ruling 2026-12-11), a by-hand row WITH a price is revenue
     as entered (ISK received per unit, no fee or freight term) and a
     by-hand row without one is neither revenue nor cost; every row is
     costed at its own release unit_cost (the hold's route cost at match
@@ -2868,7 +2881,8 @@ def alchemy_sales_view(conn, ref, settings, window: Window) -> dict:
         elif manual:
             net = gross  # ruling (d): as entered, no fee or freight term
         else:
-            net = _net_for(ref, settings, type_id, x["unit_price"], qty, x["location_id"])
+            net = _net_for(ref, settings, type_id, x["unit_price"], qty, x["location_id"],
+                           contract=x["source"] == "contract")
         unit_cost = x["unit_cost"] if x["unit_cost"] is not None else x["route_unit_cost"]
         cost = qty * unit_cost if (net is not None and unit_cost is not None) else None
         profit = net - cost if cost is not None else None
@@ -2880,7 +2894,8 @@ def alchemy_sales_view(conn, ref, settings, window: Window) -> dict:
             "ref_id": x["ref_id"], "unit_price": x["unit_price"],
             "gross": gross, "net": net, "unit_cost": unit_cost, "cost": cost,
             "profit": profit, "run_number": x["run_number"],
-            "venue": venue, "venue_label": venue_label(venue, settings),
+            "venue": venue,
+            "venue_label": venue_label(venue, settings, contract=x["source"] == "contract"),
             "system_name": _system_name(ref, x["solar_system_id"]),
         })
         if manual:

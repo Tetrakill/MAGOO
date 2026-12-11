@@ -758,7 +758,9 @@ def test_the_plan_button_replans_the_open_run_and_creates_after_execution(
     )
     c.commit()
     dash = seeded_client.get("/").get_data(as_text=True)
-    assert "▶ Re-plan run 1" in dash and "▶ Plan index run</button>" not in dash
+    flat_dash = html_mod.unescape(dash)
+    assert "▶ Update stock</button>" in flat_dash and "Re-Plan @ Today's $$$</button>" in flat_dash
+    assert "re-count run 1 against" in flat_dash and "▶ Plan index run</button>" not in dash
     resp = seeded_client.post("/run", follow_redirects=True)
     assert "index run 1 re-planned in place" in resp.get_data(as_text=True)
     assert _plan(seeded_client) == run_id
@@ -771,7 +773,7 @@ def test_the_plan_button_replans_the_open_run_and_creates_after_execution(
     ).fetchone()[0] == 1
     assert seeded_client.post(f"/runs/{run_id}/complete").status_code == 302
     dash = seeded_client.get("/").get_data(as_text=True)
-    assert "▶ Plan index run" in dash and "Re-plan run" not in dash
+    assert "▶ Plan index run" in dash and "Update stock" not in dash and "Re-Plan @" not in dash
     resp = seeded_client.post("/run", follow_redirects=True)
     assert "index run 2 planned" in resp.get_data(as_text=True)
     assert c.execute("SELECT COUNT(*) FROM index_run").fetchone()[0] == 2
@@ -819,7 +821,7 @@ def test_the_esi_update_leaves_the_plan_and_replan_applies_it(
     html = resp.get_data(as_text=True)
     assert calls == ["snapshot", "sales", "prices", "assign"]
     assert (
-        "run 1 not re-planned — ▶ Re-plan run 1 on Index Runs applies this "
+        "run 1 not re-planned — ▶ Update stock on Index Runs applies this "
         "update"
     ) in html_mod.unescape(html)
     untouched = c.execute("SELECT * FROM index_run").fetchone()
@@ -830,12 +832,12 @@ def test_the_esi_update_leaves_the_plan_and_replan_applies_it(
         seeded_client.get("/runs").get_data(as_text=True)
     ).split())
     assert f"the ESI update of {newest} UTC is newer" in listing
-    assert "▶ Re-plan run 1</button>" in listing
+    assert "▶ Update stock</button>" in listing and "Re-Plan @ Today's $$$</button>" in listing
     for view in ("", "?view=buy"):
         page = " ".join(html_mod.unescape(
             seeded_client.get(f"/runs/{run_id}{view}").get_data(as_text=True)
         ).split())
-        assert "▶ Re-plan run 1</button>" in page, view
+        assert "▶ Update stock</button>" in page, view
         assert f"ESI update of {newest} UTC is newer" in page, view
 
     calls.clear()
@@ -845,7 +847,7 @@ def test_the_esi_update_leaves_the_plan_and_replan_applies_it(
     listing = " ".join(html_mod.unescape(
         seeded_client.get("/runs").get_data(as_text=True)
     ).split())
-    assert "is newer" not in listing and "▶ Re-plan run 1</button>" in listing
+    assert "is newer" not in listing and "▶ Update stock</button>" in listing
     runs = c.execute("SELECT * FROM index_run").fetchall()
     assert [r["index_run_id"] for r in runs] == [run_id]
     assert runs[0]["run_number"] == 1 and runs[0]["status"] == "planned"
@@ -1489,7 +1491,7 @@ def test_reopening_the_newest_run_says_it_is_the_open_run_again(seeded_client):
         f"/runs/{run_id}/reopen", follow_redirects=True
     ).get_data(as_text=True)
     assert (
-        "it is the open run again — ▶ Re-plan re-plans it from current "
+        "it is the open run again — ▶ Update stock re-plans it from current "
         "stock"
     ) in html
 
@@ -1626,8 +1628,8 @@ def test_dashboard_plan_button_is_the_run_pages_button(seeded_client):
     page = " ".join(html_mod.unescape(
         seeded_client.get("/").get_data(as_text=True)
     ).split())
-    assert "▶ Re-plan run 1</button>" in page
-    assert f"the ESI update of {newest} UTC is newer than its plan" in page
+    assert "▶ Update stock</button>" in page
+    assert f"The ESI update of {newest} UTC is newer than its plan" in page
     c.execute("UPDATE pipeline SET is_active = 0")
     c.commit()
     c.close()
@@ -1675,12 +1677,13 @@ def test_a_superseded_unexecuted_run_carries_no_replan_button(seeded_client):
         assert resp.status_code == 200, view
         page = " ".join(html_mod.unescape(resp.get_data(as_text=True)).split())
         assert "superseded" in page, view
-        # the button markup, not the word: the captions name ▶ Re-plan
-        assert not re.search(r"▶ Re-plan run \d+\s*</button>", page), view
+        # the button markup, not the word: the captions name the buttons
+        assert not re.search(r"▶ Update stock\s*</button>", page), view
+        assert not re.search(r"Re-Plan @ Today's \$\$\$\s*</button>", html_mod.unescape(page)), view
         assert "▶ Plan index run</button>" not in page, view
     # the list still offers it — for the open run, 2
     listing = " ".join(seeded_client.get("/runs").get_data(as_text=True).split())
-    assert "▶ Re-plan run 2</button>" in listing
+    assert "▶ Update stock</button>" in listing and "re-count run 2 against" in listing
 
 
 def test_a_new_cycle_is_planned_only_while_no_run_is_open(seeded_client, monkeypatch):

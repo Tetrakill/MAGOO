@@ -472,7 +472,10 @@ def test_a_bundled_composite_without_a_quote_is_released_unpriced(conn, ref):
     bundle, single = sales[9301], sales[9302]
     assert not bundle["priced"] and bundle["unit_price"] is None and bundle["quantity"] == 10
     assert (bundle["gross"], bundle["net"], bundle["cost"], bundle["profit"]) == (None, None, None, None)
-    assert single["priced"] and single["net"] == pytest.approx(_net_hub(conn, ref, comp, 30_000.0, 20))
+    # A contract sale pays no market fees (user ruling 2026-12-11): only freight comes off.
+    contract_net = ledger._net_for(ref, store.get_settings(conn), comp, 30_000.0, 20, STATION, contract=True)
+    assert contract_net > _net_hub(conn, ref, comp, 30_000.0, 20)
+    assert single["priced"] and single["net"] == pytest.approx(contract_net)
     assert single["cost"] == pytest.approx(20 * 50.0)
     tot = view["totals"]
     assert tot["net"] == pytest.approx(single["net"])  # the unpriced bundle adds nothing

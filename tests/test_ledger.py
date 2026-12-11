@@ -1024,7 +1024,9 @@ def test_net_follows_where_the_hull_sold(conn, ref, monkeypatch):
     """Fees and freight come from the sale's own location: an NPC station
     pays the hub rates + freight-out per m³, a structure the null-sec
     market rates + the structure leg per m³ (capitals: the flat movement
-    cost); a contract with no location keeps the class rule."""
+    cost). A contract (user ruling 2026-12-11) pays no market fees: only
+    the movement term of where it sold comes off — the class rule's
+    movement with no location."""
     add_owner(conn, A)
     pid = add_pipeline(conn)
     add_pipeline(conn, THANATOS)
@@ -1053,14 +1055,28 @@ def test_net_follows_where_the_hull_sold(conn, ref, monkeypatch):
     seed_tx(conn, 7, KEEPSTAR, price=200e9)                    # freight-exempt XL hull, station
     seed_tx(conn, 8, KEEPSTAR, price=200e9)
     conn.execute("UPDATE sale_transaction SET location_id = ? WHERE transaction_id = 8", (CJ6,))
+    seed_contract(conn, 9, [citem(1)], price=350e6)          # contract at a structure
+    conn.execute("UPDATE sale_contract SET start_location_id = ? WHERE contract_id = 9", (CJ6,))
+    seed_contract(conn, 10, [citem(1, THANATOS)], price=2.5e9)   # a capital by contract, structure
+    conn.execute("UPDATE sale_contract SET start_location_id = ? WHERE contract_id = 10", (CJ6,))
+    seed_contract(conn, 11, [citem(1, THANATOS)], price=2.5e9)   # ... and with no location
+    conn.execute("UPDATE sale_contract SET start_location_id = NULL WHERE contract_id = 11")
+    seed_contract(conn, 12, [citem(1, KEEPSTAR)], price=200e9)   # freight-exempt: the whole price
     conn.commit()
     rows = {s.ref_id: s for s in view(conn, ref)["sales"]}
     assert rows[1].net == pytest.approx(300e6 * hub_rate - hulk_m3 * 750)
     assert rows[2].net == pytest.approx(300e6 * structure_rate - hulk_m3 * 600)
     assert rows[3].net == pytest.approx(2.5e9 * hub_rate - 25e6)         # capitals fly: no per-m³ term
     assert rows[4].net == pytest.approx(2.5e9 * structure_rate - 25e6)
-    assert rows[5].net == pytest.approx(350e6 * hub_rate - hulk_m3 * 750)
-    assert rows[6].net == pytest.approx(net_of(conn, ref, HULK, 350e6))  # class rule
+    # Contracts: no sales tax, broker fee or SCC — movement only.
+    assert rows[5].net == pytest.approx(350e6 - hulk_m3 * 750)
+    assert rows[6].net == pytest.approx(350e6 - hulk_m3 * 750)           # no location: class movement
+    assert rows[9].net == pytest.approx(350e6 - hulk_m3 * 600)
+    assert rows[10].net == pytest.approx(2.5e9 - 25e6)
+    assert rows[11].net == pytest.approx(2.5e9 - 25e6)
+    assert rows[12].net == pytest.approx(200e9)
+    assert rows[5].net > 350e6 * hub_rate - hulk_m3 * 750                # what a market sale there banks
+    assert "no market fees" in rows[5].venue_label and "no market fees" in rows[9].venue_label
     assert rows[7].net == pytest.approx(200e9 * hub_rate)                 # exempt: no freight either way
     assert rows[8].net == pytest.approx(200e9 * structure_rate)
     assert (rows[1].venue, rows[2].venue, rows[6].venue) == ("hub", "structure", None)
@@ -1069,7 +1085,7 @@ def test_net_follows_where_the_hull_sold(conn, ref, monkeypatch):
     assert rows[6].venue_label.startswith("no location on record")
     # Product figures aggregate the per-sale nets.
     hulk = next(p for p in view(conn, ref)["products"] if p.type_id == HULK)
-    assert hulk.net == pytest.approx(rows[1].net + rows[2].net + rows[5].net + rows[6].net)
+    assert hulk.net == pytest.approx(rows[1].net + rows[2].net + rows[5].net + rows[6].net + rows[9].net)
     assert costing.sale_venue(60003760) == "hub" and costing.sale_venue(CJ6) == "structure"
     assert costing.sale_venue(None) is None
 
@@ -1191,7 +1207,9 @@ def test_contract_mixed_and_swap_count_units_only(conn, ref, monkeypatch):
     assert hulk.revenue == pytest.approx(350e6)
     assert hulk.contract_units == 3
     assert any(b[0] == "2 not priced" for b in hulk.badges)
-    assert hulk.profit == pytest.approx(net_of(conn, ref, HULK, 350e6) - 200e6)
+    contract_net = ledger._net_for(ref, store.get_settings(conn), HULK, 350e6, 1, STATION, contract=True)
+    assert contract_net > net_of(conn, ref, HULK, 350e6)  # no market fees on a contract (ruling 2026-12-11)
+    assert hulk.profit == pytest.approx(contract_net - 200e6)
     # Remove the clean contract: only unpriced units remain → no profit at
     # all, no Top-10 by profit, and the strip counts a basis, not a gap.
     conn.execute("DELETE FROM sale_contract_item WHERE contract_id = 3")

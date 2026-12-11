@@ -2620,8 +2620,8 @@ def test_a_live_plan_older_than_the_last_esi_update_says_nothing_is_netted(
         cap = " ".join(html.unescape(cap[:cap.index("</span>")]).split())
         assert f"The ESI update of {newest} UTC is newer" in cap
         assert "stock and purchases since then are not netted" in cap
-        assert "▶ Re-plan run 1 applies them" in cap
-        assert "▶ Re-plan run 1</button>" in flat
+        assert "▶ Update stock applies them" in cap
+        assert "▶ Update stock</button>" in flat and "Re-Plan @ Today's $$$</button>" in flat
         for gone in ("did not re-plan", "re-plan was skipped", "its flash said why",
                      "This plan was made before Magoo", "re-plan failed"):
             assert gone not in flat, gone
@@ -2644,7 +2644,7 @@ def test_a_live_plan_older_than_the_last_esi_update_says_nothing_is_netted(
     )
     c.commit()
     page = " ".join(html.unescape(_buy_page(seeded_client, run_id)).split())
-    assert "is newer" not in page and "▶ Re-plan" not in page
+    assert "is newer" not in page and "▶ Update stock" not in page and "Re-Plan @" not in page
     c.execute(
         "UPDATE index_run SET status = 'planned', completed_at = NULL "
         "WHERE index_run_id = ?", (run_id,),
@@ -2656,7 +2656,7 @@ def test_a_live_plan_older_than_the_last_esi_update_says_nothing_is_netted(
     assert "is newer" not in flat and "predates" not in flat
     assert "so it is off Remaining already" in flat
     assert "in transit?" in page
-    assert "▶ Re-plan run 1</button>" in flat
+    assert "▶ Update stock</button>" in flat
     c.close()
 
 

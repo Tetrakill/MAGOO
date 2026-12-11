@@ -227,6 +227,23 @@ CREATE TABLE IF NOT EXISTS blacklist_item (
 CREATE TABLE IF NOT EXISTS alchemy_blacklist (
     composite_type_id INTEGER PRIMARY KEY
 );
+-- The prices a run's DECISIONS were made at (user ruling 2026-12-11):
+-- one JSON document per run, written when the run is planned at today's
+-- prices (a new run, or Re-Plan @ Today's $$$) and read back by ▶ Update
+-- stock, which re-counts the plan against the stock without re-deciding
+-- it. run_number and run_opened (the run's own opening stamp) identify
+-- the run the set was taken for — a reused index_run_id (the newest run
+-- discarded, the next one planned) must never inherit another run's
+-- prices. Additive: no _MIGRATIONS entry and no SCHEMA_VERSION bump — an
+-- older build ignores the table.
+CREATE TABLE IF NOT EXISTS index_run_price_set (
+    index_run_id INTEGER PRIMARY KEY,
+    run_number   INTEGER NOT NULL,
+    run_opened   TEXT,
+    priced_at    TEXT NOT NULL,
+    stamps       TEXT,
+    payload      TEXT NOT NULL
+);
 -- Alchemy for-sale holds (schema 14, user rulings 2026-10-31): one row
 -- per (run, composite) the run's plan proposed for-sale alchemy jobs on.
 -- The row stores ANCHORS only; what the hold hides, whether its jobs have
@@ -2907,6 +2924,107 @@ def set_alchemy_blacklist(conn: sqlite3.Connection, composite_ids: set[int]) -> 
     conn.executemany(
         "INSERT INTO alchemy_blacklist VALUES (?)",
         [(int(t),) for t in composite_ids],
+    )
+
+
+# ---------------------------------------------------------------------------
+# A run's decision prices (user ruling 2026-12-11)
+# ---------------------------------------------------------------------------
+
+# Sets kept: the open run's and the one before it (Reopen makes the newest
+# executed run the open run again, and its Update stock needs its set).
+PRICE_SETS_KEPT = 2
+
+
+def write_run_price_set(
+    conn: sqlite3.Connection, index_run_id: int, payload: dict,
+    stamps: str | None = None, priced_at: str | None = None,
+) -> None:
+    """Store the price inputs `index_run_id` was just DECIDED at
+    (engine.price_inputs' JSON-ready dict) — replacing any set under that
+    id, stamped with the run's own number and opened_at — and drop the
+    sets of every run but the newest PRICE_SETS_KEPT. `priced_at`: keep
+    this decision time instead of now (▶ Update stock saving back a set
+    it only filled gaps in — the decisions are as old as they were).
+    No commit: engine.plan_index_run calls it inside the plan's own
+    transaction, so the plan and its prices land or fail together."""
+    import json
+
+    run = conn.execute(
+        "SELECT run_number, opened_at FROM index_run WHERE index_run_id = ?",
+        (index_run_id,),
+    ).fetchone()
+    if run is None:
+        raise ValueError(f"no index run {index_run_id}")
+    conn.execute(
+        "INSERT OR REPLACE INTO index_run_price_set "
+        "(index_run_id, run_number, run_opened, priced_at, stamps, payload) "
+        "VALUES (?, ?, ?, COALESCE(?, datetime('now')), ?, ?)",
+        (
+            index_run_id, run["run_number"], run["opened_at"], priced_at, stamps,
+            json.dumps(payload, separators=(",", ":")),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM index_run_price_set WHERE index_run_id NOT IN "
+        "(SELECT index_run_id FROM index_run ORDER BY run_number DESC LIMIT ?)",
+        (PRICE_SETS_KEPT,),
+    )
+
+
+def save_run_price_set(
+    conn: sqlite3.Connection, index_run_id: int, payload: dict,
+    stamps: str | None = None, priced_at: str | None = None,
+) -> None:
+    """write_run_price_set, committed — for a caller outside a plan."""
+    write_run_price_set(conn, index_run_id, payload, stamps=stamps, priced_at=priced_at)
+    conn.commit()
+
+
+def run_price_set(conn: sqlite3.Connection, index_run_id: int) -> dict | None:
+    """The price set `index_run_id` was decided at — {'priced_at',
+    'stamps', 'payload'} — or None: a run planned before the table
+    existed, or a set left behind by ANOTHER run that held this id (the
+    run_number / opened_at stamp does not match; it is never used)."""
+    import json
+
+    row = conn.execute(
+        "SELECT s.priced_at, s.stamps, s.payload FROM index_run_price_set s "
+        "JOIN index_run r ON r.index_run_id = s.index_run_id "
+        "  AND r.run_number = s.run_number AND r.opened_at IS s.run_opened "
+        "WHERE s.index_run_id = ?",
+        (index_run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except ValueError:
+        return None  # unreadable: the caller re-prices at today's and says so
+    if not isinstance(payload, dict):
+        return None
+    return {"priced_at": row["priced_at"], "stamps": row["stamps"], "payload": payload}
+
+
+def run_priced_at(conn: sqlite3.Connection, index_run_id: int) -> str | None:
+    """When `index_run_id`'s decisions were last made at the then-current
+    prices (SQLite UTC text), without loading the set; None as
+    run_price_set."""
+    row = conn.execute(
+        "SELECT s.priced_at FROM index_run_price_set s "
+        "JOIN index_run r ON r.index_run_id = s.index_run_id "
+        "  AND r.run_number = s.run_number AND r.opened_at IS s.run_opened "
+        "WHERE s.index_run_id = ?",
+        (index_run_id,),
+    ).fetchone()
+    return row["priced_at"] if row is not None else None
+
+
+def delete_run_price_set(conn: sqlite3.Connection, index_run_id: int) -> None:
+    """Drop a run's price set — the discard route's, inside its own
+    transaction. No commit."""
+    conn.execute(
+        "DELETE FROM index_run_price_set WHERE index_run_id = ?", (index_run_id,)
     )
 
 
