@@ -15,6 +15,7 @@ planned prices stand in for receipts, one executed bit per run.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
@@ -830,7 +831,12 @@ def _run_snapshot(
         "hub_fill_price, structure_fill_price, recommended_buy_qty, "
         "unfilled_qty, compressed_covered_qty, compressed_outputs, "
         "compressed_alloc, compressed_landed_isk, compressed_tax_isk, "
-        "direct_landed_isk, cycle_need_qty, merged_min_qty "
+        "direct_landed_isk, cycle_need_qty, merged_min_qty, "
+        # (what the special orders buy on the row, and whether the
+        # pipelines build it — purchase_basis; like the two before them,
+        # they never reach a _SnapshotRow)
+        "blueprint_id, order_std_bought, order_ready_qty, "
+        f"{order_buy_qty_sql()} "
         "FROM index_run_item WHERE index_run_id = ?",
         (index_run_id,),
     ).fetchall()
@@ -959,6 +965,18 @@ def plan_buy_from_row(row) -> PlanBuy:
     )
 
 
+# The units the special orders buy on one index_run_item row — the 'raw'
+# and 'buy' shares of its run (index_run_item_order) — as a column for a
+# SELECT over index_run_item under the alias given: purchase_basis reads
+# it as `order_buy_qty`.
+def order_buy_qty_sql(alias: str = "index_run_item") -> str:
+    return (
+        "(SELECT COALESCE(SUM(a.qty), 0) FROM index_run_item_order a "
+        f"WHERE a.index_run_item_id = {alias}.index_run_item_id "
+        "AND a.role IN ('raw', 'buy')) AS order_buy_qty"
+    )
+
+
 def purchase_basis(row) -> int:
     """The units a row's purchases are priced against (revision 3 §5,
     user ruling 2026-09-28; contract review C13.1):
@@ -983,12 +1001,44 @@ def purchase_basis(row) -> int:
     alone and the purchase margin's units read as next cycle's stock —
     which is R5's reading. NULLs read as 0 — an older row, a compressed
     ore (merged_min_qty 0) and a hand-built test row all fall back to
-    the plan's own buy, which is revision 2's basis exactly."""
+    the plan's own buy, which is revision 2's basis exactly.
+
+    Special orders (review 2026-12-17): what the open orders BUY on the
+    row this cycle — their raw inputs and the intermediates bought for
+    them, `order_buy_qty` (ORDER_BUY_QTY_SQL) — is consumed this cycle
+    too and joins the first term. A row only an order needs carries no
+    cycle need at all, so without it the basis fell to 0 the moment
+    ▶ Update stock saw the purchase land (recommended_buy_qty 0) and the
+    order's own purchases stopped being costed at what was paid. 0 on
+    every row without an order's share, and on a row that does not carry
+    the column.
+
+    On a row the pipelines BUILD (it carries a blueprint, and is not one
+    the blacklist has them buy — order_std_bought) the cycle's own need
+    is made, not bought: where an order buys on such a row the basis is
+    the orders' units alone (second check 2026-12-19). Blended over the
+    pipelines' cycle need as well, the units nobody bought were priced
+    at the plan's price — the best quote, once the purchase had landed
+    and nothing was left to buy — and a date-forced purchase at 176M
+    read 152M (9B of 981B over the user's three orders)."""
     need = int(_column(row, "cycle_need_qty") or 0) or int(
         _column(row, "merged_min_qty") or 0
     )
-    planned = int(_column(row, "recommended_buy_qty") or 0) + int(
-        _column(row, "compressed_covered_qty") or 0
+    order_buy = int(_column(row, "order_buy_qty") or 0)
+    if (
+        order_buy
+        and _column(row, "blueprint_id") is not None
+        and not _column(row, "order_std_bought")
+    ):
+        need = 0
+    need += order_buy
+    # (with what the orders' build-ahead list brings — user ruling
+    # 2026-12-20: off the Buy list, so no longer inside
+    # recommended_buy_qty, but arriving and priced exactly as before)
+    planned = (
+        int(_column(row, "recommended_buy_qty") or 0)
+        + int(_column(row, "order_ready_qty") or 0)
+        + int(_column(row, "compressed_covered_qty") or 0)
     )
     return max(need, planned)
 
@@ -2742,6 +2792,153 @@ def _invention_cost_lines(
     return lines
 
 
+def _fee_filled(snap: "_SnapshotRow", later) -> "_SnapshotRow":
+    """`snap` — the row a BUILT stage's install fee is read from — with a
+    missing fee filled from the first of `later` (the same type's rows in
+    the runs after it, nearest first) that carries one.
+
+    User ruling 2026-12-20. The lag rule costs a stage as the run it lags
+    to BUILT it: that run's install fee, its inputs one run further back.
+    A run that BOUGHT the item on a row with no blueprint (run 1's fuel
+    blocks, before bought buildables carried one) left no fee on record:
+    the fee counted as 0 and every hull drawing that stock was badged
+    "unpriced" — four lines on each of 40 pipelines for two runs, and
+    every line of every special order — with nothing a price refresh
+    could do about it. Pricing bought stock at what was paid instead was
+    explored and dropped: no durable record says what a run bought and
+    what it built (the plan's fields are re-planned away once the
+    purchases land; ESI's purchases cannot say which cycle they fed). So
+    the rule stands, and the missing fee is the one the item's next run
+    stamped — the same item, the same facility figures, one cycle on."""
+    if snap.fee is not None:
+        return snap
+    for row in later:
+        if row is not None and row.fee is not None:
+            return replace(snap, fee=row.fee)
+    return snap
+
+
+def _snapshot_line(
+    ref, type_id: int, built: bool, depth: int, qty_per_hull: float,
+    snap: "_SnapshotRow", lag: int, clamped: bool,
+) -> CostLine:
+    """One cost line priced from a run's snapshot row: the install fee of
+    a stage that is BUILT, else the material bought — at its blended
+    landed cost where compressed purchases covered it, at what was paid
+    where the run's purchase lines priced it, else at the plan's price
+    and venue split. The one place both realized views (a pipeline's
+    hull_cost and a special order's order_line_cost) turn a snapshot row
+    into a line."""
+    info = ref.type_info(type_id)
+    if built:
+        return CostLine(
+            type_id=type_id,
+            name=info.name,
+            kind="install",
+            depth=depth,
+            qty_per_hull=qty_per_hull,
+            unit_cost=snap.fee or 0.0,
+            lag_runs=lag,
+            clamped=clamped,
+            # Review 2026-09-05: a NULL persisted fee (no adjusted
+            # price on record at plan time) costs 0 here and
+            # understates the total — badge it like a missing
+            # material price instead of hiding it.
+            missing_price=snap.fee is None,
+        )
+    if snap.effective is not None:
+        # v1.25: part-sourced from compressed purchases at that
+        # run — the blended LANDED cost, freight already inside.
+        # v1.29: re-blended from the purchase lines when the ore (or
+        # the raw's own direct remainder) was locked.
+        return CostLine(
+            type_id=type_id,
+            name=info.name,
+            kind="material",
+            depth=depth,
+            qty_per_hull=qty_per_hull,
+            unit_cost=snap.effective,
+            lag_runs=lag,
+            clamped=clamped,
+            missing_price=snap.missing_price,
+            venue=None,
+            landed=True,
+            # Review 2026-12-05: the structure market's share of
+            # this landed cost (covering ores and the direct
+            # remainder bought there), so the Null Sec Market
+            # Share stops counting the line as all-Jita. Only
+            # structure_share() reads it on a landed line: the
+            # freight aggregation skips the line first, and
+            # hub_fraction stays None so the ISK is share × cost.
+            # A zero share stays None, so a line no structure ISK
+            # touched is field for field what it was.
+            structure_fraction=snap.landed_structure_fraction or None,
+            locked=snap.locked,
+            approximate=snap.approximate,
+        )
+    if snap.locked:
+        # v1.29: what was paid for this input in the buying cycle of
+        # the run it lags to (ESI-derived since revision 3), blended
+        # over the cycle's purchase basis. Every venue share is
+        # stated, so freight hauls the hub, structure and 'other'
+        # units each at its own leg and the Null Sec Market Share
+        # counts the structure units alone (contract review A12/A13:
+        # a delivered share is NOT the `landed` compressed marker and
+        # is not "the rest"; revision 4's 'other' share is neither).
+        return CostLine(
+            type_id=type_id,
+            name=info.name,
+            kind="material",
+            depth=depth,
+            qty_per_hull=qty_per_hull,
+            unit_cost=snap.price or 0.0,
+            lag_runs=lag,
+            clamped=clamped,
+            missing_price=snap.missing_price,
+            venue=snap.venue,
+            hub_fraction=snap.hub_fraction,
+            structure_fraction=snap.structure_fraction,
+            delivered_fraction=snap.delivered_fraction,
+            hub_fill_price=snap.hub_fill_price,
+            structure_fill_price=snap.structure_fill_price,
+            delivered_fill_price=snap.delivered_fill_price,
+            other_fraction=snap.other_fraction,
+            other_fill_price=snap.other_fill_price,
+            locked=True,
+        )
+    # v1.25 fill pricing: a buy split across venues carries its
+    # hub share so freight and the null-sec share split with it.
+    fraction = snap.hub_fraction
+    venue = snap.venue
+    split = fraction is not None and 0.0 < fraction < 1.0
+    if fraction is not None and not split:
+        venue = (
+            store.BUY_VENUE_HUB if fraction >= 1.0
+            else store.BUY_VENUE_STRUCTURE
+        )
+    return CostLine(
+        type_id=type_id,
+        name=info.name,
+        kind="material",
+        depth=depth,
+        qty_per_hull=qty_per_hull,
+        unit_cost=snap.price or 0.0,
+        lag_runs=lag,
+        clamped=clamped,
+        missing_price=snap.price is None,
+        # Pre-v1.10 rows carry no venue: they were hub buys.
+        venue=(
+            store.BUY_VENUE_SPLIT if split
+            else (venue or store.BUY_VENUE_HUB)
+        ),
+        hub_fraction=fraction if split else None,
+        hub_fill_price=snap.hub_fill_price if split else None,
+        structure_fill_price=(
+            snap.structure_fill_price if split else None
+        ),
+    )
+
+
 def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
     """Per-hull cost of one pipeline's product as of one completed run,
     built from lagged snapshots. Returns None if the run isn't in the
@@ -2848,10 +3045,80 @@ def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
         if "installed_qty" in final.keys()
         else 0
     )
-    runs_built = int(final["runs_allocated"] or 0) * portion
+    # Special orders (user ruling 3, 2026-12-17): a row a special
+    # order's hull was due on carries the order's units too, and ESI
+    # cannot tell them from the pipeline's. The order takes the
+    # installs and the jobs FIRST (engine.order_started reads the same
+    # figure); the pipeline counts what is left, so its Units, its cycle
+    # totals and its profit are its own. order_qty is NULL — 0 — on
+    # every row no order was due on, and on every run planned before
+    # the column.
+    # The orders' hull units the plan put on the row (whoever of them
+    # still exists): what the row built for them, whatever happens to
+    # the orders afterwards.
+    row_hulls = (
+        int(final["order_qty"] or 0) if "order_qty" in final.keys() else 0
+    )
+
+    def order_share(role: str, live: bool = False) -> int:
+        """Units the orders' lines hold on the final's row in `role`;
+        with `live`, the lines of orders that are NOT cancelled alone."""
+        return int(
+            conn.execute(
+                "SELECT COALESCE(SUM(a.qty), 0) FROM index_run_item_order a "
+                "JOIN special_order_line l ON l.line_id = a.line_id "
+                "JOIN special_order o ON o.order_id = l.order_id "
+                "WHERE a.index_run_item_id = ? AND a.role = ? "
+                + ("AND o.status != 'cancelled'" if live else ""),
+                (final["index_run_item_id"], role),
+            ).fetchone()[0]
+        )
+
+    # The orders' HULLS still netted from the pipeline's count:
+    # * as far as the order's lines still exist — an order DELETED
+    #   while the run listed it, and the run then executed as it stood,
+    #   leaves order_qty on the row and no line to credit: the pipeline
+    #   would lose those hulls from its Units and its profit for good
+    #   (second check 2026-12-19; a deleted line's shares go with it);
+    # * and not a CANCELLED order's (user ruling 2026-12-20, question I,
+    #   "books only"): the hulls a run started for an order cancelled
+    #   afterwards are the pipeline's on the Profit tab and the Index
+    #   Runs list — they stand in the hangar and are sold as its output.
+    #   Nothing else moves: engine.order_started goes on crediting them
+    #   to the line (its record), and the plan had released them already
+    #   (an order that is not open reserves nothing). Reopened, the
+    #   order nets them again.
+    order_units = min(row_hulls, order_share("hull", live=True)) if row_hulls else 0
+    # ... and what the row BUILT of the final as an order line's STAGE —
+    # a hull that is another hull's input (role 'build' on this row:
+    # Archons for an order's Salvations). Those jobs ride on the
+    # pipeline's row and ESI cannot tell them from the pipeline's, but
+    # they are no hull the pipeline sells (seventh check 2026-12-20:
+    # left in, run 5 of the user's orders read 18 Archons built by a
+    # pipeline that had started none). Only as far as the row built it
+    # (store.stage_built: a stage the row's free stock covered was never
+    # built, and netted whole it took the pipeline's own hulls off its
+    # count) — and whatever became of the order: a cancelled order's
+    # stage may already be inside its own hull jobs, so it does not go
+    # back to the pipeline with the hulls (independent check of the
+    # ruling's build: 18 consumed Archons and 14.4B of profit appeared
+    # on run 5 at the cancel), and what Mark executed recorded for the
+    # row stands when the order, or its line, is deleted afterwards
+    # (store.run_stage_built — the shares go with the line, and the
+    # same hulls came back at the delete).
+    stamped = store.run_stage_stamp(conn, final["index_run_item_id"])
+    order_units += (
+        stamped
+        if stamped is not None
+        else store.row_stage_built(final, order_share("build"))
+    )
+    order_installed = min(order_units, installed)
+    order_left = order_units - order_installed
+    installed -= order_installed
+    runs_built = max(0, int(final["runs_allocated"] or 0) * portion - order_left)
     built = runs_built + installed
     started = (
-        int(final["install_runs"]) * portion
+        max(0, int(final["install_runs"]) * portion - order_left)
         if "install_runs" in final.keys() and final["install_runs"] is not None
         else runs_built
     ) + installed
@@ -2897,33 +3164,50 @@ def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
     ):
         hulls_from_esi = True
         hulls = share_installed(
-            store.installed_units(
-                conn, pipeline["final_product_type_id"], window.lo, window.hi
+            max(
+                0,
+                store.installed_units(
+                    conn, pipeline["final_product_type_id"], window.lo, window.hi
+                )
+                - order_units,
             )
         )
 
     snapshots: dict[int, dict] = {}
 
-    def lagged(type_id: int, depth: int) -> tuple[_SnapshotRow, int, bool]:
+    def snapshot_at(p: int) -> dict:
+        run_id = seq[p]["index_run_id"]
+        if run_id not in snapshots:
+            # v1.29: each lagged run's own purchase lines (and its own
+            # freight vintage) decide what its inputs really cost.
+            snapshots[run_id] = _run_snapshot(
+                conn,
+                run_id,
+                ref=ref,
+                rates=_run_freight_rates(conn, run_id),
+                settings=settings,
+            )
+        return snapshots[run_id]
+
+    def lagged(
+        type_id: int, depth: int, built: bool = False
+    ) -> tuple[_SnapshotRow, int, bool]:
         """(snapshot row, lag_runs, clamped) from the deepest snapshot the
         history allows, walking forward on a missing item (chain changed
-        between runs) — the costed run itself always has it."""
+        between runs) — the costed run itself always has it. A BUILT
+        stage whose row carries no install fee takes the fee of the
+        nearest later run, up to the costed one, that has it
+        (_fee_filled)."""
         want = pos - depth
         clamped = want < 0
         for p in range(max(0, want), pos + 1):
-            run_id = seq[p]["index_run_id"]
-            if run_id not in snapshots:
-                # v1.29: each lagged run's own purchase lines (and its own
-                # freight vintage) decide what its inputs really cost.
-                snapshots[run_id] = _run_snapshot(
-                    conn,
-                    run_id,
-                    ref=ref,
-                    rates=_run_freight_rates(conn, run_id),
-                    settings=settings,
-                )
-            found = snapshots[run_id].get(type_id)
+            found = snapshot_at(p).get(type_id)
             if found is not None:
+                if built:
+                    found = _fee_filled(
+                        found,
+                        (snapshot_at(q).get(type_id) for q in range(p + 1, pos + 1)),
+                    )
                 return found, pos - p, clamped or p != max(0, want)
         return _EMPTY_SNAPSHOT_ROW, 0, True
 
@@ -2933,124 +3217,22 @@ def hull_cost(conn, ref, settings, index_run_id: int, pipeline_id: int):
             continue
         depth = item["pipeline_depth"] or 0
         qty_per_hull = item["qty_attributable"] / attributed
-        snap, lag, clamped = lagged(item["type_id"], depth)
-        info = ref.type_info(item["type_id"])
-        if item["blueprint_id"] is not None:
-            lines.append(
-                CostLine(
-                    type_id=item["type_id"],
-                    name=info.name,
-                    kind="install",
-                    depth=depth,
-                    qty_per_hull=qty_per_hull,
-                    unit_cost=snap.fee or 0.0,
-                    lag_runs=lag,
-                    clamped=clamped,
-                    # Review 2026-09-05: a NULL persisted fee (no adjusted
-                    # price on record at plan time) costs 0 here and
-                    # understates the total — badge it like a missing
-                    # material price instead of hiding it.
-                    missing_price=snap.fee is None,
-                )
+        # A row the pipelines BUY, in a run an order's hull made it
+        # buildable (order_std_bought, review 2026-12-18): the blueprint
+        # on the row is the ORDER's — the pipeline's units were bought,
+        # and are costed at the row's price like any bought input. Read
+        # as built, a Hulk's bought Covetor cost its install fee: the
+        # pipeline's realized cost fell by the hull's whole price.
+        built = item["blueprint_id"] is not None and not (
+            "order_std_bought" in item.keys() and item["order_std_bought"]
+        )
+        snap, lag, clamped = lagged(item["type_id"], depth, built)
+        lines.append(
+            _snapshot_line(
+                ref, item["type_id"], built,
+                depth, qty_per_hull, snap, lag, clamped,
             )
-        elif snap.effective is not None:
-            # v1.25: part-sourced from compressed purchases at that
-            # run — the blended LANDED cost, freight already inside.
-            # v1.29: re-blended from the purchase lines when the ore (or
-            # the raw's own direct remainder) was locked.
-            lines.append(
-                CostLine(
-                    type_id=item["type_id"],
-                    name=info.name,
-                    kind="material",
-                    depth=depth,
-                    qty_per_hull=qty_per_hull,
-                    unit_cost=snap.effective,
-                    lag_runs=lag,
-                    clamped=clamped,
-                    missing_price=snap.missing_price,
-                    venue=None,
-                    landed=True,
-                    # Review 2026-12-05: the structure market's share of
-                    # this landed cost (covering ores and the direct
-                    # remainder bought there), so the Null Sec Market
-                    # Share stops counting the line as all-Jita. Only
-                    # structure_share() reads it on a landed line: the
-                    # freight aggregation skips the line first, and
-                    # hub_fraction stays None so the ISK is share × cost.
-                    # A zero share stays None, so a line no structure ISK
-                    # touched is field for field what it was.
-                    structure_fraction=snap.landed_structure_fraction or None,
-                    locked=snap.locked,
-                    approximate=snap.approximate,
-                )
-            )
-        elif snap.locked:
-            # v1.29: what was paid for this input in the buying cycle of
-            # the run it lags to (ESI-derived since revision 3), blended
-            # over the cycle's purchase basis. Every venue share is
-            # stated, so freight hauls the hub, structure and 'other'
-            # units each at its own leg and the Null Sec Market Share
-            # counts the structure units alone (contract review A12/A13:
-            # a delivered share is NOT the `landed` compressed marker and
-            # is not "the rest"; revision 4's 'other' share is neither).
-            lines.append(
-                CostLine(
-                    type_id=item["type_id"],
-                    name=info.name,
-                    kind="material",
-                    depth=depth,
-                    qty_per_hull=qty_per_hull,
-                    unit_cost=snap.price or 0.0,
-                    lag_runs=lag,
-                    clamped=clamped,
-                    missing_price=snap.missing_price,
-                    venue=snap.venue,
-                    hub_fraction=snap.hub_fraction,
-                    structure_fraction=snap.structure_fraction,
-                    delivered_fraction=snap.delivered_fraction,
-                    hub_fill_price=snap.hub_fill_price,
-                    structure_fill_price=snap.structure_fill_price,
-                    delivered_fill_price=snap.delivered_fill_price,
-                    other_fraction=snap.other_fraction,
-                    other_fill_price=snap.other_fill_price,
-                    locked=True,
-                )
-            )
-        else:
-            # v1.25 fill pricing: a buy split across venues carries its
-            # hub share so freight and the null-sec share split with it.
-            fraction = snap.hub_fraction
-            venue = snap.venue
-            split = fraction is not None and 0.0 < fraction < 1.0
-            if fraction is not None and not split:
-                venue = (
-                    store.BUY_VENUE_HUB if fraction >= 1.0
-                    else store.BUY_VENUE_STRUCTURE
-                )
-            lines.append(
-                CostLine(
-                    type_id=item["type_id"],
-                    name=info.name,
-                    kind="material",
-                    depth=depth,
-                    qty_per_hull=qty_per_hull,
-                    unit_cost=snap.price or 0.0,
-                    lag_runs=lag,
-                    clamped=clamped,
-                    missing_price=snap.price is None,
-                    # Pre-v1.10 rows carry no venue: they were hub buys.
-                    venue=(
-                        store.BUY_VENUE_SPLIT if split
-                        else (venue or store.BUY_VENUE_HUB)
-                    ),
-                    hub_fraction=fraction if split else None,
-                    hub_fill_price=snap.hub_fill_price if split else None,
-                    structure_fill_price=(
-                        snap.structure_fill_price if split else None
-                    ),
-                )
-            )
+        )
 
     # Review 2026-09-05: freight at the rates the run was planned at
     # (live rates for runs persisted before the columns existed).
@@ -3322,3 +3504,559 @@ def current_hull_cost(
         hulls_per_cycle=pipeline["output_qty_per_run"],
         lines=lines,
     )
+
+
+# --- special orders (schema 16, user rulings 2026-12-17) --------------------
+#
+# A special-order line is costed from its own stages — what each index run
+# started, drew or bought for it (index_run_item_order for the runs
+# planned, the forward ledger for the runs still ahead) — never from a
+# pipeline's attribution, so a pipeline's per-hull cost and Units do not
+# move when an order shares its hull or its inputs (hull_cost nets the
+# order's hulls out above). Each stage is priced in the run it happens in:
+#
+#   raw / buy      what the run paid — its purchase lines where recorded,
+#                  else the plan's price (the realized rule of hull_cost)
+#   hull / build   the install fee per unit the run's plan stamped
+#   stock / spare  units drawn out of stock: their VINTAGE cost, the lag
+#                  rule — the item's fee from the run before the draw, its
+#                  inputs from the run before that, and so on down
+#   own            nothing: the units were costed when they were built
+#
+# A stage in an executed run is an ACTUAL; in the open run it is PLANNED
+# (the plan's prices, the purchases recorded so far); in a run still ahead
+# it is an ESTIMATE at today's prices. So a line starts as an estimate
+# and turns actual run by run, as each is executed and its buys land.
+
+ORDER_ACTUAL = "actual"
+ORDER_PLANNED = "planned"
+ORDER_ESTIMATE = "estimate"
+
+
+@dataclass(frozen=True)
+class OrderPrices:
+    """Today's prices for the stages still ahead: raw buy prices, CCP
+    adjusted prices (the install-fee base) and each price's venue."""
+
+    prices: Mapping
+    adjusted: Mapping
+    venues: Mapping = field(default_factory=dict)
+    # fill(type_id, units) -> DirectFill | None: the cached order books
+    # walked for a quantity (None where the type has no book on record),
+    # and buy_totals {(run number, type_id): units} — what a plan of
+    # that run will buy of a type the open orders buy there and no plan
+    # carries yet: the orders' units on top of the row's own
+    # (order_estimate_totals). A purchase still ahead is priced at the
+    # fill of that quantity, as the plan will price it (review
+    # 2026-12-18: at the best quote whatever the quantity, a large order
+    # of a thin item read billions cheaper than any plan could buy it).
+    # With no `fill` the quote stands, as before.
+    fill: object = None
+    buy_totals: Mapping = field(default_factory=dict)
+
+
+def order_estimate_totals(conn) -> dict[tuple[int, int], int]:
+    """{(run number, type_id): units} a plan of that run will have to BUY
+    of each type the open orders buy there and no plan carries yet — the
+    quantity an estimate's price is walked at. One purchase of a type in
+    a run is ONE walk of the book, whoever it is for:
+
+    * the forward ledger's 'buy' and 'raw' stages of every line that has
+      no share in that run, together;
+    * in the OPEN run, on top of what its row already buys
+      (recommended_buy_qty — the pipelines' units and the lines the run
+      does carry). Second check 2026-12-19: a hull added since the last
+      ▶ Update stock was walked alone, from the top of a book the run's
+      own row had already bought past — 144M a unit on the page, 235M
+      once planned;
+    * in a run not planned yet, on top of one cycle of the pipelines'
+      own need of a RAW input (cycle_need_qty of the newest plan's row —
+      what they buy of it every cycle). Walked for the orders' units
+      alone, one thin input the pipelines also buy read 199M a unit
+      where the plans paid 244M and more, and a line shown at a profit
+      planned at a loss. An item the pipelines build is not added: an
+      order's cheap units of it come first in the book.
+
+    The pipelines' part is the newest plan's figure, not a forecast: a
+    cycle that buys more of an input than usual will still pay more."""
+    carried = {
+        (row["line_id"], row["run_number"]) for row in store.order_run_rows(conn)
+    }
+    totals: dict[tuple[int, int], int] = {}
+    for row in store.order_commitments(conn):
+        if row["role"] not in ("buy", "raw"):
+            continue
+        if (row["line_id"], row["run_number"]) in carried:
+            continue
+        key = (row["run_number"], row["type_id"])
+        totals[key] = totals.get(key, 0) + int(row["qty"])
+    newest = conn.execute(
+        "SELECT index_run_id, run_number, status FROM index_run "
+        "ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    if not totals or newest is None:
+        return totals
+    rows = {
+        row["type_id"]: row
+        for row in conn.execute(
+            "SELECT type_id, blueprint_id, recommended_buy_qty, order_ready_qty, "
+            "cycle_need_qty FROM index_run_item WHERE index_run_id = ?",
+            (newest["index_run_id"],),
+        )
+    }
+    open_number = newest["run_number"] if newest["status"] != "complete" else None
+    for run_number, type_id in list(totals):
+        row = rows.get(type_id)
+        if row is None:
+            continue
+        if run_number == open_number:
+            # (what the row buys and what the orders' build-ahead list
+            # brings on it: both take their rungs of the book)
+            totals[run_number, type_id] += int(row["recommended_buy_qty"] or 0) + int(
+                row["order_ready_qty"] or 0
+            )
+        elif row["blueprint_id"] is None:
+            totals[run_number, type_id] += int(row["cycle_need_qty"] or 0)
+    return totals
+
+
+@dataclass
+class OrderCostLine:
+    """One line of an order line's cost. `cost.qty_per_hull` is per
+    ORDERED unit; `run_number` is the run the stage happens in (None on
+    the blueprint lines); `status` is ORDER_ACTUAL / _PLANNED / _ESTIMATE."""
+
+    cost: CostLine
+    role: str
+    run_number: int | None
+    status: str
+
+    @property
+    def is_fee(self) -> bool:
+        """A job fee — an install, or an invention / copy job — rather
+        than something bought."""
+        return self.cost.kind == "install" or (
+            self.cost.kind == "invention" and not self.cost.type_id
+        )
+
+
+@dataclass
+class OrderLineCost:
+    """A special-order line's cost per ordered unit, broken out the way
+    the Special Orders tab shows it:
+
+    material   stock drawn (at its vintage), purchases (raws, and the
+               intermediates bought to make a tight date), inbound
+               freight, and the blueprint's materials — the datacores and
+               decryptor of an invented copy, or the bought copy's price
+    job        the install fee of every job in the chain, and the
+               invention and copy job fees
+    """
+
+    line_id: int
+    quantity: int
+    blueprint_mode: str
+    lines: list
+    # A bought-copy hull with no cost entered: the total EXCLUDES the
+    # blueprint (the tab says so).
+    bpc_missing: bool = False
+    # An invented hull whose invention choice does not resolve (a
+    # multi-source hull with no source picked): no blueprint cost either.
+    invention_unresolved: bool = False
+    # {type_id: units} of the open orders' estimated purchases that no
+    # order on the book covers — priced at the last order walked, so the
+    # estimate is a floor for them (the plan's 'N unsourced').
+    thin: dict = field(default_factory=dict)
+
+    def _sum(self, keep) -> float:
+        return sum(l.cost.cost_per_hull for l in self.lines if keep(l))
+
+    @property
+    def job(self) -> float:
+        return self._sum(lambda l: l.is_fee)
+
+    @property
+    def material(self) -> float:
+        return self._sum(lambda l: not l.is_fee)
+
+    @property
+    def blueprint(self) -> float:
+        """The blueprint's part of the total (inside material and job)."""
+        return self._sum(lambda l: l.cost.kind in ("bpc", "invention"))
+
+    @property
+    def total(self) -> float:
+        return self._sum(lambda l: True)
+
+    @property
+    def actual(self) -> float:
+        """The part of the total that is no longer an estimate."""
+        return self._sum(lambda l: l.status == ORDER_ACTUAL)
+
+    @property
+    def is_estimate(self) -> bool:
+        return any(l.status != ORDER_ACTUAL for l in self.lines)
+
+    @property
+    def missing_prices(self) -> int:
+        return sum(1 for l in self.lines if l.cost.missing_price)
+
+    @property
+    def excludes_blueprint(self) -> bool:
+        return self.bpc_missing or self.invention_unresolved
+
+
+def _current_unit_fee(ref, settings, class_settings, type_id: int, adjusted) -> float | None:
+    """The install fee per unit of a buildable at today's adjusted prices
+    (current_hull_cost's figure for one stage); None for a raw."""
+    bp = ref.blueprint_for_product(type_id)
+    if bp is None:
+        return None
+    setting = class_settings.get(
+        industry.classify_item(ref, type_id, bp.activity_id), industry.NPC_STATION
+    )
+    eiv = sum(
+        base_qty * (adjusted.get(material_id) or 0.0)
+        for material_id, base_qty in ref.materials(bp.blueprint_id, bp.activity_id)
+    )
+    return (
+        industry.job_install_cost(
+            eiv, setting,
+            industry.build_multiplier(ref, setting, bp.activity_id, "cost"),
+            scc_surcharge=settings.industry_scc_surcharge,
+        )
+        / bp.portion_size
+    )
+
+
+def order_line_cost(conn, ref, settings, line, today: OrderPrices) -> OrderLineCost:
+    """The cost of one special-order line per ordered unit (see the
+    section comment for the pricing rule of each stage). `line` is a
+    special_order_line row; `today` prices the stages still ahead."""
+    from . import engine  # engine imports costing; resolved at call time
+
+    line_id = line["line_id"]
+    quantity = max(1, int(line["quantity"]))
+    class_settings = store.get_class_settings(conn)
+    me_te = store.me_te_resolver(conn)
+    blacklist = engine._order_blacklist(conn, ref)
+
+    # The timeline the lag walks: executed runs, then the open one.
+    timeline = [
+        (row["run_number"], row["index_run_id"], True)
+        for row in completed_sequence(conn)
+    ]
+    newest = conn.execute(
+        "SELECT index_run_id, run_number, status FROM index_run "
+        "ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    if newest is not None and newest["status"] != "complete":
+        timeline.append((newest["run_number"], newest["index_run_id"], False))
+    position = {number: i for i, (number, _id, _done) in enumerate(timeline)}
+    snapshots: dict[int, dict] = {}
+    fees: dict[int, float | None] = {}
+
+    def snapshot(pos: int) -> dict:
+        if pos not in snapshots:
+            run_id = timeline[pos][1]
+            snapshots[pos] = _run_snapshot(
+                conn, run_id, ref=ref, rates=_run_freight_rates(conn, run_id),
+                settings=settings,
+            )
+        return snapshots[pos]
+
+    def today_row(type_id: int) -> _SnapshotRow:
+        if type_id not in fees:
+            fees[type_id] = _current_unit_fee(
+                ref, settings, class_settings, type_id, today.adjusted
+            )
+        return _SnapshotRow(
+            price=today.prices.get(type_id),
+            fee=fees[type_id],
+            venue=today.venues.get(type_id),
+            effective=None,
+            hub_fraction=None,
+        )
+
+    def priced(type_id: int, pos: int | None, lag: int = 0, built: bool = False):
+        """(snapshot row, lag walked, clamped) for an item `lag` runs
+        before the run at `pos` — from the deepest snapshot the history
+        allows, walking forward where the item is not on a run's rows
+        (hull_cost's walk). pos None: a run still ahead, today's prices.
+        `built`: the stage is costed as built there — a row with no
+        install fee takes the nearest later run's (_fee_filled, as
+        hull_cost's walk does)."""
+        if pos is None:
+            return today_row(type_id), 0, False
+        want = pos - lag
+        for q in range(max(0, want), pos + 1):
+            found = snapshot(q).get(type_id)
+            if found is not None:
+                if built:
+                    found = _fee_filled(
+                        found,
+                        (snapshot(r).get(type_id) for r in range(q + 1, pos + 1)),
+                    )
+                return found, pos - q, want < 0 or q != max(0, want)
+        return today_row(type_id), 0, True
+
+    thin: dict[int, int] = {}
+
+    def estimate_row(type_id: int, run_number: int) -> _SnapshotRow:
+        """A purchase no plan carries yet, priced as the plan will price
+        it: the book walked for everything the open orders buy of the
+        type in that run (today.buy_totals), blended as the sourcing pass
+        blends a row's fill. The quote, where there is no book."""
+        base = today_row(type_id)
+        units = today.buy_totals.get((run_number, type_id), 0) if today.fill else 0
+        fill = today.fill(type_id, units) if units > 0 else None
+        if fill is None or fill.raw_average is None:
+            return base
+        hub_qty, hub_cost = fill.hub_units, fill.hub_cost
+        structure_qty, structure_cost = fill.structure_units, fill.structure_cost
+        unfilled = fill.unfilled
+        if unfilled and fill.remainder_venue is not None:
+            # A Jita ladder cut at the pull cap: the real book goes on,
+            # and the remainder rides it at the last price walked.
+            extra = unfilled * (fill.marginal_price or 0.0)
+            if fill.remainder_venue == store.BUY_VENUE_STRUCTURE:
+                structure_qty += unfilled
+                structure_cost += extra
+            else:
+                hub_qty += unfilled
+                hub_cost += extra
+            unfilled = 0
+        if unfilled:
+            thin[type_id] = max(thin.get(type_id, 0), unfilled)
+        direct = hub_qty + structure_qty
+        if hub_qty and structure_qty:
+            venue = store.BUY_VENUE_SPLIT
+        elif structure_qty:
+            venue = store.BUY_VENUE_STRUCTURE
+        elif hub_qty:
+            venue = store.BUY_VENUE_HUB
+        else:
+            venue = base.venue
+        return _SnapshotRow(
+            price=fill.raw_average,
+            fee=base.fee,
+            venue=venue,
+            effective=None,
+            hub_fraction=hub_qty / direct if direct else None,
+            hub_fill_price=hub_cost / hub_qty if hub_qty else None,
+            structure_fill_price=(
+                structure_cost / structure_qty if structure_qty else None
+            ),
+        )
+
+    lines: list[OrderCostLine] = []
+    # An executed run that started fewer hulls than it owed the line
+    # (engine.order_hull_runs): only that share of its hull stage — the
+    # hull's fee and what the hull job drew or bought — is this line's
+    # cost there; the hulls that slipped are costed in the run they
+    # start in, where their stages are recorded again.
+    hull_share = {
+        entry["run_number"]: (entry["started"] / entry["due"] if entry["due"] else 0.0)
+        for entry in engine.order_hull_runs(conn)
+        if entry["line_id"] == line_id
+    }
+
+    def vintage(out: list, type_id: int, per_unit: float, pos, lag: int,
+                depth: int, visiting: frozenset) -> None:
+        """The lag-rule cost of `per_unit` units of an item drawn out of
+        stock: its own fee `lag` runs back, its inputs one run further."""
+        bp = ref.blueprint_for_product(type_id)
+        buildable = (
+            bp is not None
+            and type_id not in visiting
+            and not (blacklist is not None and blacklist(type_id))
+        )
+        snap, walked, clamped = priced(type_id, pos, lag, buildable)
+        out.append(
+            _snapshot_line(ref, type_id, buildable, depth, per_unit, snap, walked, clamped)
+        )
+        if not buildable:
+            return
+        setting = class_settings.get(
+            industry.classify_item(ref, type_id, bp.activity_id),
+            industry.NPC_STATION,
+        )
+        me, _te = me_te(bp.blueprint_id, bp.activity_id)
+        mat_mult = industry.build_multiplier(
+            ref, setting, bp.activity_id, "material",
+            group_id=ref.type_info(type_id).group_id,
+        )
+        for material_id, base_qty in ref.materials(bp.blueprint_id, bp.activity_id):
+            vintage(
+                out, material_id,
+                per_unit * industry.unit_quantity(base_qty, me, mat_mult, bp.portion_size),
+                pos, lag + 1, depth + 1, visiting | {type_id},
+            )
+
+    def add_run(run_number: int, stages, carried: bool) -> None:
+        pos = position.get(run_number)
+        if pos is None or not carried:
+            # A stage no plan carries: its run is still ahead — or is the
+            # open run, before it has taken the line in — or, until the
+            # ledger is next worked out, a run that was executed without
+            # ever carrying it (review 2026-12-18: those read as ACTUAL
+            # at the executed run's prices, for stages that never ran).
+            status = ORDER_ESTIMATE
+        else:
+            status = ORDER_ACTUAL if timeline[pos][2] else ORDER_PLANNED
+        group: list[tuple[CostLine, str]] = []
+        for stage in stages:
+            role = stage["role"]
+            per_unit = float(stage["cost_qty"]) / quantity
+            type_id, depth = stage["type_id"], int(stage["depth"] or 0)
+            if depth <= 1 and stage["need_run"] == run_number:
+                per_unit *= hull_share.get(run_number, 1.0)
+            # 'own' was costed where it was built; 'held' is the record
+            # of a claim — the stock is costed in the run that uses it.
+            if per_unit <= 0 or role in ("own", "held"):
+                continue
+            if role in ("stock", "spare"):
+                drawn: list[CostLine] = []
+                vintage(drawn, type_id, per_unit, pos, 1, depth, frozenset())
+                group.extend((cost, role) for cost in drawn)
+                continue
+            if not carried and role in ("buy", "raw"):
+                # Not bought yet, by any plan: the book walked for the
+                # quantity the open orders buy.
+                snap, clamped = estimate_row(type_id, run_number), False
+            else:
+                snap, _walked, clamped = priced(type_id, pos)
+            group.append(
+                (
+                    _snapshot_line(
+                        ref, type_id, role in ("hull", "build"), depth,
+                        per_unit, snap, 0, clamped,
+                    ),
+                    role,
+                )
+            )
+        # Inbound freight at the rates the run was planned at (today's
+        # for a run still ahead) — one line per venue, as on a hull.
+        rates = _run_freight_rates(conn, timeline[pos][1]) if pos is not None else None
+        for cost in _freight_in_lines(
+            settings, ref, [cost for cost, _role in group], rates=rates
+        ):
+            group.append((cost, "freight"))
+        lines.extend(
+            OrderCostLine(cost, role, run_number, status) for cost, role in group
+        )
+
+    # The runs already planned for the line, then the runs still ahead.
+    by_run: dict[int, list] = {}
+    for row in store.order_run_rows(conn, line_id=line_id):
+        if row["run_number"] in position:
+            by_run.setdefault(row["run_number"], []).append(row)
+    ahead: dict[int, list] = {}
+    for row in store.order_commitments(conn, line_id):
+        if row["run_number"] not in by_run:
+            ahead.setdefault(row["run_number"], []).append(row)
+    for run_number in sorted(by_run):
+        add_run(run_number, by_run[run_number], True)
+    for run_number in sorted(ahead):
+        add_run(run_number, ahead[run_number], False)
+    # A purchase the OPEN run carries is a floor as well where the row's
+    # own fill left units no order on the book covers (unfilled_qty —
+    # the plan priced them at the last order walked): the sign must not
+    # vanish the moment the plan confirms the shortfall (second check
+    # 2026-12-19).
+    if newest is not None and newest["status"] != "complete":
+        mine = {
+            row["type_id"]
+            for row in by_run.get(newest["run_number"], ())
+            if row["role"] in ("buy", "raw")
+        }
+        if mine:
+            for row in conn.execute(
+                "SELECT type_id, unfilled_qty FROM index_run_item "
+                "WHERE index_run_id = ? AND COALESCE(unfilled_qty, 0) > 0",
+                (newest["index_run_id"],),
+            ):
+                if row["type_id"] in mine:
+                    thin[row["type_id"]] = max(
+                        thin.get(row["type_id"], 0), int(row["unfilled_qty"])
+                    )
+
+    # --- the blueprint -------------------------------------------------
+    mode = engine.order_blueprint_mode(ref, line)
+    out = OrderLineCost(
+        line_id=line_id, quantity=quantity, blueprint_mode=mode, lines=lines,
+        thin=thin,
+    )
+    hull_bp = ref.blueprint_for_product(line["type_id"])
+    portion = hull_bp.portion_size if hull_bp else 1
+    hull_runs = {
+        row["run_number"] for rows in by_run.values() for row in rows
+        if row["role"] == "hull"
+    }
+    hull_done = bool(hull_runs) and all(
+        timeline[position[number]][2] for number in hull_runs
+    )
+    # Every blueprint figure is the line's own (user ruling 2026-12-18):
+    # a pipeline that makes the same hull has no say in the order's cost.
+    choice = engine.order_invention_choice(conn, ref, line)
+    if choice is not None:
+        # An invented copy: the expected invention cost per licensed run
+        # (success chance and runs per copy inside it), at the vintage
+        # the hull's run was planned at once there is one.
+        vintage_json = line["invention_vintage"]
+        if vintage_json:
+            v = json.loads(vintage_json)
+            invention_lines = _invention_cost_lines(
+                ref, v["probability"], v["runs_per_copy"], portion,
+                [tuple(d) for d in v["datacores"]], v["decryptor_type_id"],
+                v["decryptor_unit_price"], v["invention_fee_per_attempt"],
+                v["copy_fee_per_attempt"],
+            )
+            status = ORDER_ACTUAL if hull_done else ORDER_PLANNED
+        else:
+            source, decryptor = choice
+            cost = invention_cost(
+                ref, settings, class_settings, source, decryptor,
+                price_of=lambda t: landed_price(
+                    ref, settings, today.prices.get(t), today.venues.get(t), t
+                ),
+                adjusted_of=today.adjusted.get,
+            )
+            invention_lines = _invention_cost_lines(
+                ref, cost.probability, cost.runs_per_copy, portion,
+                cost.datacores, cost.decryptor.type_id if cost.decryptor else None,
+                cost.decryptor_price, cost.invention_fee, cost.copy_fee,
+            )
+            status = ORDER_ESTIMATE
+        lines.extend(
+            OrderCostLine(cost_line, "blueprint", None, status)
+            for cost_line in invention_lines
+        )
+    elif mode == "invented":
+        out.invention_unresolved = True
+    elif mode == "bpc":
+        if line["bpc_cost_isk"] is None:
+            out.bpc_missing = True
+        else:
+            # A bought copy (user ruling 2026-12-17: set up like a
+            # Pipelines row): the all-in cost of ONE copy over the runs
+            # licensed on it — 1 where none was entered, the usual
+            # faction copy, and what a job on it is capped at
+            # (engine.order_bpc_runs).
+            per_run = float(line["bpc_cost_isk"]) / max(1, int(line["runs_per_bpc"] or 1))
+            lines.append(
+                OrderCostLine(
+                    CostLine(
+                        type_id=line["type_id"],
+                        name="Blueprint copy",
+                        kind="bpc",
+                        depth=0,
+                        qty_per_hull=1.0 / portion,
+                        unit_cost=per_run,
+                        lag_runs=0,
+                        clamped=False,
+                    ),
+                    "blueprint", None, ORDER_ACTUAL,
+                )
+            )
+    return out

@@ -138,6 +138,16 @@ class Bite:
     listed: int  # listed units attributed to those live holds
     unrefined_type_id: int
     composite_qty: int
+    # Of `remaining`, the for-sale formulas of the cycle being planned
+    # that are STILL IN FLIGHT: the live holds of a run not executed yet,
+    # less what ESI shows delivered of them (in flight, so none of it is
+    # listed). The special orders' schedule tells this cycle's hidden
+    # credit from a pile's by it (engine._order_plan) — an older run's
+    # pile, or the open run's own once its formula is delivered: a
+    # delivered job is no job of the cycle any more (sixth check
+    # 2026-12-20: counted whole, a for-sale formula delivered before Mark
+    # executed took its hide off the chain formulas still in flight).
+    open_in_flight: int = 0
 
     @property
     def hide(self) -> int:
@@ -445,6 +455,11 @@ def bites(conn: sqlite3.Connection, ref, settings) -> dict[int, Bite]:
             listed=listed_live,
             unrefined_type_id=sample.unrefined_type_id,
             composite_qty=sample.composite_qty,
+            open_in_flight=sum(
+                min(h.remaining, max(0, h.for_sale_qty - h.delivered_qty))
+                for h in hs
+                if h.live and h.run_status != buying.RUN_EXECUTED
+            ),
         )
     return out
 

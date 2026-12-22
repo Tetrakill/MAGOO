@@ -919,7 +919,8 @@ def refresh_state(conn, ref) -> dict:
       next re-plan would plan the whole wave again (contract amendment
       4). A delivered job records its start ONLY: its output is on hand,
       so it never credits in_progress, the active-job counts or
-      job_ends. Delivered jobs of older cycles arrive too (the cut
+      job_ends — and its entry is [start_date, units, 1], the 1 marking
+      it delivered (2026-12-19, for the special orders' schedule). Delivered jobs of older cycles arrive too (the cut
       excludes them), so the job payloads and this map grow with up to
       90 days of history. cancelled / reverted jobs record nothing.
       Old format: revision 6 stored {type_id: latest start_date text};
@@ -1071,8 +1072,14 @@ def refresh_state(conn, ref) -> dict:
                     # One entry per job, the same units as the in_progress
                     # credit (a delivered job's units are on hand instead).
                     # ESI's ISO text kept verbatim; the engine parses it.
+                    # A DELIVERED job's entry carries a third element
+                    # (1): its output is in the hangar. The wave rule
+                    # counts it all the same; the special orders'
+                    # schedule, which sets this cycle's jobs IN FLIGHT
+                    # aside, does not (engine._jobs_this_cycle).
                     job_starts.setdefault(product_id, []).append(
-                        [str(started), units]
+                        [str(started), units, 1] if delivered
+                        else [str(started), units]
                     )
                 # The durable record takes every status: the row's status
                 # is what decides whether it counts (store.installed_units).

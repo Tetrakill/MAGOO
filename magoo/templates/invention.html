@@ -25,7 +25,7 @@
 <div class="totals">
   <div class="stat">
     <span class="label">Invention jobs</span>
-    <span class="value" title="invention jobs to install — each on a T1 copy at its max runs, one attempt per run (relic attempts counted singly)">{{ jobs_total }}<span class="sub">{{ attempts_total }} attempts · {{ data.sections|length }} pipelines</span></span>
+    <span class="value" title="invention jobs to install — each on a T1 copy at its max runs, one attempt per run (relic attempts counted singly)">{{ jobs_total }}<span class="sub">{{ attempts_total }} attempts · {{ data.sections|selectattr('pipeline_id', 'gt', 0)|list|length }} pipelines{% if data.orders %} · {{ data.orders|length }} order line{{ 's' if data.orders|length != 1 }}{% endif %}</span></span>
   </div>
   <div class="stat">
     <span class="label">Copies to invent</span>
@@ -52,6 +52,39 @@
   </div>
   {% endif %}
 </div>
+
+{# Special orders (user rulings 2026-12-17): an invented order line's
+   copies are demand here and nowhere else — the run planner assumes the
+   copy is on hand when the hull job starts and never waits on invention.
+   The lines below already sit inside the targets, attempts, copy jobs
+   and buy list of this page. #}
+{% if data.orders %}
+<details class="section" open data-key="orders">
+<summary><h2>Special orders <span class="muted">— {{ data.orders|length }} demand
+  line{{ 's' if data.orders|length != 1 }}, {{ data.orders|sum(attribute='copies') }}
+  cop{{ 'ies' if data.orders|sum(attribute='copies') != 1 else 'y' }} on top of the stockpile targets</span></h2></summary>
+<div class="tablewrap">
+<table class="sortable">
+  <thead><tr><th>Order</th><th>Blueprint</th>
+      <th class="num" title="licensed runs the hulls still to start need">Runs needed</th>
+      <th class="num" title="runs needed ÷ runs per invented copy, rounded up — exact, no buffer">Copies</th>
+      <th class="num" title="the index run the order's hull job starts in: the copies must be on hand by then">Needed by index</th>
+      <th class="flags"></th></tr></thead>
+  {% for o in data.orders %}
+  <tr data-order-line="{{ o.line_id }}">
+    <td><span class="badge accent" title="special order “{{ o.order_name }}”">order: {{ o.order_tag }}</span></td>
+    <td title="{{ o.runs_per_copy }}-run copies — the order line's own invention choice{% if o.pipeline_id %} (the {{ o.product_name }} pipeline invents the same way: they share its copies){% endif %}">{{ o.blueprint_name }}</td>
+    <td class="num">{{ o.runs|qty }}</td>
+    <td class="num">{{ o.copies|qty }}</td>
+    <td class="num {{ 'warn' if o.too_close }}">{{ o.needed_by }}</td>
+    <td class="flags">{% if o.covered %}<span class="badge good" title="copies on hand already cover this line">covered</span>{% endif %}
+        {% if o.too_close %}<span class="badge bad" title="the hull job is due in index {{ o.needed_by }} — the run being planned (index {{ data.run_number }}) — and the copies on hand do not cover it: too close to invent in time. Lab time and lab slots are not modelled, so this is the whole test">too close</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+</details>
+{% endif %}
 
 <details class="section" open data-key="buy">
 <summary><h2>Buy <span class="muted">— {{ data.buys|selectattr('to_buy')|list|length }}
@@ -153,12 +186,12 @@ stock or in-flight jobs.</p>{% endif %}
     <td class="num" data-sort="{{ s.jobs }}" title="{{ s.attempts|qty }} attempts = ceil(copies to invent ÷ chance), in {{ s.jobs|qty }} job{{ 's' if s.jobs != 1 }} of up to {{ s.max_runs }} runs — the T1 copy's max, one attempt per run"><b>{{ s.jobs|qty }}</b><span class="muted"> × {{ s.max_runs }}</span></td>
     {% endif %}
     <td class="num" data-sort="{{ s.probability }}">{{ "%.1f"|format(s.probability * 100) }}%</td>
-    <td class="num" title="{{ s.cycle_copies|qty }} cop{{ 'y' if s.cycle_copies == 1 else 'ies' }} per cycle × {{ t2_pct }}%">{{ s.target|qty }}</td>
+    <td class="num" title="{{ s.cycle_copies|qty }} cop{{ 'y' if s.cycle_copies == 1 else 'ies' }} per cycle × {{ t2_pct }}%{% if s.order_copies %} + {{ s.order_copies|qty }} for special orders (exact){% endif %}">{{ s.target|qty }}</td>
     <td class="num" title="BPCs of this blueprint in tracked hangars (each counted as one {{ s.runs_per_copy }}-run copy)">{{ s.from_stock|qty }}</td>
     <td class="num" title="{{ s.flight_attempts_seen|qty }} invention attempt{{ 's' if s.flight_attempts_seen != 1 }} in flight × {{ "%.1f"|format(s.probability * 100) }}% chance">{{ s.from_flight|qty }}</td>
     <td class="num" title="target − on hand − in flight">{{ s.to_invent|qty }}</td>
     <td class="num" title="{{ s.cost_per_run|isk }} ISK per licensed run — (datacores{{ ' + relic' if s.is_relic }} + decryptor + fees) ÷ (chance × runs per copy)">{{ s.cost_per_run|isk_short }}</td>
-    <td class="flags">{% if s.covered %}<span class="badge good" title="stock and in-flight jobs already cover the target — no attempts needed">covered</span>{% endif %}
+    <td class="flags">{% for o in s.orders %}<span class="badge accent" title="{{ o.copies|qty }} of this target are special order “{{ o.order_name }}”’s — {{ o.runs|qty }} run{{ 's' if o.runs != 1 }}, needed by index {{ o.needed_by }}">order: {{ o.order_tag }}</span>{% endfor %}{% if s.covered %}<span class="badge good" title="stock and in-flight jobs already cover the target — no attempts needed">covered</span>{% endif %}
         {% if s.is_relic %}<span class="badge" title="relics are consumed one per attempt — no copy job; they are in the buy list, net of loot on hand">relic</span>{% endif %}
         {% if s.unpriced %}<span class="badge warn" title="{{ s.unpriced }} input price(s) missing — counted as 0; refresh prices">unpriced</span>{% endif %}</td>
   </tr>

@@ -1,0 +1,586 @@
+{% extends "base.html" %}
+{% block title %}Special Orders{% endblock %}
+
+{# Special orders (schema 16, user rulings 2026-12-17): one-off ship orders
+   built beside the pipelines. This page issues no buy or build instruction
+   of its own — what an order needs in a run is on that run's Industry Jobs
+   and Buy lists, tagged with the order's nickname (its name where it
+   has none). Everything here is read
+   from stored state: the forward ledger and each line's schedule are
+   written by an order save, Recalculate and every plan. #}
+
+{% macro money(value) -%}
+  {% if value is none %}—{% else %}<span title="{{ value|isk }} ISK">{{ value|isk_short }}</span>{% endif %}
+{%- endmacro %}
+
+{% block content %}
+<div class="pagehead">
+  <h1>Special Orders</h1>
+  <span class="cap">One-off ship orders, built in as few index runs as the
+    chain allows and ahead of the standard lines: an order's jobs take
+    their slots first, and standard work fills what is left. Nothing is
+    bought or built from this page — each run's Industry Jobs and Buy
+    lists carry what an order needs in it, tagged with the order's nickname.</span>
+  {% if ready %}
+  <div class="actions">
+    <form method="post" action="{{ url_for('special_orders_recalculate') }}">
+      <button title="work the schedule out again from the last ESI update and {% if schedule_prices %}the prices index {{ schedule_prices.run_number }} was decided at ({{ schedule_prices.priced_at[:16] }} UTC — Re-Plan @ Today's $$$ on the run page re-decides at today's){% else %}today's cached prices{% endif %} — no network, and no run is re-planned">↻ Recalculate</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+{% if not ready %}
+<div class="panel">
+  <p class="muted" style="margin:0">Download the game data first — the
+  <a href="{{ url_for('dashboard') }}">Dashboard</a> checklist has the
+  button. Orders are matched against the blueprint data it brings.</p>
+</div>
+{% else %}
+
+{% if orders %}
+<div class="totals">
+  <div class="stat">
+    <span class="label">Open orders</span>
+    <span class="value">{{ open_count }}<span class="sub">{{ hulls_owed|qty }} hull{{ 's' if hulls_owed != 1 }} still to start</span></span>
+  </div>
+  <div class="stat">
+    <span class="label">Planning index</span>
+    <span class="value" title="{% if open_run %}index run {{ run_number }} is open — the run a hull due now starts in{% else %}no run is open: the next ▶ Plan index run opens index {{ run_number }}{% endif %}">{{ run_number }}<span class="sub">{{ 'open' if open_run else 'next to plan' }}</span></span>
+  </div>
+  <div class="stat">
+    <span class="label">Cost</span>
+    <span class="value" title="{{ open_cost|isk }} ISK — every open order, actuals where its runs are executed and estimates at today's prices for the rest">{{ open_cost|isk_short }}</span>
+  </div>
+  <div class="stat">
+    <span class="label">Profit</span>
+    <span class="value {{ 'good' if open_profit > 0 else ('bad' if open_profit < 0) }}" title="{{ open_profit|isk }} ISK — sale price less cost over every open line with a sale price; no market fees are taken off an order's sale">{{ open_profit|isk_short }}</span>
+  </div>
+  <div class="stat">
+    <span class="label">Margin</span>
+    <span class="value {{ 'good' if open_margin_pct is not none and open_margin_pct > 0 else ('bad' if open_margin_pct is not none and open_margin_pct < 0) }}" title="profit ÷ cost over every open line with a sale price">{% if open_margin_pct is not none %}{{ "%.1f"|format(open_margin_pct) }}%{% else %}—{% endif %}</span>
+  </div>
+  {% if prebuild and orders and open_count %}
+  <div class="stat">
+    <span class="label">To have ready by index {{ prebuild.need_runs[0] }}</span>
+    <span class="value warn" title="items the open orders need on hand that the index runs cannot make in time — to buy, or to build ahead outside the index cycle"><a href="#prebuild" style="color:inherit;text-decoration:none">{{ prebuild.short|length }}</a><span class="sub">item{{ 's' if prebuild.short|length != 1 }} — see below</span></span>
+  </div>
+  {% endif %}
+  {% if open_warnings %}
+  <div class="stat">
+    <span class="label">&nbsp;</span>
+    <span class="tags"><span class="badge warn" title="see the lines below">{{ open_warnings }} warning{{ 's' if open_warnings != 1 }}</span></span>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if outdated %}
+<div class="panel">
+  <p style="margin:0"><span class="badge warn">schedule out of date</span>
+  The schedule, the costs and the "To have ready" list below are as they were
+  last worked out{% if scheduled_at %} ({{ scheduled_at }} UTC){% endif %}:
+  {{ outdated|join('; ') }}. {% if outdated_needs_update %}<b>⟳ Update from ESI</b>
+  (dashboard) reads the hangar as the sitting left it and <b>↻ Recalculate</b>
+  then works them out again{% else %}<b>↻ Recalculate</b> works them out again from
+  the stock and prices on record{% endif %} — no run is re-planned.</p>
+</div>
+{% endif %}
+{% if stale %}
+<div class="panel">
+  <p style="margin:0"><span class="badge warn">not on the run yet</span>
+  Index run {{ open_run.run_number }} was planned before the orders below
+  changed: its
+  <a href="{{ url_for('run_detail', index_run_id=open_run.index_run_id) }}">Industry Jobs</a>
+  and
+  <a href="{{ url_for('run_detail', index_run_id=open_run.index_run_id, view='buy') }}">Buy</a>
+  lists {% if stale_removed %}still carry an order or a hull that has been
+  removed since — its jobs and purchases are on them until the run is
+  updated{% else %}do not carry the schedule below{% endif %}.
+  <b>▶ Update stock</b> on the run page takes the change in
+  (saving an order never re-plans a run).</p>
+</div>
+{% endif %}
+
+<div class="panel">
+  <form method="post" action="{{ url_for('special_order_create') }}" class="orderform">
+    <p class="muted" style="margin-top:0">Open the order first, then add its
+    hulls to it. The target index is the index run the order's hull jobs
+    go in — the ships come out during that cycle, which is when you
+    deliver.</p>
+    <label>Order name
+      <input name="name" required maxlength="80" placeholder="what the order is"></label>
+    <label title="a short tag for this order's work on the Industry Jobs, Buy and Stockpile lists — blank uses the order name">Nickname
+      <input name="nickname" maxlength="24" placeholder="short tag"></label>
+    <label title="the index run the order's hull jobs go in — every hull of the order shares it">Target index
+      <input name="target" type="number" min="{{ run_number }}" required placeholder="{{ run_number }} or later"></label>
+    <button class="primary">Add order</button>
+  </form>
+</div>
+
+{% for o in orders %}
+{% set order = o.order %}
+<details class="section" id="order-{{ order.order_id }}" data-key="order-{{ order.order_id }}"
+  {% if order.status == 'open' %}open{% else %}data-default="closed"{% endif %}>
+<summary><h2>{{ order.name }}
+  {% if order.nickname %}<span class="badge accent" title="this order's tag on the Industry Jobs, Buy and Stockpile lists">order: {{ order.nickname }}</span>{% endif %}
+  <span class="badge {{ 'accent' if order.status == 'open' else ('good' if order.status == 'delivered') }}">{{ order.status }}</span>
+  <span class="muted">— {% if order.target_run_number %}target index <b>{{ order.target_run_number }}</b>, {% endif %}{{ o.lines|length }} hull line{{ 's' if o.lines|length != 1 }}{% if o.lines %},
+    {# User ruling 2026-12-20 (question I): a cancelled order has no sale —
+       it shows what was spent on it, and no profit or margin (it read
+       44.0B cost and a 453% margin once the open run had dropped it). #}
+    {% set no_record = order.status == 'cancelled' and not o.has_record %}
+    {% if no_record %}<span id="spent-{{ order.order_id }}" title="no executed run recorded anything for this order: it was cancelled before a run that listed it was executed, or the run's last ▶ Update stock dropped it before Mark executed — what had gone in for it by then is on the pipelines' books or plain hangar stock, and not on record here (nor are blueprint copies you bought for it). What the open run still lists for it is dropped at that run's next ▶ Update stock">nothing on record</span>{% elif order.status == 'cancelled' %}spent <span id="spent-{{ order.order_id }}" title="what the executed runs recorded for this order before it was cancelled (with what the open run still lists for it, until that run's next ▶ Update stock drops it). There is no sale, so no gain is shown. A hull runs had already started for it counts as the pipeline's on the Profit tab and the Index Runs list where a pipeline has that hull on its books for the run that started it; any other stays plain hangar stock. Mark an order delivered instead to keep its hulls on its own books">{{ money(o.cost) }}</span>{% else %}cost {{ money(o.cost) }}{% if o.unpriced != o.lines|length %}, profit
+    <span class="{{ 'good' if o.profit > 0 else ('bad' if o.profit < 0) }}">{{ money(o.profit) }}</span>{% if o.margin_pct is not none %},
+    margin <span class="{{ 'good' if o.margin_pct > 0 else ('bad' if o.margin_pct < 0) }}" title="profit ÷ cost over the order's lines that have a sale price">{{ "%.1f"|format(o.margin_pct) }}%</span>{% endif %}{% endif %}{% endif %}{% if o.estimate and not no_record %}
+    <span class="badge" title="part of this cost is still an estimate at today's prices — it turns actual as each index run is executed and its purchases are recorded">estimate</span>{% endif %}{% if o.excludes_blueprint and not no_record %}
+    <span class="badge warn" title="a line has no blueprint cost: the {{ 'figure' if order.status == 'cancelled' else 'profit' }} excludes it">excl. BPC</span>{% endif %}{% endif %}</span>
+  {# Second check 2026-12-20: an order's started hulls are set aside for
+     it until it is marked delivered. Handed over and not marked, they
+     go on being reserved — and nothing said so. Fifth check: the
+     badge itself says what is sure — two open orders of one hull
+     cannot be told apart in the hangar. Sixth check: every count is a
+     floor ("at least"), never worded as the most that can have left. #}
+  {% if order.status == 'open' and o.ships_gone %}
+  <span class="badge {{ 'bad' if o.ships_gone_sure else 'warn' }}" id="ships-gone-{{ order.order_id }}" title="the plan sets aside the hulls started for an open order until it is marked delivered. Of the hulls out of their jobs, the last ESI update shows the hangar short of {% for name, units, sure, others in o.ships_gone %}{{ units|qty }} {{ name }}{% if others %} ({% if sure %}at least {{ sure|qty }} of them this order's; the rest {% endif %}this order's or {{ others|join(' / ') }}'s — the hulls are the same item, ESI cannot say whose){% endif %}{{ ', ' if not loop.last }}{% endfor %} — at least: other hulls of the type standing in the hangar (a pipeline's own, another line's) hide missing ones. If an order was handed over, mark THAT order delivered: until then no job may draw that many of the type, another order's line that needs them waits, and the plan makes them again">{% if o.ships_gone_sure and o.ships_gone_sure == o.ships_finished %}{{ o.ships_gone_sure|qty }} hull{{ 's' if o.ships_gone_sure != 1 }} not in the hangar — delivered?{% elif o.ships_gone_sure %}at least {{ o.ships_gone_sure|qty }} hull{{ 's' if o.ships_gone_sure != 1 }} not in the hangar — delivered?{% else %}at least {{ o.ships_gone_units|qty }} hull{{ 's' if o.ships_gone_units != 1 }} missing from the hangar — {% if o.ships_gone_others %}this order’s or {{ o.ships_gone_others|join(' / ') }}’s?{% else %}delivered?{% endif %}{% endif %}</span>
+  {% endif %}</h2></summary>
+
+{% if order.note %}<p class="muted" style="margin:.2rem 0 .6rem">{{ order.note }}</p>{% endif %}
+
+{% if o.lines %}
+<div class="tablewrap orderswrap">
+<table class="orders">
+  <thead><tr><th>Hull</th><th class="num">Qty</th>
+      <th class="num" title="runs on the hull's blueprint copy: caps the runs one job may hold. Blank = uncapped for an original, 1 for a bought copy">Runs / BPC</th>
+      <th class="num">ME</th><th class="num">TE</th>
+      <th>Invention</th>
+      <th class="num" title="all-in ISK to obtain ONE blueprint copy, spread over its runs — as on the Pipelines page">BPC cost (ISK)</th>
+      <th class="num" title="per hull — blank uses the market sell price; no market fees are taken off">Sale / unit</th>
+      <th class="num" title="the earliest index this hull's job could start in with nothing bought to make the date — stock on hand applied. Later than the order's target index means the date forces intermediates: they are on the To have ready list, to buy or to build ahead">Earliest</th>
+      <th class="cat">Status</th>
+      <th class="num">Cost / unit</th>
+      <th class="num" title="sale price less cost over the line's quantity — and under it the margin: profit ÷ cost">Line profit<span class="sub">margin</span></th>
+      <th class="actions"></th></tr></thead>
+  {% for v in o.lines %}
+  {% set line = v.line %}
+  {% set fid = 'line-' ~ line.line_id %}
+  {% set off = 'disabled' if not v.is_open else '' %}
+  <tr{% if v.profit is not none and v.profit < 0 and order.status != 'cancelled' %} class="neg"{% endif %}>
+    <td class="hull">{{ v.name }}{% if v.started %}<span class="muted" title="hull jobs counted as started in executed runs — ESI's job record where it covers the run, the plan's figure where it does not; installs count to an order before the pipeline that shares the hull{% if order.status == 'cancelled' %}{% if v.pipeline_hull == 'all' %}. The order is cancelled: on the Profit tab and the Index Runs list {{ 'this hull counts' if v.started == 1 else 'these hulls count' }} as the pipeline's{% elif v.pipeline_hull == 'some' %}. The order is cancelled: on the Profit tab and the Index Runs list {{ v.books_taken|qty }} of these hulls count{{ 's' if v.books_taken == 1 }} as the pipeline's — the rest are of runs no pipeline has this hull on its books for, and stay plain hangar stock{% else %}. The order is cancelled, and no pipeline has this hull on its books for the run that started {{ 'it' if v.started == 1 else 'these' }}: plain hangar stock, in no pipeline's figures{% endif %}{% if v.books_shared and v.pipeline_hull != 'none' %} (another pipeline shares the hull's row: each pipeline that makes the hull counts its share of them){% endif %}{% endif %}"> · {{ v.started|qty }}/{{ v.quantity|qty }} started</span>{% endif %}</td>
+    <td class="num"><input form="{{ fid }}" name="quantity" type="number" min="1"
+        value="{{ v.quantity }}" aria-label="Quantity — {{ v.name }}" onchange="this.form.requestSubmit()" {{ off }}></td>
+    {# The blueprint, set up like a Pipelines row (user ruling 2026-12-17)
+       — and every figure of it the LINE's own, entered here (user ruling
+       2026-12-18): nothing is read from a pipeline that makes the hull. #}
+    {% if v.invented %}
+    {# Invention on: the three figures come from the choice — read-only
+       with the inv badge, as on the Pipelines page. #}
+    <td class="num">{{ v.bpc_runs if v.bpc_runs else '—' }}
+      <span class="badge" title="derived from the invention choice">inv</span></td>
+    <td class="num">{{ v.me }}
+      <span class="badge" title="derived from the invention choice">inv</span></td>
+    <td class="num">{{ v.te }}
+      <span class="badge" title="derived from the invention choice">inv</span></td>
+    {% else %}
+    <td class="num"><input form="{{ fid }}" name="runs_per_bpc" type="number" min="1"
+        value="{{ line.runs_per_bpc if line.runs_per_bpc is not none }}"
+        placeholder="{{ '1' if v.mode == 'bpc' else '—' }}"
+        aria-label="Runs per BPC — {{ v.name }}"
+        title="runs on the hull's blueprint copy: caps the runs per job; blank = {{ 'one run per copy (the usual faction copy)' if v.mode == 'bpc' else 'uncapped (an original / ample copies)' }}"
+        onchange="this.form.requestSubmit()" {{ off }}></td>
+    <td class="num"><input id="{{ fid }}-me" form="{{ fid }}" name="me" type="number" min="0" max="10"
+        value="{{ v.me }}" aria-label="ME — {{ v.name }}"
+        title="the ME of the blueprint this order's hulls are built from (0-10) — the order's own figure" onchange="this.form.requestSubmit()" {{ off }}></td>
+    <td class="num"><input form="{{ fid }}" name="te" type="number" min="0" max="20"
+        value="{{ v.te }}" aria-label="TE — {{ v.name }}"
+        title="the TE of the blueprint this order's hulls are built from (0-20) — the order's own figure" onchange="this.form.requestSubmit()" {{ off }}></td>
+    {% endif %}
+    <td>
+      {% if v.inv %}
+      <span class="invsel">
+        {% if v.inv.sources %}
+        <select form="{{ fid }}" name="source"
+                onchange="if (this.form.decryptor.value !== 'off') this.form.requestSubmit()"
+                aria-label="Invention source — {{ v.name }}"
+                title="invent from this relic or blueprint — the tier sets the chance and the copy's licensed runs" {{ off }}>
+          {% for s in v.inv.sources %}
+          <option value="{{ s.value }}" {{ 'selected' if v.inv.current_source == s.value }}>{{ s.label }}</option>
+          {% endfor %}
+        </select>
+        {% endif %}
+        <select form="{{ fid }}" name="decryptor" onchange="this.form.requestSubmit()"
+                aria-label="Invention decryptor — {{ v.name }}"
+                title="invent the BPC from {{ v.inv.t1_name }} — the choice sets runs / BPC, ME and TE and the blueprint cost, and puts the copies on the Invention tab. Off = an original, or a copy you bought (enter its cost)" {{ off }}>
+          <option value="off" {{ 'selected' if v.inv.current == 'off' }}>Off</option>
+          <option value="none" {{ 'selected' if v.inv.current == 'none' }}>No decryptor</option>
+          {% for d in decryptors %}
+          <option value="{{ d.type_id }}" {{ 'selected' if v.inv.current == d.type_id|string }}>{{ d.name|replace(' Decryptor', '') }}</option>
+          {% endfor %}
+        </select>
+      </span>
+      {% else %}<span class="muted" title="the hull's blueprint has no invention source (T1 hulls and anything not invented)">—</span>{% endif %}
+    </td>
+    <td class="num"><input form="{{ fid }}" name="bpc_cost" class="isk" inputmode="decimal"
+        value="{{ '%.0f'|format(line.bpc_cost_isk) if line.bpc_cost_isk is not none }}"
+        placeholder="{{ 'not set' if v.mode == 'bpc' else '0' }}"
+        aria-label="BPC cost — {{ v.name }}"
+        {% if v.invented %}disabled
+        title="ignored while invention is on — the invention cost is computed instead"
+        {% else %}title="All-in ISK to obtain one BPC, spread over its runs. The last figure entered for this hull is remembered"
+        onchange="this.form.requestSubmit()" {{ off }}{% endif %}></td>
+    <td class="num"><input form="{{ fid }}" name="sale_price" class="isk" inputmode="decimal"
+        value="{{ ('%.2f'|format(line.sale_price_isk)).rstrip('0').rstrip('.') if line.sale_price_isk is not none }}"
+        placeholder="{{ v.quote|isk_short if v.quote is not none else 'no quote' }}"
+        title="{% if v.sale_is_quote %}{% if v.quote is not none %}using the market sell price, {{ v.quote|isk }} ISK{% else %}no market sell price on record — enter one{% endif %}{% else %}entered; clear it to use the market sell price{% if v.quote is not none %} ({{ v.quote|isk }} ISK){% endif %}{% endif %}"
+        aria-label="Sale price per unit — {{ v.name }}" onchange="this.form.requestSubmit()" {{ off }}></td>
+    <td class="num {{ 'warn' if v.is_open and v.outstanding and line.earliest_run_number and line.scheduled_run_number and line.scheduled_run_number < line.earliest_run_number }}"
+        title="{% if line.earliest_run_number %}index {{ line.earliest_run_number }} is the earliest the hull job could start with nothing bought to make the date{% else %}not worked out yet, or no index within reach is free of forced purchases{% endif %}">{{ line.earliest_run_number if (line.earliest_run_number and v.is_open and v.outstanding) else '—' }}</td>
+    <td class="cat"><span class="badge {{ v.status[1] }}"{% if v.first_run and v.status[0] == 'scheduled' %} title="its first stage comes due in index {{ v.first_run }}"{% elif v.in_build %} title="{{ v.in_build }} hull job{{ 's' if v.in_build != 1 }} ESI shows installed this cycle — counted to the order first; they count as started once the run is marked executed"{% endif %}>{{ v.status[0] }}</span></td>
+    <td class="num" title="{{ v.cost.total|isk }} ISK per hull — material {{ v.cost.material|isk }}, job cost {{ v.cost.job|isk }}{% if v.cost.total %}; {{ '%.0f'|format(v.cost.actual / v.cost.total * 100) }}% of it is actual{% endif %}">{{ v.cost.total|isk_short }}</td>
+    {% if order.status == 'cancelled' %}
+    <td class="num muted" title="cancelled: no sale, so no line profit — the cost beside it is what was spent per hull">—</td>
+    {% else %}
+    <td class="num {{ 'good' if v.line_profit is not none and v.line_profit > 0 else ('bad' if v.line_profit is not none and v.line_profit < 0) }}"
+        title="{% if v.line_profit is not none %}{{ v.quantity|qty }} × {{ v.profit|isk }} = {{ v.line_profit|isk }} ISK{% if v.margin_pct is not none %} — {{ '%.1f'|format(v.margin_pct) }}% on cost{% endif %}; sale {{ v.line_sale|isk }}, cost {{ v.line_cost|isk }}{% else %}no sale price{% endif %}">{{ money(v.line_profit) }}{% if v.margin_pct is not none %}<span class="sub" title="margin: profit ÷ cost">{{ "%.1f"|format(v.margin_pct) }}%</span>{% endif %}</td>
+    {% endif %}
+    <td class="actions">
+      {# every control of the row belongs to this form and saves as it is
+         changed (requestSubmit: the scroll-restore script listens for it) #}
+      <form id="{{ fid }}" class="inline" method="post"
+            action="{{ url_for('special_order_line_save', line_id=line.line_id) }}"></form>
+      <form class="inline" method="post" data-confirm="Remove {{ v.name }} × {{ v.quantity|qty }} from this order? Its slots and stock are released at the next plan.{% if v.books_taken and order.status != 'cancelled' %}{% if v.books_shared %} Its started hulls on a pipeline’s books for their run then count as the pipelines’ on the Profit tab and the Index Runs list — by each pipeline’s share, where another pipeline shares the hull’s row{% else %} Of its started hulls, {{ v.books_taken|qty }} then count{{ 's' if v.books_taken == 1 }} as the pipelines’ on the Profit tab and the Index Runs list (what a pipeline has on its books for the run that started it){% endif %}{% if order.status == 'delivered' %} — although handed over{% endif %}.{% endif %}"
+            action="{{ url_for('special_order_line_delete', line_id=line.line_id) }}">
+        <button class="mini danger">remove</button></form>
+    </td>
+  </tr>
+  {# The line's flags, on a slim line under its row. There is nothing
+     to open per hull (user ruling 2026-12-18): what the orders have to
+     have ready is ONE list for all open orders (#prebuild, below). Not a column of
+     their own either — four badges stacked made a row four lines tall
+     and the table wider than the page. #}
+  {% if v.cost.is_estimate or v.flag_excl or v.warnings %}
+  <tr class="orderflags">
+    <td colspan="13"><span class="tags">
+      {% if v.cost.is_estimate %}<span class="badge" title="part of this cost is still an estimate: a stage no plan carries yet is priced at today's order books, walked for the quantity the open orders buy; one in the open run at its plan's prices — each turns actual when its run is executed and its purchases are recorded">estimate</span>{% endif %}
+      {# (said once: the 'BPC cost' / 'invention' warning already names why) #}
+      {% if v.flag_excl %}<span class="badge warn" title="no blueprint cost is in this figure">excl. BPC</span>{% endif %}
+      {% for code, text in v.warnings %}<span class="badge {{ 'bad' if code in ('unpriced', 'late', 'hulls') else 'warn' }}" title="{{ text }}">{{ {'tight': 'tight date', 'late': 'late', 'unpriced': 'no market', 'slots': 'slots', 'early': 'started early', 'stock': 'takes pipeline stock', 'hulls': 'takes finished hulls', 'bpc': 'BPC cost', 'prices': 'unpriced', 'depth': 'thin market', 'invention': 'invention'}.get(code, code) }}</span>{% endfor %}
+    </span></td>
+  </tr>
+  {% endif %}
+  {% endfor %}
+</table>
+</div>
+
+{# User ruling 2026-12-20: a later target can force MORE than an earlier
+   one (the plan builds late and takes stock only where the date forces
+   it), so the order shows what each index would force — the whole
+   schedule worked out again with this order moved there. #}
+{% if o.target_options %}
+<details class="prebuildpart" data-key="order-{{ order.order_id }}-targets" data-default="closed">
+  <summary>Other target indexes <span class="muted">— what each would force, with this order's hulls moved there</span></summary>
+  <p class="muted">Each row is the whole schedule worked out again with
+    this order at that index. Moving it moves every hull of it, and can
+    take stock another order was counting on — so both this order's
+    figure and the figure over all open orders are shown. A later index is
+    not always cheaper: built later, a stage's inputs can be date-forced
+    where an earlier index took the finished item from your pipelines'
+    stock.</p>
+  <div class="tablewrap">
+  <table class="aligned dense targets">
+    <thead><tr>
+      <th class="num">Target index</th>
+      <th class="num" title="what this order's date-forced items — the ones it would put on To have ready — cost to buy over building them, at the quote">To have ready, over building<span class="sub">this order</span></th>
+      <th class="num" title="the same over every open order: an order that moves changes what the others are forced to get">To have ready, over building<span class="sub">all open orders</span></th>
+      <th class="num" title="the all-orders figure against this order's present index">Change<span class="sub">all open orders</span></th>
+      <th class="num" title="the pipelines' working stock this order would take, at what building it costs — their own jobs that run short of it wait, and nothing is bought in its place">Pipeline stock taken<span class="sub">this order</span></th>
+    </tr></thead>
+    {% for t in o.target_options %}
+    <tr>
+      <td class="num">{% if t.current %}<b>{{ t.target }}</b> <span class="badge accent" title="this order's target index now">now</span>{% else %}{{ t.target }}{% endif %}</td>
+      <td class="num">{{ money(t.own) }}</td>
+      <td class="num">{{ money(t['all']) }}</td>
+      <td class="num {{ 'good' if t.change is not none and t.change < 0 else ('bad' if t.change is not none and t.change > 0) }}">{% if t.current or t.change is none %}—{% else %}{{ '+' if t.change > 0 }}{{ money(t.change) }}{% endif %}</td>
+      <td class="num">{{ money(t.stock) }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+</details>
+{% endif %}
+
+{% else %}
+<p class="muted">No hulls yet{% if order.status == 'open' %} — add the first one below{% endif %}.</p>
+{% endif %}
+
+<div class="orderfoot">
+  {% if order.status == 'open' %}
+  <form method="post" class="orderform" action="{{ url_for('special_order_line_add', order_id=order.order_id) }}">
+    <label>Add a hull
+      <input name="hull" required placeholder="ship name as in game"></label>
+    <label>Quantity
+      <input name="quantity" type="number" min="1" value="1" required></label>
+    <button>Add hull</button>
+  </form>
+  {% endif %}
+  <form method="post" class="orderform" action="{{ url_for('special_order_save', order_id=order.order_id) }}">
+    <label>Name <input name="name" value="{{ order.name }}" required maxlength="80"></label>
+    <label title="a short tag for this order's work on the run lists — blank uses the order name">Nickname
+      <input name="nickname" value="{{ order.nickname or '' }}" maxlength="24" placeholder="short tag"></label>
+    <label title="the index run the order's hull jobs go in — changing it moves every hull of the order">Target index
+      <input name="target" type="number" min="1" value="{{ order.target_run_number or '' }}" {{ 'required' if order.status == 'open' else 'disabled' }}></label>
+    <label>Note <input name="note" value="{{ order.note or '' }}" maxlength="200"></label>
+    <button class="mini">save</button>
+    {% if order.status == 'open' %}
+    <button class="mini" name="status" value="delivered" title="the hulls are handed over: the order commits nothing more and keeps its figures — and the plan stops setting its hulls aside"{% if o.ships_in_build %}
+            data-confirm="The last ESI update shows jobs of the sitting that started this order’s hulls still in build: {% for name, units in o.ships_in_build %}{{ units|qty }} {{ name }}{{ ', ' if not loop.last }}{% endfor %}. Delivered means handed over — from then on the plan no longer sets them aside for this order, and may count on them for other work. Mark it delivered now?"{% endif %}>mark delivered</button>
+    <button class="mini" name="status" value="cancelled" title="stop planning for this order: its slots and stock are released at the next plan, and what was already built for it stays in the hangar as ordinary stock. Hulls runs have already started for it then count as the pipelines' on the Profit tab and the Index Runs list, where a pipeline has that hull on its books for the run that started them (any other stays plain hangar stock) — mark it delivered instead to keep them on the order's own books">cancel order</button>
+    {% else %}
+    {# User ruling 2026-12-20 (question I): reopening takes the hulls
+       back from whatever has planned on them since — it asks first. #}
+    <button class="mini" name="status" value="open"{% if o.started_hulls %}
+            data-confirm="Runs have already started hulls for this order: {% for name, units in o.started_hulls %}{{ units|qty }} {{ name }}{{ ', ' if not loop.last }}{% endfor %}. Reopened, they are its ships again: no job may draw them, and whatever has been planned on them since is planned again at the next ▶ Update stock{% if order.status == 'cancelled' %}{% if o.books_units %} — and {% if o.books_shared %}those of them on the pipelines’ books leave{% else %}of them, {{ o.books_units|qty }} leave{{ 's' if o.books_units == 1 }}{% endif %} the pipelines’ counts on the Profit tab and the Index Runs list{% endif %}{% else %}. If they were handed over, the plan sets aside hulls that are no longer there{% endif %}. Reopen it?"{% endif %}>reopen</button>
+    {% endif %}
+  </form>
+  <form method="post" data-confirm="Delete the order “{{ order.name }}” with its history?{% if o.books_units %}{% if order.status == 'cancelled' %}{% if o.books_shared %} Its started hulls on the pipelines’ books stay there.{% else %} Of its started hulls, {{ o.books_units|qty }} stay{{ 's' if o.books_units == 1 }} on the pipelines’ books.{% endif %}{% else %}{% if o.books_shared %} Its started hulls on a pipeline’s books for their run then count as the pipelines’ on the Profit tab and the Index Runs list — by each pipeline’s share, where another pipeline shares the hull’s row{% else %} Of its started hulls, {{ o.books_units|qty }} then count{{ 's' if o.books_units == 1 }} as the pipelines’ on the Profit tab and the Index Runs list (what a pipeline has on its books for the run that started it){% endif %}{% if order.status == 'delivered' %} — although handed over{% endif %}.{% endif %}{% endif %}{% if order.status == 'open' and o.books_units %} Cancelling it instead moves the same hulls and keeps its history; mark it delivered to keep them on its own books.{% elif order.status == 'open' %} Cancel it instead to keep its figures.{% else %} Keep it to keep its figures.{% endif %}"
+        action="{{ url_for('special_order_delete', order_id=order.order_id) }}">
+    <button class="mini danger">delete</button>
+  </form>
+</div>
+</details>
+{% endfor %}
+
+{% if not orders %}
+<p class="muted">No special orders yet. Open one above — its name, a
+nickname and the target index — then add its hulls; the page shows the
+earliest index run each hull's job can start in.</p>
+{% endif %}
+
+{# What ALL the open orders need on hand that the index runs cannot make
+   in time, traced back to the next index — one list for every order (user
+   rulings 2026-12-18): what to buy, or to build ahead outside the index
+   cycle, so the hulls finish on time. Read from what the last schedule
+   stored (engine._order_prebuild); this page computes none of it. #}
+{% if orders and open_count %}
+<details class="section" open id="prebuild" data-key="orders-prebuild">
+<summary><h2>To have ready by index {{ prebuild.need_runs[0] if prebuild else run_number }}
+  <span class="muted">— {% if prebuild %}{{ prebuild.short|length }} item{{ 's' if prebuild.short|length != 1 }} the index runs cannot make in time, for all open orders together: cost to buy {{ money(prebuild.buy_isk) }}, cost to build from raw materials {{ money(prebuild.build_isk) }}{% if prebuild.saving_pct is not none %} — building {{ 'saves' if prebuild.saving_isk >= 0 else 'costs' }} {{ money(prebuild.saving_isk|abs) }} ({{ "%.1f"|format(prebuild.saving_pct|abs) }}%{{ '' if prebuild.saving_isk >= 0 else ' more' }}){% endif %}{% if prebuild.computed_at %}, as worked out {{ prebuild.computed_at[:16] }} UTC{% endif %}{% elif prebuild_in_build is defined and prebuild_in_build %}nothing left to get: {{ prebuild_in_build|length }} item{{ 's' if prebuild_in_build|length != 1 }} the index runs cannot make in time {{ 'are' if prebuild_in_build|length != 1 else 'is' }} already in build{% else %}nothing: every stage of every open order can be built or drawn from stock in time{% endif %}</span></h2></summary>
+{% if schedule_prices %}
+<p class="muted"><span class="badge{{ ' warn' if schedule_prices.moved }}" title="while an index run is open, the schedule — what is built, what the market beats, and this list with its two costs — is worked out at the prices that run was decided at, as ▶ Update stock keeps them. Re-Plan @ Today's $$$ on the run page decides the run, and the schedule with it, at today's prices. Each line's cost estimate above is always at today's prices">index {{ schedule_prices.run_number }}'s prices</span>
+  Worked out at the prices index {{ schedule_prices.run_number }} was decided at
+  ({{ schedule_prices.priced_at[:16] }} UTC){% if schedule_prices.moved %} — prices have been
+  refreshed since: the cost estimates above use today's, this list and the
+  schedule do not until <b>Re-Plan @ Today's $$$</b> on the run page{% endif %}.</p>
+{% endif %}
+{% if prebuild %}
+<p class="muted">Each open order is traced back down its chain to what must
+  be in the hangar when index {{ prebuild.need_runs[0] }}'s jobs go in.
+  These are the items that could not be started early enough in an index
+  run and that stock does not cover (stock an order takes is already off
+  the figures). Buy them, or build them ahead outside the index cycle — the
+  second table is every job that takes, from raw materials up. They are on
+  no index's Buy list: this list is the one place that asks for them, and
+  index {{ prebuild.need_runs[0] }}'s plan counts on them being there. Whatever of
+  them is in the hangar at an ESI update counts as stock the next time the
+  schedule is worked out — press <b>↻ Recalculate</b> after the update (or
+  <b>▶ Update stock</b> on the run) and this list shortens.</p>
+<div class="tablewrap">
+<table class="sortable prebuild">
+  <thead><tr><th title="an item the open orders need that the index runs cannot make in time">Item</th>
+    <th class="num" title="the index run whose jobs use it: it has to be in the hangar when those jobs are installed">Needed by index</th>
+    <th class="num" title="units all open orders need of it together — stock they take is already off">Quantity needed</th>
+    <th class="cat" title="the units each order needs — shown by its nickname, or its name where it has none">For order</th>
+    <th class="num" title="what buying that quantity costs, delivered, at the prices the schedule was worked out at">Cost to buy</th>
+    <th class="num" title="what building that quantity yourself from raw materials costs: the inputs bought, plus every job's install fee">Cost to build</th>
+    <th class="num" title="cost to buy less cost to build">Build saves (ISK)</th>
+    <th class="num" title="that saving as a percent of the cost to buy: (buy − build) ÷ buy">Build saves (%)</th></tr></thead>
+  {% for r in prebuild.short %}
+  <tr>
+    <td>{{ r.name }}</td>
+    <td class="num">{{ r.need_run }}</td>
+    <td class="num">{{ r.qty|qty }}</td>
+    <td class="cat">{% for tag, qty in r.orders %}<span class="badge accent" title="{{ qty|qty }} for {{ tag }}">{{ tag }} {{ qty|qty }}</span> {% endfor %}</td>
+    <td class="num">{% if r.buy_isk is none %}<span class="badge bad" title="no market price on record: it can only be built">no market</span>{% else %}{{ money(r.buy_isk) }}{% if r.beyond_book %} <span class="badge warn" title="the order books hold {{ r.beyond_book|qty }} units fewer than this — they are priced at the last order on the book, so the real cost to buy is higher">thin</span>{% endif %}{% endif %}</td>
+    <td class="num">{{ money(r.build_isk) }}</td>
+    {% set tone = 'good' if r.saving is not none and r.saving > 0 else ('bad' if r.saving is not none and r.saving < 0) %}
+    <td class="num {{ tone }}">{{ money(r.saving) }}</td>
+    <td class="num {{ tone }}">{% if r.saving_pct is not none %}{{ "%.1f"|format(r.saving_pct) }}%{% else %}—{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+
+{# User ruling 2026-12-20: these items are on no index's Buy list, so the
+   list carries its own paste block for buying them. #}
+{% if prebuild.short_buyable %}
+<details class="prebuildpart" data-key="orders-prebuild-multibuy" data-default="closed">
+  <summary>Buying them <span class="muted">— Multibuy, {{ prebuild.short_buyable }} item{{ 's' if prebuild.short_buyable != 1 }}{% if prebuild.short_buyable != prebuild.short|length %}; {{ prebuild.short|length - prebuild.short_buyable }} with no market can only be built{% endif %}</span></summary>
+  <p class="muted">Every item above that the market sells, at the quantity
+    all open orders need together. The cost to buy above walks the order
+    books for exactly these quantities.</p>
+  <textarea class="multibuy" readonly onclick="this.select()"
+    aria-label="Multibuy — the items to have ready by index {{ prebuild.need_runs[0] }}">{{ prebuild.short_multibuy }}</textarea>
+</details>
+{% endif %}
+
+<details class="prebuildpart" data-key="orders-prebuild-jobs" data-default="closed">
+  <summary>Building them from raw materials <span class="muted">— {{ prebuild.jobs|length }} item{{ 's' if prebuild.jobs|length != 1 }} to build in {{ prebuild.steps }} step{{ 's' if prebuild.steps != 1 }}, {{ prebuild.job_count|qty }} job{{ 's' if prebuild.job_count != 1 }}, {{ prebuild.hours|span }} end to end at your usual job sizes</span></summary>
+  <p class="muted">One row an item, for every order and every item above
+    that needs it. <b>Step 1</b> has no built input: it can start at once.
+    A later step starts when the steps under it are done. Runs are exact —
+    what is short, not a reaction's full window. The jobs are packed as an
+    index run packs them (your planning window); spread over more slots in
+    shorter jobs a step takes less time — the builds are
+    {{ prebuild.slot_hours|span }} of slot time in all. Stock is not counted
+    here: what is on hand of an input belongs to your pipelines' next
+    cycle.</p>
+  <div class="tablewrap">
+  <table class="sortable prebuild">
+    <thead><tr><th class="num">Step</th><th>Item</th><th class="cat">Made by</th>
+      <th class="num" title="units the steps above it and the orders need">Units</th>
+      <th class="num">Runs</th>
+      <th class="num" title="jobs × runs a job, at your planning window">Jobs</th>
+      <th class="num" title="how long one of those jobs runs">A job takes</th>
+      <th class="num" title="job time from the start of step 1 until this item is done">Done after</th></tr></thead>
+    {% for j in prebuild.jobs %}
+    <tr>
+      <td class="num">{{ j.step }}</td>
+      <td>{{ j.name }}{% if j.short %} <span class="badge warn" title="one of the items short for index {{ prebuild.need_runs[0] }} above">short</span>{% endif %}</td>
+      <td class="cat muted">{{ j.activity }}</td>
+      <td class="num">{{ j.units|qty }}</td>
+      <td class="num">{{ j.runs|qty }}</td>
+      <td class="num">{{ j.jobs|qty }} × {{ j.runs_per_job|qty }}</td>
+      <td class="num">{{ j.job_hours|span }}</td>
+      <td class="num">{{ j.ready_hours|span }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+</details>
+
+<details class="prebuildpart" data-key="orders-prebuild-buys" data-default="closed">
+  <summary>Materials for those builds <span class="muted">— {{ prebuild.buys|length }} item{{ 's' if prebuild.buys|length != 1 }} to buy, {{ money(prebuild.buys_isk) }}{% if prebuild.buys_unpriced %} <span class="badge warn" title="{{ prebuild.buys_unpriced }} of these have no price on record — refresh prices">{{ prebuild.buys_unpriced }} unpriced</span>{% endif %}</span></summary>
+  <p class="muted">What the jobs above draw that is not built: raw
+    materials, and inputs the plan buys on any run. All of it is needed
+    before the first step.</p>
+  <div class="tablewrap">
+  <table class="sortable prebuild">
+    <thead><tr><th>Item</th><th class="cat">Why it is bought</th>
+      <th class="num">Quantity</th>
+      <th class="num" title="landed, at the prices the schedule was worked out at">Cost</th></tr></thead>
+    {% for b in prebuild.buys %}
+    <tr>
+      <td>{{ b.name }}</td>
+      <td class="cat muted">{{ b.why }}</td>
+      <td class="num">{{ b.qty|qty }}</td>
+      <td class="num">{{ money(b.isk) }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  <p class="muted">Multibuy — {{ prebuild.buys|length }} item{{ 's' if prebuild.buys|length != 1 }}</p>
+  <textarea class="multibuy" readonly onclick="this.select()"
+    aria-label="Multibuy — materials for the builds ahead of index {{ prebuild.need_runs[0] }}">{{ prebuild.multibuy }}</textarea>
+</details>
+{% elif prebuild_in_build is defined and prebuild_in_build %}
+<p class="muted">Everything the open orders need on hand that the index
+  runs cannot make in time is being built ahead already — nothing more
+  has to be bought or started before index {{ run_number }}'s jobs go in.</p>
+{% else %}
+<p class="muted">Every stage of every open order can be built from raw
+  materials, or drawn from the stockpiles, in the index runs left before
+  its target: nothing has to be bought or built ahead of index
+  {{ run_number }}.</p>
+{% endif %}
+{# What a job started this cycle is already bringing is off the list
+   above — named here, or an item being built ahead would vanish from
+   the page the moment its job goes in (check of 2026-12-20). #}
+{% if prebuild_in_build is defined and prebuild_in_build %}
+<p class="muted" id="prebuild-in-build"><span class="badge" title="jobs started since index {{ run_number }} was first planned: their output counts toward this list while they run, and as stock once they are delivered">in build</span>
+  Not listed, already on the way:
+  {% for b in prebuild_in_build %}{{ b.qty|qty }} {{ b.name }}{{ ', ' if not loop.last }}{% endfor %}
+  — in jobs started since index {{ run_number }} was first planned.</p>
+{% endif %}
+</details>
+{% endif %}
+
+{% if forward %}
+<details class="section" open data-key="commitments">
+<summary><h2>Forward commitments <span class="muted">— the slots and stock
+  the open orders hold in index {{ run_number }} and after{% if scheduled_at %},
+  as worked out {{ scheduled_at[:16] }} UTC{% endif %}</span></h2></summary>
+<div class="tablewrap">
+<table class="sortable">
+  <thead><tr><th class="num">Index</th>
+      <th class="num" title="manufacturing slots the orders' jobs take first in that run">Mfg slots</th>
+      <th class="num" title="reaction slots the orders' jobs take first in that run — counted line by line: lines that share a reaction share its jobs, so the run's own count can be a few lower">Reaction slots</th>
+      <th class="num" title="stages the orders build in that run">Builds</th>
+      <th class="num" title="item types held in stock through that run for an order's later job — built for it, its own, or spare stock it claimed. A standard run plans around them: they sit on top of the row's target">Held</th>
+      <th class="num" title="intermediates bought in that run — a tight date, or the market beats building them">Bought</th>
+      <th class="num" title="stock the orders' jobs draw in that run">From stock</th>
+      <th class="num">Raws</th>
+      <th class="num" title="raw and intermediate purchases at today's prices">Purchases</th>
+      <th class="cat">Orders</th></tr></thead>
+  {% for f in forward %}
+  <tr>
+    <td class="num">{{ f.run }}{% if f.run == run_number %} <span class="muted">{{ 'open' if open_run else 'next' }}</span>{% endif %}</td>
+    <td class="num {{ 'warn' if f.mfg_jobs > settings.manufacturing_slots }}">{{ f.mfg_jobs or '—' }}</td>
+    <td class="num {{ 'warn' if f.reaction_jobs > settings.reaction_slots }}">{{ f.reaction_jobs or '—' }}</td>
+    <td class="num">{{ f.builds or '—' }}</td>
+    <td class="num">{{ f.held or '—' }}</td>
+    <td class="num">{{ f.bought or '—' }}</td>
+    <td class="num">{{ f.from_stock or '—' }}</td>
+    <td class="num">{{ f.raws or '—' }}</td>
+    <td class="num" data-sort="{{ f.buy_isk }}" title="{{ f.buy_isk|isk }} ISK{% if f.unpriced %}; {{ f.unpriced }} item{{ 's' if f.unpriced != 1 }} with no price count as 0{% endif %}">{{ f.buy_isk|isk_short }}</td>
+    <td class="cat muted">{{ f.orders|join(', ') }}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+</details>
+{% endif %}
+
+<details class="muted" style="margin-top:.8rem">
+  <summary>How this is worked out</summary>
+  <p>An order has a target index: the index run its hull jobs go in. The
+  ships come out during that cycle, so that is the index you deliver in.
+  Each of its lines is a hull and an exact quantity (never rounded to a
+  batch), and every line shares the order's target. Each stage below
+  the hull starts one index run before the job that uses it — as late as
+  possible — so the deepest chain decides the earliest index. Stock
+  shortens that only where the date needs it: what an earlier run built
+  for the order and stock no pipeline needs are used first; a pipeline's
+  working stock is taken only at the level a tight date forces. Nothing
+  is bought to replace it: the pipeline's own jobs that run short of it
+  wait, and the stock is rebuilt over the following runs — as when a
+  pipeline is spun up; the hull says when it takes pipeline stock.
+  Everything that can still start in an index run is built; only what
+  could not be started early enough and stock does not cover has to come
+  from outside the index runs — that is the "To have ready by index"
+  list above: buy it, or build it ahead. An intermediate the market beats
+  is bought, as on any run. Reactions run their full window; the surplus
+  goes to the stockpile and the line is costed for the share it uses.</p>
+  <p>Cost starts as an estimate at today's prices and turns actual run by
+  run: a stage in an executed run is priced at what that run paid and the
+  install fees its plan stamped; stock is priced at its vintage, the way a
+  pipeline hull's inputs are. Sale price less cost is the profit — no
+  market fees are taken off. An invented hull's copies are a demand line
+  on the Invention tab; the planner never schedules or waits on invention.
+  A pipeline's Units and profit never count an order's hulls.</p>
+  <p>A hull's blueprint is set up on its row, as on the Pipelines page:
+  pick a decryptor (or none) under Invention and its runs, ME, TE and cost
+  are worked out; with Invention off, type Runs / BPC, ME and TE, and the
+  BPC cost of one copy if you buy them — it is spread over the copy's runs.
+  Every figure is the order's own: a hull one of your pipelines also makes
+  starts from that pipeline's figures and is independent after that.</p>
+  <p>Hull jobs are counted from ESI, to the order first: the jobs started
+  in the buying cycle of the run that owes the hull, and — where no
+  pipeline builds that hull — any started earlier, after the order was
+  entered. <b>Delivered</b> closes an order: it commits nothing more, and a
+  run still open keeps what it already lists for it until it is executed
+  (that record is the order's cost). <b>Cancelled</b> releases it: the open
+  run drops it at its next ▶ Update stock, and what was built for it goes
+  back to the stockpile.</p>
+</details>
+{% endif %}
+{% endblock %}

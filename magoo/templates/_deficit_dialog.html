@@ -18,6 +18,15 @@
 // cause — the installed wave, the whole-copy remainder, other pipelines'
 // draw — so a single-role whole-copy final is never told other pipelines
 // are involved.
+// Whose jobs draw a final beyond its own wave: other pipelines' (the
+// cycle need stands above the request), a special order's (the run's
+// order shares say one of its jobs draws the row), or both.
+function drawers(d, requested) {
+  const orders = Number(d.orderdraw || 0) > 0;
+  const pipelines = Number(d.need || 0) > requested;
+  if (orders && pipelines) return "other pipelines' and special orders'";
+  return orders ? "special orders'" : "other pipelines'";
+}
 function finalAnswer(d, target, deficit) {
   const installed = Number(d.installed || 0);
   const known = d.wave !== "" && d.wave !== undefined;
@@ -26,22 +35,39 @@ function finalAnswer(d, target, deficit) {
   const left = wave - Math.min(installed, wave);
   // A run planned before the wave columns has only the target (the cycle
   // need, other pipelines' draw included) to compare against.
-  const drawn = known ? deficit > left : deficit !== left;
+  // What an open special order's later job needs the row to hold comes
+  // out of the excess first (second check 2026-12-20: 18 Archons held
+  // for an order's Salvations read as "other pipelines' draw" on a hull
+  // no pipeline draws).
+  const extra = deficit - left;
+  const kept = known ? Math.max(0, Math.min(Number(d.orderhold || 0), extra)) : 0;
+  const drawn = known ? extra > kept : deficit !== left;
+  const held = kept > 0
+    ? " What an open special order's later job needs this row to hold, beyond the free stock, is built on top."
+    : "";
+  // (third check 2026-12-20: what is drawn beyond the wave may be a
+  // special order's jobs as much as another pipeline's — the Archons an
+  // order's Salvations are built from — and with a hold in the figure
+  // the stock WAS netted)
+  const who = drawers(d, requested);
   if (installed > 0) {
     return "Final jobs started since this buying cycle opened are this cycle's wave; the plan builds the rest."
-      + (wave > requested
+      + (wave > requested + Number(d.order || 0)
           ? " The wave counts the whole blueprint copies it was planned at: the copy in use keeps its unused runs, so the rest is built in exact runs."
           : "")
       + (installed > wave
           ? " Units installed beyond the wave count as stock."
           : "")
       + (drawn
-          ? " Other pipelines' draw on this final is netted against the stock and in-flight jobs beyond the wave."
-          : "");
+          ? " " + who.charAt(0).toUpperCase() + who.slice(1) + " draw on this final is netted against the stock and in-flight jobs beyond the wave."
+          : "")
+      + held;
   }
-  return drawn
-    ? "Finals build their requested quantity every cycle; the share other pipelines' jobs draw is netted against stock and in-flight jobs."
-    : "Finals build the full cycle quantity every cycle, less what this cycle's own jobs already installed — stock on hand is not netted.";
+  return (drawn
+    ? "Finals build their requested quantity every cycle; the share " + who + " jobs draw is netted against stock and in-flight jobs."
+    : "Finals build the full cycle quantity every cycle, less what this cycle's own jobs already installed"
+      + (kept > 0 ? "." : " — stock on hand is not netted."))
+    + held;
 }
 // One shared dialog, filled from the clicked row's data attributes — the
 // chain has 300+ items, so per-item dialogs would bloat the DOM. The
@@ -66,16 +92,27 @@ function openDeficit(btn) {
     //   deficit  = wave − installed (capped at the wave)
     //              + other pipelines' draw beyond the free stock
     const requested = Number(d.requested || 0), wave = Number(d.wave);
+    // Special orders (2026-12-17): the units of the wave that are an
+    // order's — exact, on top of the pipelines' request.
+    const ordered = Number(d.order || 0);
     const credit = Math.min(Number(d.installed || 0), wave);
     const left = wave - credit;
-    rows = [["requested this cycle", qty(requested)]];
-    if (wave > requested) rows.push(["+ rest of the whole copies it was planned at", qty(wave - requested)]);
+    rows = requested > 0 || !ordered ? [["requested this cycle", qty(requested)]] : [];
+    if (ordered) rows.push([(rows.length ? "+ " : "") + "special orders, exact", qty(ordered)]);
+    if (wave > requested + ordered) rows.push(["+ rest of the whole copies it was planned at", qty(wave - requested - ordered)]);
     if (credit > 0) rows.push(["− already installed this cycle", qty(credit)]);
     if (deficit > left) {
       // A dual-role final: another pipeline consumes it, and the engine
       // nets that draw against the free stock (stock and jobs beyond this
       // cycle's installed wave); from empty stock it builds on top.
-      rows.push(["+ other pipelines' draw beyond free stock", qty(deficit - left)]);
+      // ... and what an open special order's later job needs it to hold
+      // (second check 2026-12-20: 18 Archons held for an order's
+      // Salvations read "other pipelines' draw" on a hull no pipeline
+      // draws). The hold first: it is the figure on record.
+      const extra = deficit - left;
+      const kept = Math.min(Number(d.orderhold || 0), extra);
+      if (kept > 0) rows.push(["+ held for a special order's later job, beyond free stock", qty(kept)]);
+      if (extra > kept) rows.push(["+ " + drawers(d, requested) + " draw beyond free stock", qty(extra - kept)]);
     } else if (deficit < left) {
       rows.push(["− covered by stock / in-flight jobs", qty(left - deficit)]);
     }
@@ -103,27 +140,37 @@ function openDeficit(btn) {
       rows = [["cycle quantity — finals always build", qty(deficit)]];
     }
   } else if (deficit > 0 && d.kind === "raw") {
+    // (a hull the pipelines BUY: the open special orders' own hulls
+    // standing in its stock are no stock of the row — third check
+    // 2026-12-20: they showed as "planned draw")
+    const set_aside = Math.min(Number(d.ships || 0), onhand + injobs);
     rows = [
       ["target — planned consumption + margin", qty(target)],
       ["− on hand", qty(onhand)],
       ["− in jobs", qty(injobs)],
-      ["= deficit", qty(deficit)],
     ];
+    if (set_aside > 0) rows.push(["+ of those, special orders' hulls — not stock", qty(set_aside)]);
+    rows.push(["= deficit", qty(deficit)]);
     // Runs planned before the just-in-time raw rule persisted an extra
     // cycle's draw in the deficit; recover it so the rows still sum.
-    const legacyDraw = deficit - target + onhand + injobs;
+    const legacyDraw = deficit - target + onhand + injobs - set_aside;
     if (legacyDraw !== 0) rows.splice(1, 0, ["+ planned draw this cycle", qty(legacyDraw)]);
   } else if (deficit > 0) {
     // Buildable intermediate: the engine sizes the deficit against the
     // allocation's actual draw (not the steady-state need), so recover
     // that term from the identity deficit = target + draw − stock − jobs.
+    // The open special orders' own hulls standing in that stock are no
+    // stock of the row (second check 2026-12-20): as many of on hand +
+    // in jobs as there are — taken out of the identity, and named.
+    const reserved = Math.min(Number(d.ships || 0), onhand + injobs);
     rows = [
       ["target stock", qty(target)],
-      ["+ planned draw this cycle", qty(deficit - target + onhand + injobs)],
+      ["+ planned draw this cycle", qty(deficit - target + onhand + injobs - reserved)],
       ["− on hand", qty(onhand)],
       ["− in jobs", qty(injobs)],
-      ["= deficit", qty(deficit)],
     ];
+    if (reserved > 0) rows.push(["+ of those, special orders' hulls — not stock", qty(reserved)]);
+    rows.push(["= deficit", qty(deficit)]);
   } else {
     // Clamped to zero — stock and jobs exceed the requirement, so an
     // operator equation would not sum. Plain facts instead.
@@ -179,9 +226,33 @@ function openDeficit(btn) {
   // plan's figures NET of a live for-sale hold's units, so the hangar
   // count is not what the equation shows — say what it left out.
   const held = Number(d.held || 0);
-  const heldNote = held > 0
+  const heldNote = (held > 0
     ? " " + qty(held) + " more held for sale (alchemy run for profit — in the hangar or in unrefined jobs), not counted."
-    : "";
+    : "")
+    // Special orders (2026-12-17): a reservation is a raised target.
+    + (Number(d.orderhold || 0) > 0
+      ? " " + qty(d.orderhold) + " of the target are held for a special order's later job."
+      : "")
+    // ... and an open order's own hulls are no stock (second check
+    // 2026-12-20): on hand or in jobs, they are set aside for it.
+    // (third check 2026-12-20: the plan may set aside more than the
+    // row holds — hulls handed over while the order is still open)
+    + (Number(d.ships || 0) > 0
+      ? " " + qty(d.ships) + " of this item are set aside as open special orders' own hulls until those orders are marked delivered"
+        + (Number(d.ships) > onhand + injobs
+            ? " — " + qty(onhand + injobs) + " of them on hand or in jobs, the rest no longer here"
+            : ", on hand or in jobs")
+        + ": no job may draw them and they are not counted as stock here."
+      : "")
+    + (d.kind === "final" && Number(d.order || 0) > 0
+      ? " A special order's hulls are built in the exact quantity ordered; this cycle's installs count to it first."
+      : "")
+    // ... and an order hull the production blacklist has the pipelines
+    // BUY (review 2026-12-17): only the order's units are built on the
+    // row; what the standard jobs draw is bought as on every other run.
+    + (d.kind === "final" && Number(d.order || 0) > 0 && Number(d.buy || 0) > 0
+      ? " Your production blacklist has the pipelines buy this item: the plan buys " + qty(d.buy) + " for their jobs, just in time — only the order's are built."
+      : "");
   document.getElementById("deficit-answer").textContent =
     (d.kind === "final"
       ? finalAnswer(d, target, deficit)

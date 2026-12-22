@@ -32,7 +32,7 @@ body { margin: 0; background: var(--bg); color: var(--text);
        font: 14px/1.45 var(--ui); }
 
 /* ---- nav ---- */
-nav { display: flex; align-items: center; gap: 1.4rem; padding: 0 1.3rem; height: 44px;
+nav { display: flex; align-items: center; gap: 1.1rem; padding: 0 1.3rem; height: 44px;
       background: var(--panel); border-bottom: 1px solid var(--line);
       position: sticky; top: 0; z-index: 20; }
 /* Narrow windows (EVE running windowed beside the app): shed the subtitle
@@ -46,6 +46,24 @@ nav { display: flex; align-items: center; gap: 1.4rem; padding: 0 1.3rem; height
   nav .brand .wordmark small { display: none; }
   nav .status { flex-wrap: wrap; row-gap: .1rem; white-space: normal; }
 }
+/* A tenth tab (Special Orders, 2026-12-17) has to fit the desktop
+   window's default 1380px on ONE line — the bar is a fixed 44px above the
+   wrap breakpoint, and the sticky table headers sit under exactly that.
+   It is paid for inside the bar, so the bar needs what it needed with
+   nine: tighter tab padding and gap, and the tagline gives way first.
+   Measured 2026-12-18 with a live status strip (the CORP chip, a stale
+   mark): that window lays out 1,349px and the bar needed 1,396, so
+   "Settings" dropped to a second row inside the fixed bar. So below the
+   width the full bar is sure to fit, the status strip closes up and the
+   SDE build — on the Dashboard anyway — gives way with the tagline: the
+   bar then needs about 1,304px (the nine-tab bar needed 1,286), 45px
+   inside that window. (1540, not 1500: the full bar measured 1,455px and
+   runs to about 1,490 with both ages stale, plus a 15px scrollbar.) */
+@media (max-width: 1540px) {
+  nav .brand .wordmark small { display: none; }
+  nav .status { gap: .7rem; }
+  nav .status .sde { display: none; }
+}
 nav .brand { display: flex; align-items: center; gap: .5rem; font: 600 .85rem var(--mono);
              letter-spacing: .18em; color: var(--text); text-decoration: none; }
 nav .brand .wordmark { display: flex; flex-direction: column; line-height: 1.05; }
@@ -55,7 +73,7 @@ nav .brand .mark { width: 18px; height: 18px; display: inline-block; position: r
                    border: 2px solid var(--accent); border-radius: 3px; }
 nav .brand .mark::after { content: ""; position: absolute; inset: 4px; background: var(--accent); }
 nav .links { display: flex; gap: .15rem; align-items: center; flex-wrap: wrap; }
-nav .links a { color: var(--dim); text-decoration: none; height: 26px; padding: 0 .8rem;
+nav .links a { color: var(--dim); text-decoration: none; height: 26px; padding: 0 .65rem;
                border-radius: 999px; display: flex; align-items: center; }
 nav .links a:hover { color: var(--text); }
 nav .links a.active { color: var(--on-accent); background: var(--accent); font-weight: 600; }
@@ -343,6 +361,61 @@ table.buy td.num, table.buy th.num { padding-left: 1rem; }
 /* the per-group Multibuy block sits under each group's table */
 details.multibuy-block { margin: .4rem 0 .2rem; }
 
+/* Special Orders (2026-12-17): the lines table packs like the pipelines
+   table — figure inputs shrink to their digits — and each line carries a
+   second, borderless row holding its cost / schedule / blueprint detail. */
+form.orderform { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: flex-end; }
+form.orderform > p { flex-basis: 100%; margin-bottom: 0; }
+form.orderform label { display: flex; flex-direction: column; gap: .15rem;
+                       font-size: .85rem; color: var(--dim); }
+form.orderform input { width: 11rem; }
+form.orderform input[type=number] { width: 6.5rem; }
+/* (thirteen columns in the 1,278px the app's window gives a page: the
+   cells sit a little closer than the default, a line's flags sit on its
+   own line under the row instead of in a column, and the hull's name
+   wraps before the row outgrows the page. Measured 2026-12-18 on capital
+   hulls: the old fourteen-column row came to 1,367px and scrolled
+   sideways) */
+table.orders td, table.orders th { white-space: nowrap; padding-left: .4rem; padding-right: .4rem; }
+table.orders td.hull { white-space: normal; }
+table.orders td.hull { min-width: 7rem; }
+table.orders td.num input { width: 3.5rem; }
+table.orders td.num input[name=me], table.orders td.num input[name=te] { width: 3rem; }
+table.orders td.num input.isk { width: 6rem; }
+/* (a capital hull's price runs to eleven digits and more) */
+table.orders td.num input[name=sale_price] { width: 8rem; }
+/* (a line's margin sits under its profit, in the same cell — a column
+   of its own would push the row past the page again) */
+table.orders td .sub, table.orders th .sub { display: block; font: 400 .75rem var(--ui); color: var(--dim); }
+/* (the what-if under an order: whose figure a column is sits under its
+   heading, as the margin sits under the profit above) */
+table.targets th .sub { display: block; font: 400 .75rem var(--ui); color: var(--dim); text-transform: none; letter-spacing: 0; }
+table.targets th { vertical-align: bottom; }
+/* (the last resort, for a window narrower than the app's own: there the
+   table scrolls in place rather than the page) */
+.tablewrap.orderswrap { overflow-x: auto; }
+.tablewrap.orderswrap th { position: static; }
+/* (a hull with a relic tier stacks its source and decryptor selects, as
+   the pipelines table does) */
+table.orders td .invsel:has(select + select) { display: inline-grid; gap: .2rem; }
+table.orders td select { max-width: 9.5rem; }
+table.orders td.actions form.inline { display: inline; }
+table.orders td.actions .mini + form.inline, table.orders td.actions form.inline + .mini { margin-left: .3rem; }
+/* (a line's flags: a slim borderless row under the hull's own) */
+table.orders tr.orderflags td { padding-top: 0; white-space: normal; }
+table.orders tr.orderflags td, table.orders tr.orderflags:hover td { background: transparent; }
+/* (the build-ahead list: one section for all open orders — its three
+   tables pack to their content, and the two long ones fold away) */
+table.prebuild { width: auto; min-width: min(100%, 46rem); }
+table.prebuild td.num, table.prebuild th { white-space: nowrap; }
+table.prebuild td.cat .badge { margin: .05rem 0; }
+details.prebuildpart { margin: .5rem 0 .2rem; }
+details.prebuildpart > summary { cursor: pointer; }
+details.prebuildpart textarea.multibuy { height: 9rem; max-width: 46rem; }
+.orderfoot { display: flex; flex-wrap: wrap; gap: .8rem 1.8rem; align-items: flex-end;
+             margin: .8rem 0 1.4rem; }
+.orderfoot form.orderform input { width: 10rem; }
+
 /* ---- settings page: side-nav + field grid + sticky save bar ---- */
 .settings { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 1.4rem; align-items: start; }
 .sidenav { position: sticky; top: 60px; display: flex; flex-direction: column; gap: .1rem;
@@ -480,7 +553,10 @@ ol.toplist .sub { color: var(--dim); font-size: .75rem; white-space: nowrap; }
 .legend.keys .fig { font-family: var(--mono); color: var(--dim); margin-left: .35rem; }
 </style>
 <script>
-// Confirmation guard (2026-09-01): a form with data-confirm="question" is
+// Confirmation guard (2026-09-01): a form with data-confirm="question" —
+// or, on a form with several submit buttons, the ONE button that carries
+// it (2026-12-20: the Special Orders order form's "mark delivered" and
+// "reopen"; they had called window.confirm() themselves) — is
 // held back and asked through the shared <dialog id="confirm"> instead of
 // window.confirm(), which embedded browsers (the Claude Code Browser pane,
 // any WebView with dialogs suppressed) answer false instantly — silently
@@ -488,11 +564,13 @@ ol.toplist .sub { color: var(--dim); font-size: .75rem; white-space: nowrap; }
 // a page's own submit listeners only ever see the confirmed re-submit.
 document.addEventListener("submit", function (e) {
   const form = e.target;
-  if (!(form instanceof HTMLFormElement) || !form.dataset.confirm) return;
+  if (!(form instanceof HTMLFormElement)) return;
+  const submitter = e.submitter;
+  const question = (submitter && submitter.dataset.confirm) || form.dataset.confirm;
+  if (!question) return;
   if (form.dataset.confirmed) { delete form.dataset.confirmed; return; }
   e.preventDefault();
   e.stopPropagation();
-  const submitter = e.submitter;
   const go = () => {
     form.dataset.confirmed = "1";
     try { form.requestSubmit(submitter || undefined); }
@@ -500,10 +578,10 @@ document.addEventListener("submit", function (e) {
   };
   const dlg = document.getElementById("confirm");
   if (!dlg || typeof dlg.showModal !== "function") {
-    if (window.confirm(form.dataset.confirm)) go();
+    if (window.confirm(question)) go();
     return;
   }
-  dlg.querySelector("#confirm-msg").textContent = form.dataset.confirm;
+  dlg.querySelector("#confirm-msg").textContent = question;
   const yes = dlg.querySelector("#confirm-yes");
   yes.textContent = form.dataset.confirmLabel
     || (submitter && submitter.textContent.trim()) || "Confirm";
@@ -821,6 +899,9 @@ document.addEventListener("DOMContentLoaded", function () {
     <a href="{{ url_for('invention') }}"
        title="live BPC stockpile — what to invent, copy and buy, from current stock and in-flight lab jobs; nothing saved"
        {% if ep == 'invention' %}aria-current="page" class="active"{% endif %}>Invention</a>
+    <a href="{{ url_for('special_orders') }}"
+       title="one-off ship orders, scheduled into index runs ahead of the standard lines — their jobs and purchases show on each run's own lists"
+       {% if ep.startswith('special_order') %}aria-current="page" class="active"{% endif %}>Special Orders</a>
     <a href="{{ url_for('runs') }}"
        title="each index run is one planned cycle: a buy list and the jobs to install"
        {% if ep.startswith('run') %}aria-current="page" class="active"{% endif %}>Index Runs</a>
@@ -838,7 +919,7 @@ document.addEventListener("DOMContentLoaded", function () {
           title="ESI snapshot {{ ns.esi_at or 'never pulled' }}">ESI <b>{{ ns.esi_at|age }}</b></span>
     <span {% if ns.prices_stale %}class="stale"{% endif %}
           title="price cache {{ ns.prices_at or 'empty' }}">Prices <b>{{ ns.prices_at|age }}</b></span>
-    <span title="SDE build">SDE <b>{{ ns.sde_build or '—' }}</b></span>
+    <span class="sde" title="SDE build">SDE <b>{{ ns.sde_build or '—' }}</b></span>
     {% if ns.corp_isk is not none %}
     <span title="{{ ns.corp_isk|isk }} ISK corp wallet at last snapshot">CORP <b>{{ ns.corp_isk|isk_short }}</b></span>
     {% endif %}

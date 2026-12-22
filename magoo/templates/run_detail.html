@@ -67,8 +67,21 @@
 <div class="totals">
   <div class="stat">
     <span class="label">Buy total</span>
-    <span class="value {% if exceeds %}bad{% endif %}" title="{{ buy_total|isk }} ISK · {{ buys|length }} item{{ 's' if buys|length != 1 }} — the list itself, and what you paid for it, live on the Buy tab">{{ buy_total|isk_short }}</span>
+    <span class="value {% if exceeds %}bad{% endif %}" title="{{ buy_total|isk }} ISK · {{ buys|length }} item{{ 's' if buys|length != 1 }} — the list itself, and what you paid for it, live on the Buy tab{% if order_ready is defined and order_ready %}. The {{ order_ready|length }} item{{ 's' if order_ready|length != 1 }} the special orders {{ 'have' if run.status != 'complete' and not superseded else 'had' }} to have ready by this index {{ 'are' if order_ready|length != 1 else 'is' }} not in it{% endif %}">{{ buy_total|isk_short }}</span>
   </div>
+  {# User ruling 2026-12-20: what the date forces a special order to get
+     is on the Special Orders tab's build-ahead list, not on this run's
+     Buy list — and this plan counts on it at the sitting. #}
+  {% if order_ready is defined and order_ready %}
+  <div class="stat">
+    <span class="label">To have ready</span>
+    {% if run.status != 'complete' and not superseded -%}
+    <span class="value warn" title="{{ order_ready|length }} item{{ 's' if order_ready|length != 1 }} the special orders need in the hangar when this index's jobs go in, which the index runs cannot make in time. {{ 'They are' if order_ready|length != 1 else 'It is' }} on the Special Orders tab — To have ready by index {{ run.run_number }} — and not on this run's Buy list or in its Buy total: buy {{ 'them' if order_ready|length != 1 else 'it' }} from that list, or build {{ 'them' if order_ready|length != 1 else 'it' }} ahead. The jobs below count on {{ 'them' if order_ready|length != 1 else 'it' }}"><a href="{{ url_for('special_orders') }}#prebuild">{{ order_ready|length }}</a></span>
+    {%- else -%}
+    <span class="value" title="{{ order_ready|length }} item{{ 's' if order_ready|length != 1 }} the special orders needed in the hangar when this index's jobs went in, which the index runs could not make in time. {{ 'They were' if order_ready|length != 1 else 'It was' }} on the Special Orders tab's To have ready list for index {{ run.run_number }}, not on this run's Buy list or in its Buy total; the jobs below counted on {{ 'them' if order_ready|length != 1 else 'it' }}">{{ order_ready|length }}</span>
+    {%- endif %}
+  </div>
+  {% endif %}
   <div class="stat">
     <span class="label">Mfg slots</span>
     {# Structure comps ride under the Mfg slots count (user request
@@ -163,13 +176,15 @@
   {{ install_short|length }} input{{ 's' if install_short|length != 1 }} short</h2></summary>
   <p class="muted" style="margin:.3rem 0 .6rem">Every input listed here is
     drawn on by more jobs than stock on hand, in-flight jobs and this
-    cycle's buys can feed. Finals claim a scarce input first, highest
+    cycle's buys{% if order_ready is defined and order_ready %} — with what the special orders {{ 'have' if run.status != 'complete' and not superseded else 'had' }} to have ready —{% endif %} can feed. Finals claim a scarce input first, highest
     return on cost first; intermediates that share one each install the
     same share of their plan; for-sale alchemy jobs (Alchemy for Profit)
     only get what the chain leaves, and are the first jobs a full pool
     drops. The job tables already show the reduced
     jobs, with the plan's own figures in their tooltips — the buy list
-    on the Buy tab still covers the full plan.</p>
+    on the Buy tab{% if order_ready is defined and order_ready %}{% if run.status != 'complete' and not superseded %}, together with the Special Orders tab's To have
+    ready list,{% else %}, together with what the special orders had on their To have
+    ready list for this index,{% endif %}{% endif %} still covers the full plan.</p>
   {% if install_finals %}
   <details style="margin:0 0 .6rem">
     <summary class="muted">Finals in install order — {{ install_finals|length }}</summary>
@@ -198,7 +213,7 @@
     {% for s in install_short %}
     <tr><td>{{ s.name }}</td>
       <td class="num" title="what every planned job of its consumers would consume this cycle, with the game's per-job rounding">{{ s.draw|qty }}</td>
-      <td class="num" title="on hand {{ s.on_hand|qty }} + in jobs {{ s.in_jobs|qty }} + bought this cycle {{ s.bought|qty }}{% if s.unsourced is defined and s.unsourced %} (the plan's {{ (s.bought + s.unsourced)|qty }} less {{ s.unsourced|qty }} unsourced — no stored sell order held them, so they cannot be bought){% endif %}{% if s.covered %} + {{ s.covered|qty }} from reprocessing compressed purchases{% endif %}">{{ s.available|qty }}</td>
+      <td class="num" title="on hand {{ s.on_hand|qty }} + in jobs {{ s.in_jobs|qty }} + bought this cycle {{ s.bought|qty }}{% if s.unsourced is defined and s.unsourced %} (the plan's {{ (s.bought + s.unsourced)|qty }} less {{ s.unsourced|qty }} unsourced — no stored sell order held them, so they cannot be bought){% endif %}{% if s.ready is defined and s.ready %} + {{ s.ready|qty }} the special orders {% if run.status != 'complete' and not superseded %}have to have ready (the Special Orders tab's list){% else %}had to have ready (their To have ready list for this index){% endif %}{% endif %}{% if s.covered %} + {{ s.covered|qty }} from reprocessing compressed purchases{% endif %}">{{ s.available|qty }}</td>
       <td class="num bad">{{ s.short|qty }}</td>
       <td class="muted">{% if s.limits %}{{ s.limits[:4]|join(', ') }}{% if s.limits|length > 4 %} <span title="{{ s.limits|join(', ') }}">+{{ s.limits|length - 4 }} more</span>{% endif %}{% else %}—{% endif %}</td></tr>
     {% endfor %}

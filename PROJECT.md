@@ -3,7 +3,7 @@
 **Standalone industry planning application for EVE Online**
 
 Stack: Python · Flask · SQLite · SciPy · Jinja2
-Status: v1.33.0 built and live (▶ Update stock and Re-Plan @ Today's $$$ on the open run — every decision held at the run's saved prices until a re-decision previewed in a pop-up; contract sales carry no market fees on the Ledger; the Net Worth tab — a whole-account snapshot on every ESI update, valued at Jita sell, graphed over time, with a jEveAssets history import; planning is its own button and an ESI update never re-plans; the 2026-12-05 review's fixes; Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
+Status: v1.34.0 built and live (Special Orders — one-off ship orders scheduled into the index runs ahead of the standard lines, each hull with its own blueprint figures, cost and profit, and one build-ahead list of what the date forces; ▶ Update stock and Re-Plan @ Today's $$$ on the open run — every decision held at the run's saved prices until a re-decision previewed in a pop-up; contract sales carry no market fees on the Ledger; the Net Worth tab — a whole-account snapshot on every ESI update, valued at Jita sell, graphed over time, with a jEveAssets history import; planning is its own button and an ESI update never re-plans; the 2026-12-05 review's fixes; Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
 loop iterated to convergence, alchemy — landed route comparison,
 lag-based costing, capital + structure pricing, Upwell structures /
 rigs / components in scope, two-venue buying (Jita vs C-J6 landed) with
@@ -31,7 +31,7 @@ the installer is still buildable), native WebView2 window,
 shared-client-id PKCE login in the user's own browser, versioned schema
 with pre-migration backups, portable zip self-heals the Mark of the Web
 on first launch)
-Last updated: 2026-12-11
+Last updated: 2026-12-21
 
 ---
 
@@ -738,7 +738,11 @@ anywhere, iterates quickly, and owns its own data pipeline.
       consumption plus the purchase margin (not `cycle_need_qty`, which
       the title quotes as the steady cycle need); for a buildable it is
       target stock plus this cycle's draw, the Stockpile's deficit basis
-      (the identity its deficit dialog inverts). NULLs read 0.
+      (the identity its deficit dialog inverts). NULLs read 0. A row the
+      pipelines BUY while a special order builds its own hulls on it
+      (`order_std_bought`) reads `target_stock_qty + order_qty` — the
+      pipelines' just-in-time need plus the order's hulls; its Required
+      ISK leaves out only the order's hulls still to build.
     - **On Hand** = `on_hand_qty + in_progress_qty` — the stock the plan
       counted. `on_hand_qty` already includes what hangar compressed ore
       reprocesses into (`on_hand_from_ore_qty`, feature 4), so the
@@ -1059,6 +1063,266 @@ anywhere, iterates quickly, and owns its own data pipeline.
 
 ---
 
+22. **Special orders (schema 16, user request and rulings 2026-12-17)** —
+    one-off ship orders built beside the standard pipelines, in as few
+    index runs as the chain allows. A **Special Orders** tab holds the
+    orders. An order is OPENED with a name, a nickname (the short tag its
+    work carries on the run lists; blank = the name) and a **target
+    index**: the index run its hull jobs go in — the ships come out
+    during that cycle, which is when the order is delivered (user rulings
+    2026-12-17). Its hulls are added afterwards: a line is a hull, an
+    EXACT quantity and a sale price per unit (blank = the market sell
+    price), and every line shares the order's target index.
+    - **The Index Runs pages stay the master list.** The tab issues no
+      buy or build instruction of its own: what an order needs in a run
+      is on that run's Industry Jobs and Buy lists — the same rows and
+      slot counts as standard and refill work — tagged `order: <nickname>`
+      (the order's name where it has no nickname; the full name is the
+      tooltip). One exception (user ruling 2026-12-20): what the DATE
+      forces an order to get — the "To have ready by index" list below
+      — is asked for on this tab alone and is on no run's Buy list; the
+      run's plan counts on it.
+      An order scheduled for a later index reaches a run's lists only
+      when its first stage comes due; until then that run's plan is the
+      standard plan, field for field.
+    - **Scheduling** (§7 "Special orders"): every stage starts in the
+      latest run that still makes the target — one index run of lead per
+      chain level. Stock shortens the schedule only where the date needs
+      it (ruling 1): what an earlier run built for the order and stock no
+      pipeline needs are used first; a pipeline's working stock is taken
+      only at the level a tight date forces — the order wins it, and
+      NOTHING is bought to replace it (user ruling 2026-12-17, "treat it
+      like spinning up"): the pipeline's own jobs that run short of it
+      wait, the stock is re-made over the following runs, and the hull
+      says it takes pipeline stock. A pipeline's finished hulls may
+      serve as an input this way (a Salvation is built from an Archon)
+      — the line says `takes finished hulls` — but never another
+      order's ships: the hulls runs have started for the lines of
+      orders still open are no stock for any job (user ruling
+      2026-12-20) — until the order is marked delivered, whether or
+      not another line is still in work. An order whose started hulls
+      the last ESI update no longer shows says so (`N hulls not in the
+      hangar — delivered?`: handed over and not marked, it goes on
+      reserving them): per hull type, how many of the hulls open
+      orders have out of their jobs the hangar does not hold — the
+      least that can have left (a pipeline's own finished hulls of the
+      type stand in for missing ones). Whose they are ESI cannot say:
+      every open order with finished hulls of the type shows them,
+      as a floor — `at least S hulls …` for what must be its own, `at
+      least N hulls missing from the hangar — this order's or X's?`
+      where none must be — with the others' names. Everything that can still start in
+      an index run is BUILT, whatever buying it would cost (user ruling
+      2026-12-18); only what could not be started early enough and stock
+      does not cover of the ORDER's own need has to come from outside
+      the index runs — bought, or built ahead (the "To have ready by
+      index" list below). An intermediate the market beats
+      landed is bought, as on any run (ruling 2) — as many units as the
+      order books hold at or below the build cost; the rest is built
+      (review 2026-12-18). The tab shows each
+      line's earliest feasible index and warns when the target is sooner.
+      A later target can force MORE than an earlier one — built later,
+      a stage's inputs are date-forced where the earlier index took the
+      finished item from stock. The rule stays (user ruling 2026-12-20:
+      taking the finished item at the later index instead was explored
+      — the pipelines use it in the run before, so the purchase comes
+      back at that index, on the finished part); the warning says so
+      where it happens, and each open order shows, folded under its
+      hulls, **what every index it could be moved to would force**: the
+      whole schedule worked out again with the order there — for its
+      own lines and for all open orders together, with the pipelines'
+      stock it would take (`special_order.target_options`).
+    - **Priority**: in every run an order touches, its jobs take their
+      slots before the pipelines' finals and before the MILP, which then
+      allocates the rest as it always did; the install check hands scarce
+      stock to an order's OWN runs first — a row an order shares with
+      standard work is served in two parts, the order's runs with the
+      orders and the rest with the pipelines' (review 2026-12-18).
+    - **Forward ledger**: the slots and stock the open orders commit in
+      the run being planned and in every index after it
+      (`special_order_commitment`), rewritten by every plan, every order
+      save and **↻ Recalculate** — while a run is open, at the prices
+      that run was last decided at, as ▶ Update stock decides (so the
+      three agree, and only Re-Plan @ Today's $$$ moves the schedule to
+      today's prices; second check 2026-12-19, kept by user ruling
+      2026-12-20). Saving an order never re-plans a run
+      (ruling 2026-12-04): the open run takes a change in on its next
+      ▶ Update stock or Re-Plan @ Today's $$$, and the tab says while it
+      has not. Mark executed, Reopen and Discard work the schedule out
+      again as well (the schedule only — no run is re-planned); the tab
+      says when the schedule shown is older than the last ESI update or
+      than an order saved since (an update never plans, and does not
+      work the schedule out either — user ruling 2026-12-20; an order
+      just opened, with no hull yet, has changed nothing), when no ESI update
+      has come in since the last index was executed and the last one
+      shows none of that sitting's jobs (the next index's schedule then
+      still counts the stock they used), and when a change could not be
+      worked into the schedule at all — a refresh that failed leaves a
+      mark (`settings.orders_schedule_dirty`) until a schedule is
+      written again; a run that still lists an order or a hull deleted
+      since it was planned (`index_run.orders_removed`, set on every run
+      that carries it, open or not) keeps the "not on the run yet"
+      banner until its next plan (review 2026-12-18, second and third
+      check 2026-12-19). While a run is open the tab names the prices
+      the schedule and the build-ahead list were worked out at ("index
+      N's prices", with the decision's time) and says when the price
+      cache has been refreshed since: each line's cost ESTIMATE is
+      always at today's prices, so the two differ from then until
+      Re-Plan @ Today's $$$.
+    - **What is bought for an order stays bought** (second check
+      2026-12-19): the run's purchase record (ESI's wallet buys and
+      accepted contracts, as on the Buy tab) says what was bought since
+      the run first carried an order, and the stock's own growth — past
+      the highest it has stood, so units that leave and come back are no
+      purchase arriving — says how much of it has reached the hangar. A
+      purchase that has landed
+      is neither asked for again nor read as the pipelines' stock: the
+      line's record still says "bought" and its cost is what was paid.
+      One still on its way stays listed like every other — on the Buy
+      list, or on the "To have ready" list where the date forced it. Stock
+      that arrives with no purchase behind it — built ahead, moved in —
+      is stock, and the order takes it.
+    - **The sitting changes nothing** (third check 2026-12-19): the
+      schedule reads the hangar as the CYCLE found it — what the jobs
+      of this cycle still in flight drew is added back, and what they
+      make is left out (it is delivered at the next sitting: the next
+      index's stock; a job already delivered is in the hangar, so an
+      item built ahead counts the moment it is). While a job building a
+      "To have ready" item ahead is still running, its output counts
+      against what the list asks for: the item is off the list — named
+      under it as in build — and the run counts it once, as stock in
+      flight (check of 2026-12-20). So
+      with every job installed, ESI updated and ▶ Update stock pressed,
+      each line's record and cost, what is bought for the orders and the
+      build-ahead list are what they were before the installs (the
+      per-job rounding aside, where hull jobs went in split differently
+      from the plan), and the run's lists say what is in build. What the
+      run still lists after a sitting is what could not start — and,
+      the slot pools being the configured pools at every plan, a row the
+      pool had left unbuilt gets its slots back (§11). A job of the
+      sitting that is DELIVERED before the run is marked executed is
+      stock from the next plan on, like an item built ahead: the lines'
+      records are then worked out again from that stock (§11 (10)).
+    - **Blueprints are decoupled from scheduling**: the planner assumes
+      the copy is on hand when the hull job starts. An invented hull's
+      copies are a demand line on the Invention tab (blueprint, runs,
+      needed-by index, the order's tag), folded into that tab's targets,
+      attempts and buy list, and flagged when the hull is due in the run
+      being planned with no copy on hand. A hull's blueprint is **set
+      up on its row like a Pipelines row** (user ruling 2026-12-17) and
+      saved as each figure is changed: the Invention select (Off, no
+      decryptor or a decryptor — and the source, for a hull with a relic
+      tier), Runs / BPC, ME, TE and **BPC cost**: the all-in ISK for ONE
+      copy, spread over its runs. With a decryptor chosen the runs, ME, TE
+      and cost come from the choice; an invention-capable hull starts
+      invented with no decryptor (from its highest-chance source), so its
+      copies are on the Invention tab from the start. A hull with no
+      original and no invention path (navy, pirate, Triglavian, EDENCOM,
+      special editions — read from the game data) wants a BPC cost,
+      remembered per hull type; left blank, the line warns and its profit
+      excludes the blueprint. **Every one of these figures is the line's
+      own** (user ruling 2026-12-18: "I dont want it to pull from the
+      pipeline input page. Make each input one that can be inputted on
+      this page"): nothing on an order is read from a pipeline, and an
+      order writes nothing on the Pipelines page or on the blueprint's
+      own ME / TE. A new line of a hull one of the pipelines makes
+      STARTS from that pipeline's figures — copied once; after that
+      neither moves the other. A hull with no ME / TE on record starts
+      at 0 / 0 (user ruling 2026-12-20, as a ship pasted on the
+      Pipelines page does) — except one a pipeline's chain builds as a
+      stage, which starts at the figure that chain builds it at. Where
+      the order's hull and standard jobs
+      of the same hull fall on one row of a run, the order's jobs are
+      its own: packed at the line's Runs / BPC and TE, drawn at the
+      line's ME, beside the standard runs at the blueprint's.
+    - **Cost and profit per line**: material (stock at its lag vintage
+      — costed as the run it lags to BUILT it, also where that run
+      bought it: pricing bought stock at what was paid was explored and
+      dropped, user ruling 2026-12-20, for want of a durable record of
+      what a run bought and what it built; a stage whose run left no
+      install fee on record takes the next run's —
+      purchases, inbound freight, the blueprint's materials) and job cost
+      (every install fee in the chain, the invention and copy fees), per
+      unit and per line, with the order's total. A figure starts as an
+      estimate at today's order books — walked for what a plan of that
+      run will buy of the item: the orders' units ON TOP of the row's
+      own (the open run's planned purchase; one cycle of the pipelines'
+      need of a raw input in a run not planned yet), and flagged `thin
+      market` where the books hold fewer units than that, also once the
+      open run carries the purchase (review 2026-12-18, second check
+      2026-12-19) — and turns actual run by run as each is
+      executed and its purchases are recorded. Sale price less cost is
+      the profit — no market fees (ruling 4) — and profit ÷ cost the
+      margin (the Profit tab's figure), shown under each line's profit,
+      in each order's heading and for all open orders together (user
+      request 2026-12-18). A pipeline's Units and
+      profit never count an order's hulls: where the two share a hull,
+      installs count to the order first (ruling 3).
+    - **To have ready by the next index** (user rulings 2026-12-18:
+      "when I get large orders, I may decide to build the items from
+      scratch outside of the index. I want a way to see what needs to be
+      built initially that will allow the hulls to be completed on
+      time" — one list "for all the orders back traced to the next
+      index"): one section for EVERY open order together, none per
+      order or per hull. Each order is traced back down its chain to
+      what must be in the hangar when the next index's jobs go in; the
+      list is the items that could not be started early enough in an
+      index run and that stock does not cover — the purchases the DATE
+      forces (`forced` on the stage), which by the build-what-fits rule
+      all fall at the index being planned. For each: the quantity, the
+      units each order needs, the cost to buy it, the cost to build it
+      from raws, and what building saves — in ISK and as a percent of
+      the buy cost, `(buy − build) ÷ buy` (user requests 2026-12-18; the
+      job times are on the job list under it, not in this table).
+      Under it, folded: **every job that builds them from raw
+      materials** — one row an item for all orders, in steps (step 1
+      has no built input and can start at once), with runs, the jobs an
+      index run would pack them into and how long a job takes — and
+      **the materials those jobs buy** (raw inputs, inputs the market
+      beats, inputs the plan never builds) with ONE Multibuy. **The
+      items on the list are on no index's Buy list** (user ruling
+      2026-12-20): this list is the one place that asks for them — with
+      a Multibuy of the items themselves, for buying rather than
+      building — and the index's plan COUNTS ON them being in the hangar
+      when its jobs go in (the order's jobs keep their slots, and the
+      install check reads them as it reads a purchase). The Buy tab and
+      the run page say how many items the plan counts on this way, with
+      a link here. What is
+      bought or built ahead counts as stock the next time the schedule
+      is worked out after an ESI update — ↻ Recalculate, an order save
+      or a plan (an update itself never plans; the page says when the
+      schedule is older than the last one); an item bought and landed
+      leaves the list, and so does one a job started this cycle is
+      already bringing — an outside job building it ahead: it is named
+      under the list as in build, and what that job drew is gone from
+      the hangar the schedule reads, as once it is delivered (checks of
+      2026-12-20). The cost to buy is the order books walked for the
+      quantity — starting behind the units of the item bought ahead of
+      it (the book's cheap units are the market-beaten part of the same
+      purchase) — flagged `thin` where they hold fewer units (review
+      2026-12-18, second check 2026-12-19). Worked out with the schedule and
+      stored beside the forward ledger (`special_order_prebuild`); the
+      page computes none of it. A hull's flags sit on a slim line under
+      its row; nothing opens per hull.
+    - **Closing an order**: **Delivered** — it commits nothing more, and
+      a run still open keeps what it already lists for it until it is
+      executed (that record is the order's cost). Delivered means handed
+      over: its hulls are no longer set aside, so the button asks first
+      while jobs of the sitting that started its hulls are still in
+      build (the order's, or a pipeline's of the same hull). **Cancelled** — it is
+      released: the open run drops it at its next re-plan and what was
+      built for it goes back to the stockpile; the hulls runs had
+      already started for it count as the pipelines' on the Profit tab
+      and the Index Runs list where a pipeline has that hull on its
+      books for the run that started them — hull jobs started a run
+      early never are (user ruling 2026-12-20, question I —
+      the books only: no plan moves; what a run built as the order's
+      stage — a hull that goes into its hulls — stays off the
+      pipeline's count, and still does when the order or the line is
+      deleted afterwards), and its heading shows what was spent, with
+      no profit (`nothing on record` where no executed run recorded
+      anything for it). **Reopen** asks first where runs have started
+      hulls for the order: they become its ships again.
+
 ## 3. Architecture
 
 ```
@@ -1073,6 +1337,11 @@ magoo/
     industry.py           ME/TE/facility/rig math, job cost, hangar
                           compressed ore as refined raws (v1.29)
     bom.py                multi-stage BOM expansion (Phase 2)
+    orders.py             special-order scheduling (schema 16): pure math
+                          — stages per line per index run, as late as
+                          possible, stock and purchases where the date
+                          forces them; engine.py feeds it and applies
+                          the stages due in the run it plans
     engine.py             index run planning (Phases 2-7 + consumption
                           feedback loop; Phase 8 FIFO primitives dormant;
                           Phase 1 snapshots arrive via esi.py/market.py;
@@ -1119,7 +1388,8 @@ application's own state live in one file. Reference tables are rebuilt wholesale
 on SDE update; state tables are never touched by import.
 
 **Layering.** `industry.py` and `bom.py` are pure math over an injected
-`Refdata` handle; `engine.py` additionally reads settings and state through
+`Refdata` handle (`orders.py` is pure math over plain values and
+callables — it never sees a database or a Refdata); `engine.py` additionally reads settings and state through
 `store.py` helpers and persists runs itself with direct SQL against the
 state tables (whose schema `store.py` owns). None of the three ever touch
 SDE file formats or vendor table shapes — if the SDE format changes again,
@@ -1198,6 +1468,7 @@ suffix match would wrongly hit.
 | Table | Contents |
 |---|---|
 | `ref_type` | type_id, name, group_id, category_id, volume, packaged_volume, published, portion_size (v1.25: units per reprocessing batch) |
+| `ref_type_market_group` | schema 16 (special orders): type_id -> market_group_id for every type CCP lists on the market. A BLUEPRINT type in it is NPC-seeded (an original can be bought); a hull whose blueprint is absent and has no `ref_invention` source is built from bought copies only. Its own table so `ref_type`'s positional INSERTs are unchanged; an import that predates it is re-imported at startup (`ref_schema_outdated`) |
 | `ref_group` / `ref_category` | names and hierarchy |
 | `ref_blueprint` | blueprint_id, product_id, activity_id, portion_size, base_time, max_runs |
 | `ref_blueprint_material` | blueprint_id, activity_id, material_id, quantity, consumed |
@@ -1827,7 +2098,11 @@ price side of the engine's `Snapshot` as one JSON document
 build on, the units left to build, and the units of the row already
 installed this cycle). Written whenever a run is decided at today's
 prices (a new run, Re-Plan @ Today's $$$, or an ▶ Update stock that
-found no usable set) and read by ▶ Update stock — **inside the plan's
+found no usable set) and read by ▶ Update stock — which ADDS to
+`splits` the split of a row it splits for the first time (a line
+raised, a special order added since the run was decided:
+`store.add_run_price_splits`; a split on record is never replaced —
+2026-12-19) — **inside the plan's
 own transaction** (`plan_index_run(save_price_set=)` →
 `store.write_run_price_set`, no commit of its own; review 2026-12-11:
 saved after the plan, a failed save left the previous set stamped on a
@@ -2080,7 +2355,7 @@ accepted: the schema is unshipped and derived lines regenerate.
 |---|---|
 | `purchase_id` | PK |
 | `index_run_id` | FK — the run whose buying cycle the purchase's date falls in (feature 20), never a superseded plan |
-| `type_id` | Any type: a line for a type the run does not hold, or for a buildable row (`blueprint_id` set, bought or built), is stored too (over-buying is stock, R3) — the Buy tab counts it *outside the plan* and costing touches no row for it. No FK, so an SDE re-import can neither orphan nor block a row |
+| `type_id` | Any type: a line for a type the run does not hold, or for a buildable row (`blueprint_id` set, bought or built), is stored too (over-buying is stock, R3) — the Buy tab counts it *outside the plan* and costing touches no row for it, EXCEPT on a buildable row a special order buys on, or one the pipelines buy beside an order's hull (`order_std_bought`): those lines are in Purchased and price the order's units — on a row the pipelines buy, the pipelines' units (2026-12-19/20). No FK, so an SDE re-import can neither orphan nor block a row |
 | `venue` | `hub` / `structure` / `delivered` / `other` (CHECK; `store.PURCHASE_VENUES`). ~~An ESI line is `hub` or `structure` by where it was bought (`costing.sale_venue`: NPC station → hub, Upwell structure → structure, no location → hub)~~ Since revision 4 (user ruling 2026-09-28) `buying.purchase_venue`: the price region's hub station (Jita 4-4 where the region has no configured station) → `hub`, the configured structure market → `structure`, any other location or none → `other` (`store.BUY_VENUE_OTHER`), hauled at the default inbound rate. `delivered` is a purchase venue only, never a plan venue; its `unit_price` is ALREADY landed, so costing adds no freight and never resolves a freight rate or price basis for it (`Settings.freight_in_rate` / `price_basis` still hand back the HUB leg for it, so callers guard). The one ESI line that uses it is a raw refined from an unplanned ore (`via_type_id`). `other` is never a plan venue either (the plan buys only at the two markets), and never counts as Null Sec Market spend (`CostLine.structure_share`), even at another null-sec structure |
 | `source` | `sell` / `split` / `buy` (CHECK) or NULL — a hand-entry label from revisions 1–2; every ESI line stores NULL. Advisory only; costing prices the line at `unit_price` |
 | `quantity`, `unit_price` | CHECKed `> 0` and `>= 0`. The order price, except for `delivered` (landed); a contract line's is its frozen `k × p_i` |
@@ -2198,7 +2473,9 @@ manufacturing / reaction job, `start_date` ESI's `…Z` text verbatim,
 the same tracked-system filter and corp-first job_id dedup; lab jobs
 never recorded. Jobs `delivered` in the last 90 days (the job feeds ask
 for `include_completed=true`) are recorded here ONLY — never in
-in_progress, active_jobs or job_ends — so a wave that finished and was
+in_progress, active_jobs or job_ends; their entry is `[start_date,
+units, 1]`, the 1 marking the job delivered (2026-12-19: the special
+orders' schedule sets aside only jobs still in flight) — so a wave that finished and was
 delivered still counts as installed; cancelled / reverted jobs record
 nothing. Engine Phase 4 reads it against the cycle cut, parsing both
 sides. NULL = a snapshot saved without it; revision 6's scalar format
@@ -2478,6 +2755,160 @@ its adjusted price being the original's), `is_included` (1 = received,
 `k × p_i`; 0 for an unpriced item). Index `(type_id)`.
 
 ---
+
+### Special orders (schema 16, 2026-12-17)
+
+**`special_order`** — `order_id`, `name`, `nickname` (the tag on the run
+lists; NULL = the name — `store.ORDER_TAG_SQL`), `target_run_number` (the
+ORDER's target index, user ruling 2026-12-17: the index run its hull jobs
+are to START in, shared by every line; required to open an order in the
+app, NULL only on a table an earlier development build of schema 16
+created), `note`, `status` (`open` /
+`delivered` / `cancelled`), `created_at`, `modified_at`. Open orders
+are planned; a closed one keeps its history and commits nothing — with
+one exception (review 2026-12-17): a DELIVERED order whose lines the
+still-open run already carries stays in that run's plans until it is
+executed (`engine.order_plan_lines`), so the run never loses its record
+of the order. A cancelled order is released at the next re-plan.
+
+**`special_order_line`**
+
+| Column | Notes |
+|---|---|
+| `line_id`, `order_id` | PK; FK, ON DELETE CASCADE |
+| `type_id`, `quantity` | The hull and the EXACT quantity ordered |
+| `target_run_number` | The ORDER's target index, copied onto the line by the store and never set per line (`add_special_order_line` takes it from the order; `update_special_order` moves every line with it): the index run (`index_run.run_number`) the final hull job is to START in. A target that has passed leaves the line scheduled in the run being planned, flagged late |
+| `sale_price_isk` | Per unit; NULL = the market sell quote at read time (`ledger.final_quote`) |
+| `blueprint_mode` | `bpo` / `bpc` / `invented`; NULL = read from the game data (`orders.blueprint_mode`: invented where an invention source exists, an original where the blueprint is NPC-seeded, else bought copies). Written by the row's Pipelines-style controls, never picked as such (user ruling 2026-12-17): a decryptor (or none) under Invention = `invented`; Invention Off = `bpc` where a BPC cost is entered, else `bpo` for an invention-capable hull and NULL (the game data decides) for any other |
+| `bpc_cost_isk`, `runs_per_bpc` | The Pipelines page's two figures: the all-in ISK for ONE bought copy and the licensed runs on it. The cost per run is `bpc_cost_isk ÷ runs_per_bpc` (1 where blank — the usual faction copy); `runs_per_bpc` also caps the runs one job may hold, on a bought copy (1 where blank) and on an original where one is entered (blank = uncapped). NULL cost on a bought-copy hull = not entered (the line warns); 0 is a figure. The last figures entered per hull type are kept in `special_order_bpc_default`. (A development build of schema 16 stored a cost per run, `bpc_cost_per_run_isk`: `_MIGRATIONS` carries it over × the runs and drops the column) |
+| `decryptor_type_id`, `invention_source_blueprint_id` | The line's own invention choice (`engine.order_invention_choice`), whatever a pipeline of the same hull is set to (user ruling 2026-12-18). The invented ME / TE and runs are derived from it at read time (`engine.order_me_te`, `order_bpc_runs`) and written nowhere |
+| `me`, `te` | The ME / TE the line's hull jobs run at where it is not invented — the line's own (user ruling 2026-12-18), set by the row's inputs. Written when the hull is added (`engine.order_default_me_te`: the blueprint's `blueprint_setting` where it has one, else 0 / 0 for a bought copy — faction copies come unresearched — else the intermediate defaults for a hull one of the pipelines' chains builds as a stage — the figure that chain builds it at — else 0 / 0: user ruling 2026-12-20, as a ship pasted on the Pipelines page starts; until then every original with nothing on record started at the intermediate defaults); a new line of a hull one of the pipelines makes also copies that pipeline's Runs / BPC and BPC cost, or its invention choice — ONCE (`web._order_blueprint_setup`). NULL (a line of an earlier development build) = that default, read live. An order never writes `blueprint_setting`: an explicit setting beats the intermediate defaults for every plan, so a pin written from an order changed the standard runs and outlived the order (review 2026-12-17) |
+| `invention_vintage` | JSON, the `index_run_invention` figures as of the plan of the run the hull job is due in — the line's realized blueprint cost never follows today's prices |
+| `earliest_run_number`, `scheduled_run_number`, `warnings`, `scheduled_at` | Written by the scheduler only: the earliest index needing nothing bought to make the date, the index the hull job is scheduled in now, the warnings (JSON `[[code, text], …]` — `tight`, `late`, `unpriced`, `slots`, `early`, `stock`) and when |
+| `created_at` | When the hull was added to the order. Load-bearing: hull jobs started early are credited to the line only from that moment on (`engine._order_hull_settlement`) |
+
+**`special_order_commitment`** — the forward ledger: one row per stage of
+every open line, for the run being planned and every run after it
+(`line_id`, `run_number`, `type_id`, `role`, `need_run`, `qty`,
+`cost_qty`, `runs`, `jobs`, `activity_id`, `depth`, `forced` — 1 on a
+`buy` any part of which the target date forced, 0 on one that is wholly
+units the market beats building and on every other role — and
+`started_qty`: of `qty`, the units already inside hull jobs of the line
+that started this cycle; on the hull stage, the hull units in build).
+Rewritten whole by
+every persisted plan, every order save and ↻ Recalculate
+(`engine.write_order_ledger`). Roles: `hull` (the final job), `build` (an
+intermediate built for the line, held until `need_run`), `own` (units an
+executed run built for the line, used now), `spare` (stock no standard
+line needs, claimed within the line's reach and held), `stock` (working stock a tight date
+forces), `buy` (an intermediate bought — the date, or the market beats
+building it), `raw` (a raw input of the line's jobs). `cost_qty` is the
+share of `qty` the LINE consumes — lower only by a job's rounding (a
+reaction's full window is the plan row's rounding, never a stage's:
+review 2026-12-18). The scheduler's `Stage` also carries, unstored,
+`forced_qty` (the part of a `buy` the date forced — the rest is the
+market's cheap units). The plan acts on `qty − started_qty`; the record
+and the cost are the whole stage's.
+
+**`special_order_prebuild`** — ONE row (`id` = 1, `computed_at`, `plan`):
+the build-ahead list as a JSON document, worked out by
+`engine._order_prebuild` with every schedule and rewritten with the
+forward ledger (`engine.write_order_ledger`); no row where the open
+orders are short of nothing and nothing of the list is in build.
+`plan`: `run_number` (the index being
+planned); `short` — per (`need_run`, `type_id`) the units all lines need
+(`qty`), the split `lines` {line_id: units}, `buy_isk` (the order books
+walked for the quantity, landed — the landed quote where no book is on
+record), `beyond_book` (units no order on the books covers) and
+`build_isk` (chain cost × units) at the plan's prices, `ready_hours`;
+`jobs` — per built item for all short items together: `units`, `runs`,
+`jobs` × `runs_per_job` (the planner's window), `made`, `hours_per_run`,
+`job_hours`, `step` (1 = no built input) and `ready_hours`; `buys` — what
+the jobs draw that is not built (`kind`: `raw`, `market` — the market
+beats building it — or `bought` — the plan never builds it), `qty`,
+`isk`; the totals `steps`, `hours`, `buy_isk`, `build_isk`,
+`unpriced`; and `in_build` — [{`type_id`, `qty`}]: of the short items,
+the units a job started this cycle is already bringing (off `short`,
+named under the list — check of 2026-12-20).
+
+**`index_run_item_order`** — the same stages as each run's plan recorded
+them, one row per stage against the `index_run_item` row of its type
+(`index_run_item_id`, `line_id`, `role`, `need_run`, `qty`, `cost_qty`,
+`runs`, `jobs`, `depth`, `forced`): the tag on the run's lists and the line's
+realized-cost basis. Deleted and rewritten with the run's items by an
+in-place re-plan (before the items — foreign keys), deleted with a
+discarded run. An EXECUTED run's rows are history the next plan reads:
+`build` less `own` is what the line still owns (`engine.order_own_stock`),
+and its `hull` rows are what `engine.order_started` settles against the
+job record. One role exists only here: `held` — spare stock the line
+claimed for a LATER index (`need_run`) and this run kept for it. It is a
+record, never a cost: the next plan reads the claims of the newest
+executed run back (`engine.order_claims`).
+
+**`index_run_item`** gains `order_hold_qty` (units the open orders need
+the row to still hold after this run's installs — INSIDE
+`target_stock_qty`, so the deficit identity the run page inverts is
+unchanged) and `order_qty` (on a hull row: the units of this run's wave
+that are an order's, beside the pipelines' `requested_qty`) and
+`order_std_bought` (1 where the pipelines BUY the type and the row is
+buildable only for an order's hull: `costing.hull_cost` prices the
+pipelines' units as bought — review 2026-12-18) and `order_ready_qty`
+(user ruling 2026-12-20: the units the plan counts on from the orders'
+build-ahead list — beside `recommended_buy_qty`, never inside it) with
+`order_ready_hub_qty` / `order_ready_structure_qty` /
+`order_ready_unfilled_qty`, that part of the row's fill (`hub_buy_qty`,
+`structure_buy_qty` and `unfilled_qty` stay the fill of EVERYTHING
+arriving, which the order's cost reads; the Buy tab's venue lists take
+these off) and `order_ships_qty` (second check 2026-12-20: on a hull's
+row, the open orders' own ships standing in its stock —
+`engine.PlanItem.order_ships_qty` — which the row's deficit is sized
+without; the deficit dialog names them). All NULL on every row
+no order touches. **`special_order`** gains `target_options` (JSON
+`[{target, own, all, stock, stock_all}]`: what the schedule would force
+with the order's hulls at each index it could be moved to — written
+with the schedule, NULL where none covers the order; user ruling
+2026-12-20). **`index_run`** gains `orders_removed` (1 while the run
+still lists an order or a hull deleted after it was planned — set by the
+delete on every run that carries it, cleared by the run's next persisted
+plan),
+`orders_since` (the `planned_start` of the first plan of the run that
+carried an order's share: only what the run's purchase record shows
+bought SINCE counts toward the orders' purchases; NULL while it carries
+none) and `orders_stock` (JSON `{type_id: [highest stock, growth,
+inferred]}` per buildable type the orders' schedule looks at: the
+highest the stock AS THE CYCLE FOUND IT — on hand and in flight, with
+what this cycle's jobs drew and without what they make — has stood at
+the run's plans, how far it has grown since `orders_since`, and the
+purchases inferred from hull jobs in build; second and third check
+2026-12-19). `index_run_item_order` carries `started_qty` like the
+ledger. **`settings`** gains `orders_schedule_dirty` (1 while a change
+to the orders could not be worked into the stored schedule — set by a
+refresh that failed, cleared by the next schedule written).
+**`run_opening`** (`run_number` PK, `first_planned_at`; sixth round 2026-12-20)
+keeps when each run NUMBER was first planned — `index_run.opened_at`,
+where a Discard cannot reach it: the run row is deleted, and the run
+planned again takes a new `opened_at`. Every persisted plan writes it
+(`engine._keep_run_opening`: the earlier of the row's own opening and
+the one kept, the kept one only while it is not older than the last
+Mark executed before the run — a number planned, discarded and planned
+again in a later cycle starts afresh), and the numbers below the newest
+executed run's are dropped. It is the moment the special orders' cycle
+begins (§7). Created on first start like `index_run_price_set`: no
+`_MIGRATIONS` entry, no version bump.
+**`run_stage_built`** (`index_run_item_id` PK → `index_run_item`, ON
+DELETE CASCADE; `units`; second check of ruling I's build, 2026-12-21)
+keeps what an executed run's row built as an order line's STAGE — a
+hull that is another hull's input (§7, Cost). Written at Mark executed
+(`store.stamp_run_stages`, with the status change), once per plan row
+and for positive figures only. The figure is worked out from the
+orders' shares on the row, and those go with the line when an order or
+a line is deleted; kept here, it outlives them. It goes with the ROW: a
+run planned again has new rows and no record, a discarded run none; a
+run reopened and executed again as it stands keeps it. Read by
+`costing.hull_cost` (the row's own record) and
+`store.order_stage_built` (the settlement, the hint); a row with no
+record — every run executed before the table — is read from its shares
+as before. Created on first start, as the table above.
 
 ## 7. Run Planning Calculation
 
@@ -3478,7 +3909,15 @@ recorded and repriced, but `hull_cost`'s install branch wins, so realized
 costing still expands the build and the purchase moves no hull; an
 alchemy-route row and a buildable partly or wholly flipped to buy (costed
 as BUILT — `blueprint_id` is set whatever the build-vs-buy verdict) are
-the same shape.
+the same shape. A stage whose lagged row carries NO install fee (run 1
+bought its fuel blocks on rows with no blueprint) takes the fee of the
+nearest later run that has one, up to the run being costed
+(`_fee_filled`, both walks; user ruling 2026-12-20): at 0 it badged
+every hull drawing that stock "unpriced" for good. Pricing bought stock
+at what was paid instead was explored the same day and dropped — the
+plan's own fields are re-planned away once the purchases land, and
+ESI's purchases cannot be assigned to the cycle they fed (the
+restatement of two runs swung from +3B to −35B on that one choice).
 
 **Buying a compressed-covered raw direct displaces the ore (2026-09-24,
 revision 3 order 2026-09-28).** A covered raw's row is its whole demand,
@@ -3681,6 +4120,472 @@ run still replaces the `bpc_cost_isk` adder on the final inside
 `_chain_coster` (same constant per-unit term, so the MILP objective's
 shape is unchanged).
 
+### Special orders (schema 16, user rulings 2026-12-17)
+
+`orders.py` schedules (pure math); `engine.py` feeds it and applies the
+stages due in the run it plans. With no open order line still owed a hull
+none of it runs and the plan is the standard plan, field for field — a
+golden file captured from the commit before the feature
+(`tests/golden/standard_plans.json`, ten scenarios, persisted rows
+included) is replayed by `test_special_orders_regression.py`.
+
+**The run being planned** is N: the open run's number, or the next
+number when none is open (`engine.planning_run_number`). A line's hull
+job is scheduled in `max(target, N)`.
+
+**What a line is still owed** (`engine.order_started`). A line's hull
+job is due in one run, whose plan records the units it owed
+(`index_run_item_order`, role `hull`). Once that run is executed, what
+started is read as the Profit tab reads Units: the final jobs ESI shows
+started inside the run's buying window where the logged pulls cover it,
+else the plan's figure. Installs go to the orders first, in priority
+order (ruling 3); a line short of its quantity stays owed the rest and
+is scheduled in the open run, flagged late. Derived on every read, so a
+reopened or discarded run takes its units back.
+
+**Hull jobs started early** (review 2026-12-17,
+`engine._order_hull_settlement`). A hull job started in a buying cycle
+BEFORE the run that owes it is in no run's own window. It still counts —
+in the run that owes the hull, ahead of that run's own installs — when
+ESI shows it started (a) after the line was created, (b) inside the
+buying window of an executed run the logged pulls cover, and (c) in a
+run whose plan held no standard demand for that type (where a pipeline's
+chain built or bought it, a job cannot be told from the pipeline's own).
+Every take comes off one pool per (run, type), so a job is never handed
+out twice. For a line whose hull is due in N the plan adds those units
+to the row's installed count (nothing is listed or bought for them
+again); a line not yet due gets the warning `early` — set its target to
+N to settle them.
+
+**The lines a run plans for** (`engine.order_plan_lines`): every line of
+an open order, plus the lines of a delivered order the open run already
+carries (above). The price sets cover the same lines.
+
+**Scheduling** (`orders.schedule`, per line in priority order — earlier
+target, then older order). The chain is `bom.expand` at the quantity
+still owed; each item becomes an `orders.Node` carrying the planner's
+own job math (`_job_windower`, `_draw_calculator`: the window, the
+per-job rounding, the rounding class). From the hull down, a stage whose
+output is consumed in run r starts in run r − lead (lead = 1; more only
+where ONE run of the job outlasts the window). Per demand of a buildable
+item, in this order:
+
+1. **own** — units an executed run built for the line (`build` rows less
+   `own` rows of executed runs). Only the lines being planned own
+   anything: a cancelled order's built stock, and what a finished line
+   built and never used, are released (review 2026-12-17);
+2. **spare** — stock no standard line needs: everything for a type
+   outside every standard chain, the excess over target plus what this
+   run's standard jobs are set to draw inside one (`_standard_draw` —
+   one cycle's draw, or more where the rows above are catching up;
+   review 2026-12-18: measured against one cycle alone, a claim held
+   for a far-off order made the row rebuild "spare" units at once),
+   never a pipeline's finished hulls; claimed and HELD
+   until the run it is used in — and claimed only **within the line's
+   reach** (user ruling 2026-12-20, question H; `orders.in_reach`): from
+   the last plan in which building the item instead would have to
+   start, `need_run − lead − the depth of the item's own chain ≤ N` —
+   the build-late rule applied to stock. Claimed at any distance, the
+   hold (a raised target) made the pipelines re-make the stock from the
+   next run on, for an order that needed it many runs later; out of
+   reach the demand is planned as a late build, and a far-off order
+   leaves the pipelines' plan exactly as it is without it. A type
+   outside every standard chain is in reach at any distance — no
+   pipeline row re-makes it (`Pools.outside`). A claim is REMEMBERED
+   (review 2026-12-17): the hold stops the row rebuilding those units,
+   so one run later they no longer show as an excess — each run that
+   holds a claim records it (`held`), and the next plan hands it back
+   to the line first (`Pools.claimed`), outside the free and spare
+   pools; a remembered claim the line's own walk leaves UNUSED — its
+   need has moved out of reach (the order was moved later), is covered
+   by the line's own built stock, or is gone — LAPSES: the schedule is
+   worked out again with it back in the stock every line shares
+   (`_order_plan`, `_claims_left`; the what-if rows settle the claims
+   the same way). The reach test reads the chain's shape and cannot see
+   a build the scheduler pulls a run earlier because the orders' own
+   jobs fill a slot pool; so where the rule turns stock away a line is
+   walked once more without it and keeps the rule's plan unless the
+   other is better for it — inputs nothing can buy, forced ISK, working
+   stock taken, the units the date forces, slot warnings, in that order
+   (`orders._plan_line`, `_burden`): judged against the stock and the
+   slots that line meets, the rule never costs it more than taking the
+   stock would — by that order, in which the units the date forces come
+   before the slot warnings, so the walk kept can leave more over-filled
+   slot pools than the other. Across lines nothing is promised — see
+   §11 (30);
+3. the rest is **built as late as possible** — less the units the
+   market beats building (ruling 2, the v1.26 fill-aware rule: as many
+   as the order books hold at or below the chain cost — `Pools.cheap`,
+   taken to be there again for every run and shared by the lines in
+   priority order; a type with no book on record is judged on its
+   quote, for any quantity), which are **bought** in the run they are
+   needed (review 2026-12-18: judged at the best quote, a whole demand
+   was "bought" from a book holding a fraction of it at that price);
+4. where the start would fall before N (the date forces it): **working
+   stock** first (the order wins it), then **bought** (`forced` on the
+   stage). ONLY there: a stage that can still start in N or later is
+   built, whatever buying it would cost (user ruling 2026-12-18) — so a
+   date-forced purchase is always an input of a job that can no longer
+   wait, dated in N (a later run only where one run of an item outlasts
+   the window). Until that ruling the cut sat where the purchases cost
+   least over building, which could buy a finished item in a later run
+   in place of its missing inputs now.
+
+**The build-ahead list** (`engine._order_prebuild`, user rulings
+2026-12-18). The date-forced purchases of ALL lines, summed by index and
+item, are what has to be on hand that the index runs cannot make. Under
+them the engine walks the chain once for all of them: each item's level
+is its longest distance from a short item, so in level order an item has
+its whole demand — the short quantity, plus what the jobs above it draw
+(`_draw_calculator`, the blueprint's own ME) — before its jobs are
+sized: exact runs for the units wanted (never a reaction's full window),
+in the jobs the planning window packs them into (`_job_windower`). An
+input the market beats (`landed buy ≤ chain cost`) or the plan never
+builds is not walked — it is bought, with the raws. `step` and
+`ready_hours` run bottom up: a job starts when the last of its built
+inputs is done. Stock is not counted below the short items, and nothing
+here changes a plan: it is what the user would have to build, or buy,
+outside the index runs. The cost to buy is the order books walked for
+the quantity (`fill_cost`), starting behind the units of the type
+bought ahead of it in that run; of the run being planned, what was
+bought and has landed is off the list (the market's units first, the
+date-forced ones last, the lines in priority order).
+
+A hull is exact (never whole copies); an intermediate rounds as the
+planner rounds it; a saturating reaction is asked for the runs the LINE
+needs — the plan's row runs its slots' full windows as it always does,
+and that surplus is standard work, sized once for everything that needs
+the item (review 2026-12-18: sized at a full window per line, two lines
+sharing a reaction each took — and on a tight date force-bought — the
+inputs of windows no job would run). A reaction ONLY an order needs
+runs no full window at all (`_saturating_reaction`) and its slots are
+counted line by line, like a manufacturing stage's; lines whose runs
+share a window of a reaction the PIPELINES also run share its slot
+(`_LinePlanner._slots`, `Pools.merged_runs` — second check 2026-12-19).
+
+**The stock a schedule is worked out against** (`_order_plan.stock_of`,
+second and third check 2026-12-19) is the hangar AS THE CYCLE FOUND IT —
+what is on hand and in flight,
+
+* plus what THIS CYCLE'S JOBS DREW: every job still IN FLIGHT that
+  started since the cycle began (`_jobs_this_cycle(…, in_flight=True)`
+  — the pipelines' as much as the orders'), each at its own
+  once-per-job rounding. Those units were in the hangar when the
+  sitting began. A job ESI shows DELIVERED is history — its output is
+  in the hangar and what it drew is gone (an item built ahead in the
+  cycle is stock once delivered; its entry in
+  `esi_snapshot.job_starts` carries a third element, 1). The cycle
+  begins when the run was FIRST PLANNED (`_order_cycle_cut`: the
+  earlier of the run row's `opened_at` and the opening kept for the
+  run's number in `run_opening`, §6 — never before the last Mark
+  executed), and while no plan of the run has been made no job is
+  "this cycle's". Not at the last Mark executed, which the wave counts
+  from: a run marked executed BEFORE its jobs went in has its sitting
+  after it; those jobs were running when the next run was first
+  planned, and set aside as "this cycle's" the stages the executed run
+  built for the lines came off the stock twice. And not at the run
+  row's own `opened_at` alone: a Discard deletes the row, and a run
+  planned again after its sitting was "first planned" after every job
+  of it — the number's first plan is kept apart for that. The hull
+  jobs of due lines are counted as the
+  schedule packs them (`_order_started`: installs count to the orders
+  first, the earliest line's first; `orders.Line.started`): the line is
+  scheduled WHOLE, in the jobs it really is — the ones in build and the
+  rest, each with its own rounding — and the part inside the jobs is
+  marked on the stages (`Stage.started_qty`: raw materials, own stock,
+  spare and working stock first, bought units last). The credit comes
+  out of the wave's count (delivered hulls included), so it is taken
+  first from the hull jobs the list above leaves out, and only what is
+  left of it stands for a job in that list;
+* less what those jobs (the ones still in flight) MAKE: it is delivered
+  at the next sitting, so it is no stock of the run being planned — a stage the schedule builds in
+  this run for a later one IS that output. The units an alchemy formula
+  started this cycle is credited as (its reprocess outputs, counted as
+  in progress) are this cycle's output too — less what the OPEN run's
+  for-sale hold hides of formulas still in flight, which is off the row
+  already (`_cycle_credit`, `holds.Bite.open_in_flight`; a PILE's hide
+  — an older hold's, or the open run's own once its formula is
+  delivered — is no formula of this cycle, wherever `_apply_targets`
+  took it from). What the formula's jobs drew
+  is added back like any other job's: the formula's row is added after
+  the pass the orders are scheduled against, so the draw is worked out
+  from the route's own blueprint;
+* EXCEPT what a job is bringing of an item the date forces and that is
+  still to be had — the build-ahead list's units: before the sitting,
+  an outside job building the item ahead. Those units count against
+  the list (below), so what they DREW is gone like a delivered job's
+  and is not added back (`_order_plan.drew`). Second check 2026-12-20:
+  added back, an outside job's inputs read as still in the hangar while
+  its output already counted; where they are list items themselves
+  (Genetic Safeguard Filter is built from three of them) they dropped
+  off the list, their rows set out to build the orders' share in-cycle,
+  and the Buy list stood 30B higher until the job was delivered. Which
+  units those are is the schedule's own answer, so it is worked out
+  again without their draw until the answer stands still — it can
+  only grow, and no type counts for more than is in flight of it (one
+  working on every plan with nothing built ahead in flight, two for one
+  outside job, three for an item and its input together; a backstop of
+  `_AHEAD_PASSES` = 12 logs a warning). A job only partly ahead (it makes more than
+  the list asks for) keeps the rest of its draw: the whole job's, less
+  what a job of the ahead runs alone would have drawn;
+* less the purchases that have LANDED: what the run's purchase record
+  holds of the type bought since the run first carried an order
+  (`store.run_purchased_units`, `index_run.orders_since`), as far as the
+  stock itself has grown since — past the highest it stood at any plan
+  of the run (`index_run.orders_stock`), so units that leave and come
+  back are no purchase arriving. A unit inside a hull job in build that
+  the run's record has the line BUY counts as bought whether or not
+  ESI's wallet shows the purchase, and that figure is kept on the run
+  while the jobs are in build.
+
+The pass the orders are scheduled against is the pipelines' plan as the
+cycle found the hangar too — nothing of this cycle installed — and the
+draw it expects of each stage (`_standard_draw`: what is spare is what
+the hangar holds beyond target and that draw) is measured against the
+same stock. So the schedule — each line's record, and its cost — is the
+same before the purchases land, after them, and after the sitting; the
+plan's ROWS work out from the hangar as it stands what is still to buy
+and to install (a stage installed is in flight, and the row plans none
+of it again). Derived from the hangar as it stands instead, a line's
+"bought" turned into "taken from stock" the moment the purchase landed
+— its cost fell by the whole premium of a date-forced purchase (116B of
+981B on the user's three orders after buying the Buy list) — spare stock
+appeared out of the purchases, and after the sitting the stages just
+installed were scheduled, and their inputs bought, a second time: their
+output read as stock an earlier need could take, the inputs they drew as
+missing (the Buy list of the user's three orders went from 4.3B to
+54.7B, 509 shares moved, and the build-ahead list came back for the
+index just installed).
+Where the orders alone fill a pool in a run, a later line's stage goes a
+run earlier and its output is held the extra run. The **earliest
+feasible index** is the smallest target whose schedule buys nothing the
+date forces (probed against the same pools — one LINE at a time, at
+its turn: an order moved there can still force purchases, on its own
+lines or on another order's. What an index would force for the ORDER is
+`engine._order_target_options`: `orders.premiums` over the whole
+schedule with that order's lines at each index from the run being
+planned to one past its longest chain — user ruling 2026-12-20). An
+order never claims finished hulls for its own: its hulls are always
+built. As an INPUT of another hull a pipeline's finished hull is working
+stock like any other (the line is warned `hulls`); the hulls executed
+runs started for the lines of orders still OPEN, and those credited to
+due lines this cycle, are the orders' ships — off `free` and `spare`
+(`_OrderContext.ships`) and off what the run's jobs may draw
+(`PlanItem.order_ships_qty`, `_job_stock`; user ruling 2026-12-20). So
+are the hulls started early for a line NOT YET DUE (the run cannot
+settle them, the line says so). And they are no chain stock of the row
+that holds them: a stage's deficit and its low-stock test are sized
+without them (`_chain_stock`), a dual-role final's free stock likewise
+(`_final_wave`) — check of 2026-12-20: kept from every job but still
+counted as the row's stock, a pipeline whose chain draws that hull
+neither used them nor re-made what they stood in for. With no line
+owed a hull any more there is no order context, and the orders still
+OPEN keep their ships on the rows all the same (`_idle_order_ships`,
+stamped before Phase 4 — second check 2026-12-20: the reservation
+ended with the last hull job, and a pipeline built from that hull
+planned to draw the order's finished ones until they were handed
+over). A stage the PIPELINES also make is packed in the schedule as
+their row installs it — the row's Runs / BPC on the schedule's probe
+(second check: an Archon stage sized at the time window alone was 3
+jobs of 6 where the row installs 18 of 1; with the game's once-per-job
+rounding the run built 195 Capital Drone Bays for 198, and an order's
+own hull started a run late for want of them). That reaches a stage
+on a PIPELINE's row only: where no pipeline builds the type, the stage
+is packed by the window (§11 limit (44)).
+What an executed run built of a hull type as a line's STAGE is off the
+pool its hull jobs are credited from (`_order_hull_settlement`): with
+no pipeline building the type those units were handed to a later line
+of that hull as its early hull jobs — its "ships" — and the line the
+stage was built for could not start (same check).
+
+**In the plan** (`plan_index_run`): `_order_context` reads the lines the
+run plans for before anything expands; the order hulls due in N join the finals
+for every "is this a final?" that decides a purchase (`_final_types` —
+never bought, never rounded up, the order's runs first in the install
+check) while the
+stockpile arithmetic keeps the pipelines' finals alone. The production
+blacklist is ignored for such a hull by the ORDER's own expansion and by
+its own chain cost only: the pipelines' expansion still buys a type the
+blacklist names, with nothing under it in their chains (the row is made
+buildable for the order's units by `_apply_order_plan` —
+`order_std_bought`, below).
+After the standard Phase 4 (its targets tell spare stock from working
+stock) `_order_plan` schedules and `_apply_order_plan` stamps the rows,
+adding the whole chain of every line with a stage in N or units held
+through it (so every stage has a price and a fee on record in each run
+the line is live in); Phase 4 then runs again with:
+
+- `order_hold_qty` — **a reservation is a raised target**: ESI cannot
+  tell units apart, so the units the orders need on hand after N's
+  installs (built for a line and not yet used, its own stock, its spare
+  claim) sit on top of the row's target and the deficit follows — on a
+  pipeline's FINAL too, where the hold joins the component share
+  (`wave left + max(0, component share + hold − free stock)`; a final's
+  deficit never read its target). Working stock is never held ahead;
+- `order_qty` — the order's part of a hull row's wave: exact, on top of
+  the pipelines' request, sized in exact runs beside the pipelines'
+  whole copies (`_size_jobs`); installs credit it first (`_order_wave`).
+  On a row that is no pipeline's final the installed part comes off the
+  stock only as far as the stock goes — hulls installed, delivered and
+  handed over are in neither figure, and must not read as a deficit;
+- `order_runs` — the runs the orders need started on the row in N: in a
+  contended pool their jobs take slots before finals, unpriced
+  contenders and the MILP, and the install check serves those RUNS in
+  its first pass, ahead of the pipelines' finals — the row's standard
+  runs with the pipelines' own, a final's by its return and an
+  intermediate's in proportion (`_ration`, review 2026-12-18: served
+  whole, a shared row's pipeline runs took the stock bought for another
+  order line). On a row carrying an order's hull jobs, a job holds the
+  runs its line packed into it (`_runs_in_jobs`), whatever the row's
+  window;
+- `order_drawn` / `order_buy_qty` — a buildable an order's job draws in
+  N, and of that draw the units the schedule says are BOUGHT for the
+  order (a tight date forces the item and the stock does not cover it
+  — `order_forced_qty` — or the market beats building it —
+  `order_market_qty`). The date-forced part is the build-ahead list's
+  and is NOT bought by the plan (user ruling 2026-12-20): it is
+  `order_ready_qty` (`_order_ready`), counted on wherever the plan asks
+  what will be there — the slots (`_allocation_availability`), the
+  feedback loop, the install check (`_final_availability`), the
+  low-stock test — and priced in the row's fill, with its own part of
+  the venue split kept apart (Phase 7.5): the plan, the order's cost
+  and the thin-book flags are what they were with the units on the Buy
+  list (taken off and nothing else, a row only the list brings kept its
+  best quote and the orders' cost read 32.5B low; netted out of the
+  plan, the order's jobs could not start). Also of a pipeline's final
+  and of a type with no market, which nothing can buy — a final's own
+  deficit nets them as a stage's does (check of 2026-12-20: counted on
+  and built again by its row). ALL of the list's units are counted on,
+  the part the order books do not hold included: the list is to be
+  bought or BUILT ahead. What jobs started THIS CYCLE are bringing of
+  the type — out of the stock the schedule is worked out against, in
+  the row's stock (`order_in_flight_qty`; the due lines' own hull jobs
+  apart: they are ships) — counts against the date-forced units, like a
+  purchase that has landed: before the sitting that is an outside job
+  building the item ahead, and it is off the build-ahead list too
+  (`_order_prebuild`'s `in_build`, named on the page). Counted as stock
+  on the row AND as list units still to come, the row built less, the
+  install check read jobs installable the hangar could not feed, and
+  the Buy list jumped the day the job was delivered. Phase 7 buys the
+  market's part, just in time — less what has been bought
+  of the type and has landed: ANY purchase of it since the run first
+  carried an order counts to the orders first, as the install check
+  serves them first (`order_buy_total_qty` − `order_landed_qty`: second
+  check 2026-12-19 — counted against the stock alone, a landed purchase
+  was bought again as the pipelines' gap)
+  and never more than this cycle's draw exceeds the stock by
+  (`_order_bought`) — ON TOP of what the row
+  buys toward its own target, whose build-or-buy split walks the rungs
+  behind the order's cheap units (review 2026-12-18: netted against the
+  row's own purchase, the row ended the cycle below target by it). What the order takes from the
+  stock leaves the standard jobs that much short, and **nothing is
+  bought for them** (user ruling 2026-12-17, "treat it like spinning
+  up"; the first build bought that gap too): the install check hands
+  the stock to the order's jobs first and rations the rest, and the row
+  re-makes what was taken by the plain rule (`target + draw − bought −
+  stock`), so the line catches up over the following runs. The schedule
+  flags such a line `stock` ("takes pipeline stock");
+- `order_std_bought` — a type the production blacklist has the pipelines
+  BUY, in the run an order's hull keeps its row buildable: the order's
+  units are built and what the standard jobs draw is bought just in
+  time, by the raw-input rule (draw × (1 + margin) − stock), as on every
+  other run. Without the flag the row built the pipelines' units too —
+  this cycle, so the jobs drawing them had none to install from.
+
+The composite extra-runs adder skips a composite only an order makes;
+`plan_steady_state` plans with `special_orders=False`. A persisted plan
+writes the run's order shares, the forward ledger and the lines'
+summaries in its own transaction (`_persist_order_plan`).
+
+**Cost** (`costing.order_line_cost`): each stage is priced in the run it
+happens in — `raw` / `buy` at what the run paid (its purchase lines
+where recorded, else the plan's price), `hull` / `build` at the install
+fee per unit its plan stamped, `stock` / `spare` at their lag vintage
+(the item's fee from the run before the draw, its inputs from the run
+before that, and so on), `own` at nothing (costed when built), `held` at
+nothing (a claim's record — the stock is costed in the run that uses
+it). A purchase is blended against the row's purchase basis, which
+counts what the orders buy on the row (`order_buy_qty`: their `raw` and
+`buy` shares) beside the cycle need — a row only an order needs has no
+cycle need, and its purchases were skipped once ▶ Update stock saw them
+land (review 2026-12-17). A stage a run's plan carries is an ACTUAL
+once the run is executed and PLANNED while it is open. A stage no plan
+carries yet — a run still ahead, the open run before it has taken the
+line in, a run executed without it — is an ESTIMATE: its purchases at
+today's order books, walked for what a plan of that run will buy of the
+type — the open orders' units on top of the row's own: the open run's
+planned purchase, or one cycle of the pipelines' need of a raw input in
+a run not planned yet (`order_estimate_totals`; `thin` = the units the
+books do not hold, priced at the last order walked — raised for a stage
+the open run carries too, where its row was left with unsourced units),
+its fees at today's (review 2026-12-18, second check 2026-12-19). On a
+row the pipelines BUILD the orders' purchases are blended over the
+orders' units alone (`purchase_basis`) — over the pipelines' cycle need
+as well, a date-forced purchase read cheaper once it had landed. The blueprint: the expected invention cost
+per licensed run (at `invention_vintage` once the hull's run is
+planned), or a bought copy's cost ÷ its runs; an owned original carries
+none. `costing.hull_cost` nets a row's `order_qty` out of the
+pipeline's installed, planned and ESI counts, order first — as far as
+the order's lines still exist (a line that is deleted leaves the
+row's figure, and its hulls are the pipeline's again — whenever it is
+deleted, also once the run is executed and the order delivered; the
+delete questions say so) — and
+with it what the row BUILT of the pipeline's final as an order line's
+STAGE (a hull that is another hull's input: the row's `build` shares),
+which is no hull the pipeline sells (seventh check 2026-12-20: on the
+user's run 5 the 18 Archons built for an order's Salvations were
+counted as the Archon pipeline's Units — a pipeline that had started
+none of its own). Built, not dated: the schedule dates a stage on a
+pipeline's final whether or not stock covers it, and the row nets it
+against its free stock — unsold hulls of an earlier wave, a closed
+order's hulls — and builds only the rest. The units netted are
+`store.stage_built`, read from the figures the row was saved at —
+`installed_qty + deficit_qty − wave_qty` (what went in and what is
+still to build, less the pipelines' wave and the orders' hull units;
+it stands as the jobs go in), capped at the share — so a stage the
+hangar covered takes nothing off, and a row short of slots or a
+sitting left short still counts the stage first (independent check of
+ruling I's build, 2026-12-20: the share taken whole, twelve unsold
+Archons in the hangar took the pipeline's own six off its Units — six
+hulls and 3.2B missing from run 5). Whatever else went in past the
+wave is the stage's too, up to the share (jobs the user added; the
+rest of a whole blueprint copy once a press after the sitting has
+re-rounded the wave — §11 Special orders (9)). Mark executed RECORDS
+the figure with the run's row (`run_stage_built`, §6): the shares it is
+worked out from go with the line when an order or a line is deleted,
+and read back from them alone the Salvation line removed after its
+jobs had drawn the 18 Archons put those 18 back on the Archon pipeline
+(943 hulls / 46.5B on run 5, where 925 / 36.9B is right).
+`engine._order_hull_settlement` and the Special Orders hint take the
+same figure off the jobs they read (`store.order_stage_built`; a due
+hull line's own jobs were otherwise credited to a stage nobody built —
+and after such a delete, to a later line as hulls started early). The
+HULL lines of a CANCELLED order are left out of the
+netting (user ruling 2026-12-20, question I, "books only"): the hulls
+a run started for it are the pipeline's on the Profit tab and the
+Index Runs list — they stand in the hangar and are sold as its output
+— while `engine.order_started` goes on crediting them to the line, so
+no plan moves (an order that is not open reserves nothing: ruling E
+had released them to the plan already). Delivered keeps them on the
+order; reopened, the order nets them again. What a run built as a
+cancelled order's STAGE stays netted: it may already be inside the
+order's own hull jobs (the same check — released with the hulls, 28
+consumed Archons and Thanatos and 14.4B of profit appeared on the
+user's run 5 at the cancel). So does a DELETED order's, once its run
+is executed — by the run's record; an order deleted while the open
+run still lists it leaves no record, and what that run then builds of
+its stage is the pipeline's, as its hulls are.
+
+**The Invention tab** (`engine.invention_stockpile`): an invented open
+line's copies — the runs still to START ÷ runs per copy, rounded up, no
+buffer; a hull job ESI shows started (this cycle's, order first, and the
+early ones) has used its copy —
+join the target of the pipeline section that invents the hull the SAME
+way (source and decryptor), else a section of the line's own at the
+line's choice (review 2026-12-18); `orders` lists the demand lines and flags one
+too close (the hull is due in N and the copies on hand do not cover it —
+lab time and lab slots are not modelled).
+
 ### Phase 8 — Cost lot bookkeeping
 
 > **Dormant since v1.5.** Lag-based costing (§10, v1.5 row) is the
@@ -3797,7 +4702,7 @@ confirmed open item (2026-08-20).
 | Market prices | Done — public ESI adjusted prices + cached regional orders + the structure market's best prices and sell ladders (`market.py`) |
 | Web UI | **Done** — dashboard, pipelines (bulk Excel paste incl. per-ship ME/TE), settings (globals + per-class build settings + tracked systems), characters (in-app SSO), index runs with buy/build/reaction lists, Multibuy export, wallet-vs-buy-total check, per-run Profit tab (lagged, on executed runs) + current-prices Profit page (v1.5) |
 | ESI guideline compliance | Done — central `esi_request`: descriptive User-Agent, error-limit backoff (X-ESI-Error-Limit / 420 / Retry-After), 5xx retry. Per-endpoint cache-expiry honoring deferred (snapshot volume is one pull per cycle) |
-| Test suite | 1548 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration) |
+| Test suite | 1915 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration, special orders — the pure scheduler, the engine glue, costing and the books, the tab and the run-page tags, the rulings and every review round's regressions, the standard plans held field for field against a golden file while no order is open, and the confirmation dialog's guard run in node) |
 
 First live index run (2026-08-15, Hulk ×8 pipeline): 78 items, 68 already
 covered by stock + 129 in-progress corp jobs, 0 builds (all slots occupied —
@@ -5119,6 +6024,89 @@ Tests 555 → 560 (`test_pinned_type_lets_another_ore_cover_the_rest`,
 `test_a_partly_wanted_batch_is_bought_only_when_it_beats_direct`,
 `test_thin_structure_book_splits_the_multibuy_like_the_venue_cell`).
 
+### v1.34.0 (2026-12-21): the Special Orders tab — one-off ship orders scheduled into the index runs ahead of the standard lines, with their own cost, profit and build-ahead list — commit 4d82e7a
+
+The user's request of 2026-12-17: large one-off orders for ships (378
+hulls across the first three) to be built beside the standard
+pipelines, in as few index runs as the chain allows, without the plan
+turning into a second buy list. Built on `dev` over 2026-12-17 to
+2026-12-21 and tried by the user on copies of production throughout.
+§2 feature 22 is the description; §7 "Special orders" the calculation;
+§10 the rulings, row by row; §11 "Special orders" the known limits.
+
+**The tab.** An order is opened with a name, a nickname (its short tag
+on the run lists) and ONE target index — the index run its hull jobs go
+in. Hulls are added afterwards: a hull, an exact quantity, a sale price,
+and blueprint figures that are the LINE's own (Runs / BPC, ME, TE, the
+Invention choice, BPC cost — a new line starts from what is on record
+for the hull's blueprint, else ME 0 / TE 0, and from then on nothing is
+read from or written to the Pipelines page). Each line and each order shows
+its cost, profit and margin; the header totals all open orders.
+
+**The index runs stay the master list.** The tab issues no instruction
+of its own. What an order needs in a run is on that run's Industry Jobs
+and Buy lists, on the same rows as standard work, tagged
+`order: <nickname>`; with no order due, a run's plan is the standard
+plan field for field (pinned by `tests/golden/standard_plans.json`).
+Saving an order never re-plans a run, and neither does an ESI update:
+the open run takes a change in on ▶ Update stock or Re-Plan @ Today's
+$$$, and the tab says while it has not.
+
+**The schedule** (`magoo/orders.py`, a pure scheduler over injected
+inputs; `engine.py` feeds and persists it). Every stage starts in the
+latest run that still makes the target, one index run of lead per chain
+level. Stock is taken only where the date forces it; a pipeline's
+working stock an order takes is NOT bought back (user ruling: "treat it
+like spinning up"). Spare stock is claimed only within reach of the run
+that uses it. An intermediate the market beats landed is bought, as deep
+as the order book holds below the build cost. An order's jobs take their
+slots before the pipelines' finals and the MILP; the slot pools stay the
+configured pools. ↻ Recalculate and every save work the schedule out at
+the prices the open run was decided at, so the tab and ▶ Update stock
+agree.
+
+**To have ready by index N.** One list for all open orders together:
+what could not be started early enough in an index run and stock does
+not cover. It is on no run's Buy list — the tab alone asks for it — with
+the cost to buy, the cost to build from raw materials, what building
+saves in ISK and percent, a Multibuy, and every job building it ahead
+takes.
+
+**Whose hulls.** A hull a pipeline also makes counts to the order first
+in its target run. An open order's started hulls are its ships — no
+stock for any job — until it is marked delivered. Cancelling or deleting
+an order moves its started hulls onto the pipelines' books (the Profit
+tab's Units and the Index Runs list) and changes no plan; a stage hull —
+one built as another hull's input — is counted as far as the run's row
+built it, and what a run built as a stage is recorded when the run is
+marked executed (`run_stage_built`), so the figure outlives the order.
+An order's sale carries no market fees.
+
+**Schema 16, one-way.** New tables `special_order`,
+`special_order_line`, `special_order_commitment`,
+`index_run_item_order`, `special_order_bpc_default`,
+`special_order_prebuild`, `run_opening`, `run_stage_built`; order
+columns on `index_run_item`, `index_run` and `settings`. The reference
+build gains `ref_type_market_group` (which blueprints are NPC-seeded),
+so the game data is re-imported once on the first launch. The ESI
+snapshot marks a delivered job's entry in `job_starts`.
+
+**Also.** Destructive buttons ask in an in-page dialog (`data-confirm`,
+`dialog#confirm`) instead of the browser's own prompt; the deficit
+dialog and the run pages carry the orders' tags and holds.
+
+**Reviews.** One independent review on 2026-12-17 (10 defects) and a
+second on 2026-12-18 (45 issues) were fixed over seven rounds; nine
+questions (A–I) were put to the user and ruled on 2026-12-20, and one
+more on 2026-12-21 (a deleted order's hulls are the pipelines',
+delivered or not). The last build went through four further independent
+find-and-refute checks, the final two reading "ship". 303 hand-written
+mutations of the new code are each caught by a test, and a 20-state
+buy-install-execute cycle on a copy of production plans identically
+with and without the changes where no order is open.
+
+Tests 1548 → 1915.
+
 ### v1.33.0 (2026-12-11): ▶ Update stock and Re-Plan @ Today's $$$ on the open run — its decisions are held until a previewed re-decision; contract sales carry no market fees — commit f389551
 
 Two questions from the user on 2026-12-11, both answered on a copy of
@@ -6015,12 +7003,561 @@ user's Windows machine against the live database.
 
 ---
 
+| Special orders — no purchase for the pipelines' gap (user ruling 2026-12-17) | An order that takes a pipeline's working stock on a tight date leaves the pipeline short for that run: its jobs wait and the stock is rebuilt, "like spinning up". Only what the ORDER itself is short of is bought | The first build bought the pipelines' shortfall just in time so their jobs still started. The user did not want purchases appearing on the Buy list on the order's account ("don't automatically put it on the buy list") — a stable buy list matters more to how they work (they buy for weeks, install once) than a run of full pipeline output. It also removes a cost that sat in neither side's profit figure |
+| Special orders — stock vs as late as possible (2026-12-17) | Build late: each stage starts in the latest run that makes the target; stock is taken only at the level the date forces, plus stock no pipeline needs | The stockpile is working stock (one cycle + the buffer): a unit an order takes while there is time to build it is a unit the standard line must rebuild or buy at once, for nothing |
+| Special orders — buy vs build (2026-12-17) | An order's intermediate the market beats landed is bought, as standard work is | The 2026-08-20 / v1.26 rule stands for order shares: cheaper, and it frees slots |
+| Special orders — a hull a pipeline also makes (2026-12-17) | Installs in the target run count to the order first; the pipeline gets the rest. The order's sale still shows in the Ledger as a pipeline sale | ESI cannot tell the order's jobs or sales from the pipeline's; the Ledger limit is accepted and documented |
+| Special orders — sale fees (2026-12-17) | None: profit is sale price less cost | An order is handed over by contract or directly — the v1.33 contract rule |
+| Special orders — reservations (2026-12-17) | A raised target on the row (`order_hold_qty`), not units hidden from stock | ESI counts a type, not units; the engine's one stock figure stays the hangar's, and a stage that never arrived shows as a deficit on the row it was meant for |
+| Special orders — one row per item (2026-12-17) | An order's work is a tagged share of the run's merged row, not lines of its own | `index_run_item` is one row per type and the game's jobs are merged too; the Index Runs pages stay the one list |
+| Special orders — blueprints (2026-12-17) | Decoupled from scheduling: the copy is assumed on hand when the hull job starts; invention demand lives on the Invention tab; bought-copy hulls are detected from the SDE (no market group on the blueprint, no invention source) with a per-line override | The user's spec; lab time and slots are not modelled anywhere |
+| Special orders — a delivered order and the open run (review 2026-12-17) | The open run keeps planning a delivered order it already carries until it is executed; a cancelled order is released at once | The run's shares are the order's cost record and the netting of its hulls out of a pipeline's count; a re-plan that dropped them lost both (the cost of a delivered order fell to its blueprint alone). Refusing "delivered" until the run is executed was the alternative — a reopened run would still have lost the record |
+| Special orders — hull jobs started early (review 2026-12-17) | Credited from ESI in the run that owes the hull: jobs started after the line was created, in a covered executed window, in a run with no standard demand for the type | Otherwise the owing run listed the hulls and bought their components again and the line stayed owed for good. The three guards keep a job from being someone else's: older than the order, unseen by ESI, or a pipeline's own |
+| Special orders — the hull blueprint's ME / TE (review 2026-12-17; **superseded 2026-12-18**: the line carries its own, below) | ~~A line writes `blueprint_setting` only for a hull no standard chain holds, and an owned original's only when the user changes it~~ A line never writes `blueprint_setting` | An explicit setting beats the intermediate defaults for EVERY plan: a pin written for a Covetor order changed the Hulk line's Covetor jobs and outlived the order — "no orders, identical output" broken by an order that no longer existed |
+| Special orders — every blueprint figure is the line's own (user ruling 2026-12-18) | Runs / BPC, ME, TE, the invention choice and BPC cost are columns of the line, entered on its row for EVERY hull — a pipeline's hull and a chain's stage included. Nothing is read from a pipeline after the hull is added (a new line copies the pipeline's figures once, as its starting point), and nothing is written on the pipeline or the blueprint. A plan runs the line's hull jobs at the line's figures: its own jobs on the row (`PlanItem.order_groups`: runs, jobs, ME per line; `_draw_calculator` draws them at the line's ME and the row's standard runs at the blueprint's), never sharing a job with standard runs; a row only an order builds takes the line's Runs / BPC and TE for its window | "I dont want it to pull from the pipeline input page. Make each input one that can be inputted on this page." The first build had a pipeline's hull follow the pipeline outright (one `blueprint_setting`, one merged row of jobs) — sound for the planner, but the order then could not be given its own copies, cost or research without editing the pipeline. Separate jobs is also what is installed: an order's copies and a pipeline's are different blueprints. Copying the pipeline's figures once keeps a new line's numbers where they were (verified on the user's capital order: cost and profit unchanged to the ISK shown) |
+| Special orders — the plan builds what still fits (user ruling 2026-12-18) | A stage that can still start in the run being planned or later is built; only what the date leaves no time for (and stock does not cover) is a date-forced purchase. The "cheapest cut" comparison is removed (`orders._LinePlanner._cover`) | The first build bought an item itself, in the run it was needed, where that cost less over building than the purchases building it forced further down. On the user's orders that dated the purchase of 88 finished Neurolink Protection Cells in index 5 in place of their three missing inputs in index 4 — 1.67B cheaper, and not what the user expects of the plan: "As a rule, instead of buying the plan will try to build starting the latest possible. Shouldent it only give a list for the next index?" With the rule gone, everything the index runs cannot make is expressed where it can be acted on: on hand at the next index |
+| Special orders — one build-ahead list for all orders (user rulings 2026-12-18) | One section, "To have ready by index N", for every open order together: the date-forced items with each order's share, buy cost against build cost, every job that builds them from raws (in steps, deepest first) and what those jobs buy, with one Multibuy. Worked out with the schedule, stored as one JSON row (`special_order_prebuild`), rendered as stored. The per-order dropdown of the same day is gone | "when I get large orders, I may decide to build the items from scratch outside of the index. I want a way to see what needs to be built initially that will allow the hulls to be completed on time" — and, asked whether per order: "should this be for all the orders back traced to the next index?" A batch of an input is built once for every order that needs it, and stock is handed out across orders in priority order, so only the sum is what is actually missing; the split by order stays on each row. JSON, not tables: it is a derived report rewritten whole with the ledger, read by one page |
+| ~~Special orders — what an order has to buy to make its index is one list per order (user rulings 2026-12-18)~~ superseded the same day by the build-ahead list above | No dropdown per hull; one per open order — "Materials to buy to make index N" — listing ONLY the purchases the date forces, summed over its hulls by index and item, with today's cost and a Multibuy block per index. Raw inputs and intermediates the market beats building are counted in one line and never listed. `Stage.forced` (and the `forced` column of the ledger and of a run's shares) records which purchases the date forces | "I also dont need the drop down for each hull. I want a drop down showing the materials that need to be purchased to make the index deadline" — "for the entire order"; then, on seeing a first version that listed every purchase with the forced ones marked: "the materials to buy to make index is items that cant be built from raw's or the stockpiles in the planned index's. AKA I would need to purchase outside of the index planning to make it in time." The question while buying for a deadline is what the deadline itself makes you buy; raws and market-beaten intermediates are bought by every run whatever the date — listing them hid the answer. A market-beaten intermediate is left out even where there would be no time to build it either: the plan never builds it, so no date makes it a purchase. The scheduler knew which purchases the date forced (`forced_buys`) but kept only the count: the flag is that fact per stage |
+| Special orders — a blacklisted hull (review 2026-12-17) | The order's units are built; the pipelines' draw on that row is still bought just in time | The exemption that lets the order build is the order's alone; left to the buildable rules the pipelines' units were built this cycle and their consumers installed nothing |
+| Special orders — the target index is the order's (user ruling 2026-12-17) | An order is opened with a name, a nickname and ONE target index; its hulls are added afterwards and all share it. The target stays the index run the hull jobs go in — the ships come out during that cycle, which is the index the order is delivered in | The user thinks of an order as one delivery, not a date per hull, and asked to open it before choosing hulls. Asked whether "deliver at index 6" meant hull jobs in 6 or in 5, the user chose 6: no schedule shift. The line keeps a copy of the target (the store keeps it in step) so the planner reads what it always read |
+| Special orders — a hull is set up like a Pipelines row (user ruling 2026-12-17) | Qty, Runs / BPC, ME, TE, the Invention select and BPC cost sit on the hull's row and save as they are changed; the BPC cost is the cost of ONE copy, spread over Runs / BPC. No blueprint "mode" to pick: the Invention select and the cost decide it | The user asked for the hull rows to work like the Pipelines page they already know ("invention dropdowns, bpc cost and so on"). The first build had a separate blueprint panel with a mode select and a cost per RUN — a second vocabulary for the same thing; per-copy cost with the same label as the Pipelines page avoids entering one figure two ways. Unlike a pipeline, an invention-capable hull starts invented (no decryptor): the request's Invention demand line must not wait for a click |
+| Special orders — nickname (user ruling 2026-12-17) | The order's short tag on the run lists (`order: <nickname>`), the name where there is none; the full name is the tooltip and stays on the Special Orders tab | A descriptive order name is too long for a badge on every Industry Jobs and Buy row |
+| Special orders — the install check serves an order's RUNS, not its rows (review 2026-12-18) | In the first pass only the runs that are an order's (its hull jobs still to start, the stages built for it); a shared row's standard runs go with the pipelines' — a final's by return, an intermediate's in proportion. A job on a row carrying an order's hull jobs holds the runs the line packed into it (`_runs_in_jobs`); a partial install walks the groups once (`_grouped_draw`) | Served whole, the Archon row's 6 pipeline hulls took Capital Drone Bays bought for the order and 7 of 10 ordered Nidhoggurs did not install — against "the order wins" and "nothing is bought for the pipelines' gap" |
+| Special orders — an order's purchase is on top of the row's own (review 2026-12-18) | Phase 7 buys the order's units — capped at what this cycle's draw exceeds the stock by — without netting the row's own market purchase; the row's build-or-buy split walks the rungs behind the order's cheap units | The feedback loop had already taken those units off the row's deficit: netted again in Phase 7, one purchase served both and the row ended the cycle below target (7.5B under-bought on eight rows of one run) |
+| Special orders — "the market beats building it" is as deep as the book (review 2026-12-18) | The scheduler buys the units the order books hold at or below the chain cost (`Pools.cheap`, per run, shared in priority order) and builds — or, where the date forces it, takes and buys — the rest | Ruling 2 keeps the v1.26 fill-aware rule for order shares; judged at the best quote, ~2,800 capital components were "bought" in later runs from books holding 64–134 units at that price, and nothing was built for them |
+| Special orders — a reaction's full window is the row's rounding (review 2026-12-18) | A line asks a saturating reaction for the runs it needs; the plan row rounds to full windows once. A reaction only an order needs runs no full window | Sized per line, two lines each demanded a window's inputs: working stock taken and 48,714 Dysporite (1.21B) force-bought for windows no job would run |
+| Special orders — estimates walk the order book (review 2026-12-18) | A purchase no plan carries yet is priced at the fill of the quantity the open orders together buy of the type in that run; the build-ahead list's cost to buy likewise; units the books do not hold are flagged (`thin market`) | At the best quote a 100-hull order of a thin item read 12.7% margin and planned at about 1% |
+| Special orders — spare is what this run's standard jobs leave (review 2026-12-18) | Spare = stock above target plus the run's estimated standard draw (`_standard_draw`), not one steady cycle's | A claim on units the pipelines were about to use, held for an order 36 runs away, made the row rebuild them at once (1.07B of purchases) |
+| ~~Special orders — hull jobs already started keep what they drew (review 2026-12-18)~~ Superseded 2026-12-19: "a line with hulls in build is planned whole" and "the sitting changes nothing", below | ~~For a due line's hulls installed this cycle the schedule neither takes nor buys their inputs again (`Pools.drawn`); the record of those inputs is the run's own, in proportion~~ | Re-planned after installing, a line asked for every component a second time — it took other lines' stock and put ~41B on the Buy list. Recorded as stock instead, the line's cost fell with the install |
+| Special orders — the schedule follows the runs (review 2026-12-18) | Mark executed, Reopen and Discard work the schedule out again; the tab says when it is older than the last ESI update or a failed save; a delete marks the run that still lists the order (`orders_removed`) | The stored ledger described the run as it was: slipped hulls costed nowhere (13.9B), a build-ahead list for an executed index, and a deleted order's 254B of purchases left on a run with no banner |
+| Special orders — the Invention tab and the pipelines' cost beside an order (review 2026-12-18) | An invented line shares a pipeline's section only where it invents the same way; a row the pipelines buy stays bought in their realized cost (`order_std_bought` persisted) | The line's copies were counted at the pipeline's runs per copy (5 for 40); a blacklisted hull an order built made the pipeline's cost drop the hull's price |
+| Special orders — what is bought for an order stays bought (second check 2026-12-19) | The schedule is worked out against the hangar as the cycle found it: less the purchases since the run first carried an order (`run_purchase`, `index_run.orders_since`) that have landed — as far as the stock has grown past the highest it stood at a plan of the run (`orders_stock`) — and what is still to buy for an order is its purchase less those. A purchase on its way stays listed; stock with no purchase behind it is stock | The user's normal cycle (buy, ESI update, ▶ Update stock): a landed purchase read as pipeline stock — the line's "bought" became "taken from stock" and its cost fell by the whole premium of a date-forced purchase (116B of 981B), and the pipelines' gap came onto the Buy list in its place (5–10B more to buy after buying everything). Taken as landed as soon as recorded, a purchase still in transit made the rows re-make it |
+| Special orders — a line with hulls in build is planned whole (second check 2026-12-19) | What the started hull jobs drew is added back to the stock the schedule sees (`_order_started`, `Line.started`); the line is covered as before the install and the part inside the jobs is marked (`started_qty`) | Shared out of the last plan's record instead, the record and the line's cost drifted with every ▶ Update stock (+364M over seven presses with 20 of 40 hulls in build), a line's own stock was handed out twice, and the job left to start came out a unit short per input |
+| Special orders — Recalculate at the open run's prices (second check 2026-12-19; kept by user ruling 2026-12-20, question B) | While a run is open, ↻ Recalculate, an order save and the run-following refreshes work the schedule out at the prices that run was last decided at (`web._at_run_prices`, `engine.with_price_inputs`); only Re-Plan @ Today's $$$ moves it. The tab names those prices beside the build-ahead list and says when the price cache has been refreshed since — the lines' cost estimates are at today's (third check) | Once "the market beats building" counted units of book depth the two price sets disagreed on the user's own data with no price move, and the "not on the run yet" banner came back after every save |
+| Special orders — an estimate is walked on top of the row's own purchases (second check 2026-12-19) | `order_estimate_totals` adds the open run's planned purchase of the row, and one cycle of the pipelines' need of a raw input in a run not planned yet | Walked for the orders' units alone, one thin input the pipelines also buy read 199M a unit where the plans paid 244M and more: Zirnitra ×100 showed +1.1% and planned at a loss |
+| Special orders — smaller corrections (second check 2026-12-19) | The build-ahead list prices date-forced units behind the cheap ones and drops what has landed; an order's purchases on a row the pipelines build are blended over the orders' units; the Buy tab counts them as purchases of the plan; a deleted order's hulls return to the pipeline's count; the slot trim cuts a shared row's standard jobs in their own class; lines share a reaction window's slot; a delete marks the newest run; the out-of-date panel covers "no ESI update since the sitting", ignores lines with nothing left to schedule and survives a failed refresh after a delete | Each was reproduced on the real data or a constructed case by the independent check and its verifier |
+| Special orders — the sitting changes nothing (third check 2026-12-19; **narrowed by the row on "this cycle's jobs" below: only jobs still in flight, since the run was first planned**) | The stock a schedule is worked out against is the hangar as the cycle found it for EVERY job of the cycle: what the jobs started since the cycle opened drew is added back (each job's own draw, from the ESI job starts), what they make is left out — an alchemy formula's credited output included — and the pipelines' pass and their draw estimate are measured against the same stock (`_jobs_this_cycle`, `_order_plan`, `_standard_draw`) | The user's sitting: every startable job installed, ESI updated, ▶ Update stock. The stages just installed for a later index were scheduled, and their inputs bought, a second time — Buy list 4.3B → 54.7B, 509 share rows changed (of 489 on the run), the build-ahead list back for the index just installed, every line's cost moved (all orders 990.8B → 972.2B) — and Mark executed froze that record. Now: shares, costs and the build-ahead list identical before and after |
+| ▶ Update stock — a split it makes is kept, and what was bought is counted over the decision's own quantity (2026-12-19; found by the special-order review in the rule as shipped in v1.33.0) | A row ▶ Update stock splits for the first time has its split added to the run's price set (`store.add_run_price_splits`), and the cheap units a decided row's purchases took are counted over the quantity the decision walked, not today's smaller deficit (`_market_split`) | With no split on record the saved book was walked from the top at every press: Capital Capacitor Battery under the orders, 233 to buy and 227 to build, still asked for 123 after 337 were bought and built none. And a decided row whose bought share exceeded its build share bought the cheap units again once its purchase had landed (Capital Sensor Cluster: 18 more, none built); with no order at all, buying the whole list left 0.48B on three rows — now nothing |
+| Special orders — "this cycle's jobs" are the ones still in flight, since the run was first planned (fourth to sixth round 2026-12-19/20, after the third, fourth and fifth check) | A job ESI shows delivered is history (`job_starts` entries of delivered jobs carry a third element; the wave rule counts them as before). The orders' cycle begins when the run was FIRST planned — the earlier of the run row's `opened_at` and the opening kept for the run's number (`run_opening`, written by every persisted plan; a Discard does not delete it), never before the last Mark executed; while no plan of the run has been made no job is set aside (`_order_cycle_cut`). The hull credit is taken first from the hull jobs that are not set aside. (Round four had the cycle begin at the open run row's `opened_at`: a run discarded and planned again after the sitting then lost every job of it — the fourth check's reproduction put 54B back on the Buy list. Round five took the last Mark executed unless ESI showed no job inside the executed run's own cycle: one stray, build-ahead or cancelled job in those weeks switched the Mark-executed-first handling off — the fifth check's reproduction: 107,668 units force-bought, 1,012.8B.) | Setting EVERY job since the cut aside took an item built ahead in the open run's cycle — the build-ahead list's own advice — back out of the stock (207 Capital Drone Bays built and in the hangar stayed on the list and on the Buy list), and with Mark executed clicked before the installs the executed run's stages came off the next run's stock twice (free stock 0, due lines scheduled late with 40B of forced purchases of units inside their own jobs) |
+| Special orders — smaller corrections (third check 2026-12-19) | The Buy tab keeps a row an order buys on BUILT for Required ISK, the badge and over-buying, and counts only its purchases as the plan's; growth is measured past the stock's high-water mark; the purchases inferred from hull jobs in build are kept on the run; the rest of a partly started line is packed at the line's runs per job; the slot trim keeps an order's stage jobs at the length they install at; `mixed` is the install check's own word; the build-ahead list walks today's book from the top; the out-of-date panel ignores an order with no hull, does not claim "the sitting's stock" where the last update saw the jobs, and keeps a mark after any failed refresh (read whenever a schedule is on record); a delete marks every run that carries the order; the invention label counts owners by key and never lists a section's own; and after the third check: a for-sale hold's hidden credit is not taken off the stock again, the build-ahead cost credits what has landed to the earliest purchases, the Buy tab's Purchased total leaves out the pipelines' own purchases on a built row an order buys on (and says so), a pool cut stamps the jobs left, and a price set of another format is not named as the prices used | Each was reproduced on the real data or a constructed case by the second independent check and its verifier; estimates-4 of that check (installing hulls from a part-bought list raises the Buy list) turned out to be the slot-pool rule on a full pool and an install the hangar could not have fed — §11 (34) |
+| Special orders — smaller corrections (fifth check 2026-12-20) | Of a composite's alchemy credit, ALL that a formula started this cycle accounts for is set aside, less only what the OPEN run's for-sale hold hides (`_cycle_credit`; the plan's own `holds.bites` are handed to the schedule); an alchemy formula in flight gives back what it drew; the Buy tab's row for a hull the pipelines buy beside an order reads Required as the pipelines' need plus the order's hulls and says whose purchase it is; a row whose order hulls are all installed quotes the plan's runs per job again; a price set with an infinity in it is refused like any malformed one | An older for-sale pile, delivered and reprocessed, has its hide taken out of the unrefined pool first — this cycle's chain formulas — and capped at what was left of the credit, the schedule set nothing aside: 316,703 Promethium Mercurite in flight read as stock on the user's data. The formulas' draw was never added back (their rows are added after the pass the orders are scheduled against), so after every sitting the orders read the fuel blocks low. A 2-hull order took the pipelines' 79 hulls out of Required ISK; the Special Orders page answered 500 for a set no build writes |
+| Special orders — the rulings of 2026-12-20: what stays (questions A, B and D) | An ESI update never works the schedule out (A); ↻ Recalculate and order saves stay at the open run's saved prices (B); the scheduling rule stays — build late, stock only at the level the date forces — although a later target can then force more than an earlier one (D): the tight warning says so where it happens, and each open order shows what every index it could be moved to would force, the whole schedule worked out again (`orders.premiums`, `engine._order_target_options`, `special_order.target_options`) | A: the user presses ▶ Update stock after an update, which works it out. D: letting a later target take the finished item from stock was prototyped on the user's three orders and re-checked independently — the pipelines use that stock in the run before and cannot re-make it (the same orders take its inputs), so the purchase came back one run later on the finished parts (Beyond 1 at index 5: 16.4B less to buy over building in run 4, 60.6B force-bought in run 5, and a build-ahead list for the index already due); taken at once and held, it cost the pipelines that run's capital hulls (55 runs, 37B of margin). A line's own "earliest without buying" probe could not carry the advice: it read 5.8B where moving the order cost it 15.3B and another order 10.8B more |
+| Special orders — the build-ahead list's items are off the Buy list, and the plan counts on them (user ruling 2026-12-20, question C; "Yes, keep counting") | What the date forces an order to get is asked for on the Special Orders tab alone. The run's plan counts on it — `PlanItem.order_ready_qty`, never inside `recommended_buy_qty` — in the slots, the feedback loop, the install check, the low-stock test and the fill; the Buy tab and the run page say how many items, and the list has a Multibuy of its own | The user builds such items ahead outside the cycle, or buys them from the list: on the Buy list as well they were bought twice (66B for one item). Netted out of the plan altogether, the order's jobs could not start, their slots went to the pipelines and 204B of other purchases took the list's place; taken off the purchase and nothing else, the orders' cost read 32.5B low. On the user's three orders the Buy list went from 845.4B on 178 rows to 589.3B on 151, every other figure of the plan, the schedule and the cost unchanged |
+| Special orders — another order's ships are never an input (user ruling 2026-12-20, question E) | A pipeline's finished hulls may be taken as an input on a date-forced level, flagged `takes finished hulls`; the hulls started for the lines of orders still open are off the schedule's pools and off what the run's jobs may draw (`_OrderContext.ships`, `_job_stock`) | A Salvation line due now took the Archons built for the order beside it — each a capital hull, consumed without a word. The user would rather pull from the standard lines than buy |
+| Special orders — bought stock stays costed as built; a missing install fee is the next run's (user ruling 2026-12-20, question F) | `costing._fee_filled`, in both walks (`hull_cost`, `order_line_cost`): read-time, nothing stored | Every "unpriced" mark on the Profit tab (4 lines × 40 pipelines × 2 runs) and on all the order lines came from run 1's four fuel-block rows, bought with no fee on record; it cannot recur (a bought buildable carries a fee since run 2). Pricing bought stock at what was paid was prototyped twice: the plan's fields read "bought nothing" once the purchases land and ▶ Update stock is pressed (178 buy rows → 1), and ESI's purchases cannot be assigned to the cycle they fed |
+| Special orders — a ship nothing is known about starts at ME 0 / TE 0 (user ruling 2026-12-20, question G) | `engine.order_default_me_te`: the blueprint's setting, else 0 / 0 for a bought copy, else the chain's figure for a hull a pipeline's chain builds as a stage (the developer's reading of the ruling), else 0 / 0 | ME 10 entered for a blueprint that is really ME 0 buys a tenth too little and the hull jobs cannot all start; 0 / 0 for a researched one only buys too much |
+| Special orders — the independent check of the rulings' build (2026-12-20) | An open order's ships are no chain stock of the row that holds them (`_chain_stock`, `_final_wave`), and hulls started early for a line not yet due are ships too; what jobs started this cycle are bringing of a type counts against its date-forced units — on the build-ahead list (`in_build`) and on the run's row (`order_in_flight_qty`); a pipeline's final on the list is not built again by its own row; the install check counts on ALL of the list's units; a late order's what-if row for its own index is the schedule as it stands; on an executed run the "to have ready" line, badges and tile are a record | Three checkers and three verifiers on the build of rulings C–G: 14 findings, 2 major. One changes the user's own plan from run 5 on (Beyond 1's 40 Archons no longer stand in for the Archons Beyond 3's Salvations are built from: about +21B on run 5's Buy list, and all 18 Salvations start at index 6 where 6 did); the others need build-ahead use or a shape the present orders do not have. Ruling E had kept an order's ships from every job and left them in the row's stock: a pipeline whose chain draws that hull neither used nor re-made them. Ruling C counted an outside build-ahead job's output twice while it was in flight — as stock on the row and as list units still to come — and the list went on asking for units already in build |
+| Special orders — the second check, of the first check's own fixes (2026-12-20) | A stage the pipelines also make is packed as their row installs it (the row's Runs / BPC on the schedule's probe); what a job is bringing for the build-ahead list has drawn what it drew — the schedule is worked out again without that draw until the answer stands still (`_AHEAD_PASSES`); an open order's hulls stay its ships once every line is started (`_idle_order_ships`); the spare estimate and the purchase rules of a hull row the pipelines buy leave the ships out; on the pages an order says when its started hulls have left the hangar, `mark delivered` asks while they are in build, a row's tag names the units in build, the deficit dialog names the ships and an order's hold, and an executed run's panel and badges are a record. A THIRD check of that round (three checkers, three verifiers) then found the new hint crediting the wrong order on the user's own data — fixed: each line is read from the jobs of the run that started its hulls — and the row tags still sending the user to the list for units already bought (now: in build / to have ready / bought and in the hangar; a record on a closed run); the dialog's script is run in node by `tests/test_deficit_dialog.py`. Its other lanes (12 findings in all, 2 major) confirmed the round's claims on the user's cycle — the sitting changes nothing with the list had ready, the +1.119B of the stage-packing fix is exactly what the one-run jobs draw, no order hull is short through run 7 — and found two older defects off that cycle: with a hull's pipeline paused, a stage built of that hull was credited to a later line as early hull jobs — fixed (`_order_hull_settlement` takes a run's stage units off the pool) — and a stage on a row only the orders build is packed by the window where the row installs it on the hull line's copies — a rule for it was built and, after a FOURTH check (two checkers, two verifiers: 8 findings, 1 major) found three defects of its own in it, backed out and written up as limit (44). That fourth check also found the hint still blaming the wrong order, row tags calling units bought that the schedule no longer asks for after an order save (they say the schedule has moved on), and the dialog's whole-copies sentence on a wave that only an order's units raise. The loop that settles what is built ahead runs until it stands still. A FIFTH check (one checker, one verifier: 4 findings, none major) found the hint's replacement rule wrong again for two orders of one hull at one sitting: the hint no longer credits a shortfall to any one order (per hull type, shown on every open order that holds finished hulls of it, with what of it must be that order's own). A SIXTH (hint lane: 6 findings, none major, the numbers true on every state the index rule allows) had the badge's count worded as a floor, the netting of a run with no job record corrected, and the line started in two runs and the mixed-record case pinned. Documented, not changed: a sitting without the list ((22)), inputs bought on the run for an outside job and a job larger than the list ((10)) | Three checkers and three verifiers on the first check's fixes: 19 findings, 3 major. (1) Older, on the user's own orders: with the game's once-per-job rounding an Archon stage packed by the time window drew a few Capital Drone Bays more than the schedule had built, and one Nidhoggur of 60 and one Zirnitra of 100 started a run late — read as rationing slack until a verifier emptied the hangar on paper. Run 4's Buy list is 590.465B with the fix (was 589.346B). (2) Caused by the first check's own fix: an outside job's output counted against the list while its inputs were still added back; where the inputs are list items themselves the Buy list stood 30B higher until the job was delivered. (3) An order handed over and not marked delivered goes on reserving its hulls — which also keeps ANOTHER order's line from that hull type and has the row make them all again (40 Archons, some 60B): ruling E stands, the order now says so |
+| Special orders — spare stock is claimed only within reach (user ruling 2026-12-20, question H) | A line takes stock no standard line needs — and a claim an executed run held for it — only from the last plan in which building the item instead would have to start (`orders.in_reach`: need − lead − the depth of the item's own chain ≤ N); a type outside every standard chain at any distance; a remembered claim its line's walk leaves unused lapses; where the rule would cost a line more than taking the stock (the orders' own jobs fill a slot pool and a build is pulled earlier) the line is planned without it (`orders._plan_line`) | Claimed for an order many runs away, the claim was held run after run, and a hold is a raised target: the pipelines re-made the stock at once and bought its inputs (the user's three orders moved to index 40: 939 units held, 0.43B of the next three Buy lists bought some 30 cycles early, the units idle until then). With ONE order far off and the others near the effect is larger: the old rule claimed for the far order the spare stock the near ones leave, and the next single run's Buy list was 12.7B (Beyond 3 the far one, at index 12 or 40 alike) to 21.0B (Beyond 1 the far one) higher — which order is far decides it, not how far; a shift in timing and composition, not a saving. Within the depth of the chain nothing changes — the user's orders at their real targets plan identically — and a far order leaves the standard plan as it is. "This run or the next only" (need ≤ N+1) was measured and dropped: it starts a deep item's inputs before the item itself may be claimed (0.108B bought a run earlier for orders at index 6). Under either form stock goes to the line whose need comes within reach first, whatever its order's priority, and is then held for it (§11 (30)). The draft was checked independently twice before it went in (2026-12-20: three minor findings on the rule and one on the docs, then five and two) — the walk without the rule, the claims that lapse and the tie-break on forced units come from those checks — and once more as applied (two nits, both wording) |
+| Special orders — a cancelled order's started hulls go to the pipelines' books (user ruling 2026-12-20, question I: "Yes, books only") | `costing.hull_cost` leaves the HULL lines of cancelled orders out of what it nets from a pipeline's count (the order's hulls on the row — not what the run built as its stage, see the next row): the Profit tab's Units and profit and the Index Runs list count them as the pipeline's. Nothing else moves — `engine.order_started` still credits them to the line, a hull no pipeline makes stays plain hangar stock, no plan changes. With it: a cancelled order's heading shows what was spent and no profit; `reopen` asks first where runs started hulls for the order; both confirmations of the order form go through `dialog#confirm` | On an executed run cancel was delivered under another name: the 80 Archon, Phoenix Navy Issue and Moros Navy Issue hulls of the user's Beyond 1 stayed on the cancelled order's books and their pipelines read 0 built, `short` (run 4: 885 hulls / 75.9B against 965 / 128.3B), although they are sold as pipeline output and the Ledger books those sales as the pipelines' — and it depended on timing (cancelled before the run's last press, the pipelines had them). Also handing a hull no pipeline makes to another open order of it ("books plus the Nidhoggurs") was measured and not taken: 13.6B off the next run and 9.9B back on the one after, the other order still charged in full, and a reopen then takes the hulls back from an order that has built on them |
+| Special orders — a stage is counted as far as the row built it; a cancelled order keeps its stage (independent check of ruling I's build, 2026-12-20) | `store.stage_built` — `installed_qty + deficit_qty − wave_qty` of the row, capped at its `build` shares — is the ONE figure `costing.hull_cost`, `engine._order_hull_settlement` and the Special Orders hint take off for a stage (`store.order_stage_built`). `hull_cost` nets it whatever the order's status; only a cancelled order's hull shares are released. The cancelled line's note, the `spent` title and the reopen question say "where a pipeline makes that hull"; the Profit card's over-plan note names a cancelled order as a reason; an order cancelled with no executed run reads `nothing started` | The share is what the SCHEDULE dated; on a pipeline's final the row nets it against its free stock and builds the rest (elsewhere the scheduler claims the stock itself, role `held`, and the share is the built part). Taken whole, a stage the hangar covered took the pipeline's own hulls off its Units with every order open (twelve unsold Archons: 0 of the pipeline's 6 counted, 927 hulls / 40.1B on run 5 against 933 / 43.3B) and a due hull line's jobs off its credit; released at a cancel, stage hulls already inside the order's hull jobs were counted as the pipeline's (+28 hulls, +14.4B on run 5). The row's own figures were chosen over a new column and over the run's allocated runs: they keep "the stage first" on a row short of slots or a short sitting (limit (9)) and leave a whole-copy overbuild with the pipeline. Not taken: netting each order's CREDITED hulls instead of its planned ones (limit (36): two orders of one hull in one run, a short sitting) — the count would then read the settlement for every card |
+| Special orders — what a run built as a stage is recorded with the run; the page asks the RUN whose hulls a pipeline counts (second independent check of ruling I's build, 2026-12-21) | Mark executed writes `run_stage_built` — one record per plan row, written once (`store.stamp_run_stages`); `costing.hull_cost` reads the row's record before working the figure out, `store.order_stage_built` lays the records over what it works out. `web._order_hull_books`: of a line's started hulls, the ones a pipeline's count takes are those of runs the hull's own pipeline was attributable on (`index_run_item_pipeline`) — the cancelled line's note, the cancel message (it now counts them) and the reopen question follow it; a cancelled order no executed run recorded reads `nothing on record`; the short-count note on a Profit card names an order's hulls and input hulls. `tests/test_confirm_guard.py` runs the guard against a dialog that does not block, both event phases with the spinner listener, Escape and Enter | The stage figure was read from the orders' shares, which cascade away with the line: removing a line — the documented way to hand back part of an order — or deleting a delivered or cancelled order to tidy the list, after the consuming sitting, restated the executed run upward (18–28 hulls, 9.7–14.4B on run 5) and, where no pipeline built the stage type, credited the consumed units to a later line as early hulls. A column on the plan row was the other way to keep it; a table keyed by the row is additive and needs no scan. Recording at Mark executed (not at the delete) covers every way a line can go, and leaves an order deleted while the open run lists it with no record — its stage, built for nobody, is the pipeline's. Not done: telling a stage that was used from one still in the hangar (ESI cannot say whose hull job drew a hull) — a stage built in an executed run stays off the pipeline's count either way (limit (36)). Tried and taken out: bounding the figure by the stock the cycle found (the orders' hold less the free stock before the cycle's jobs), which would make a whole-copy leftover no stage at every press — with an order's own hull job drawing the same row that cycle the stock is not free, and the bound read 1 of a stage of 3; the whole-copy case stays limit (9). `pipeline_hull` had asked the pipeline table, so a pipeline added after the run — or paused when it was planned — made the page promise a count no card shows |
+| Special orders — the third check of ruling I's build (2026-12-21): early hulls, shared rows, what a delete does to the books | `engine.order_hull_runs` says how many of a line's started hulls were started EARLY (`early`); `web._order_hull_books` → `(taken, plain, shared)`: early hulls are plain (no pipeline's chain held the hull in the run they started in — that is what makes them the order's), the rest are a pipeline's where the hull's own pipeline is attributed on the due run's row, and `shared` where another pipeline is attributed on that row too. The cancel message, the cancelled line's note and the reopen question hedge the count where `shared`; "no pipeline has this hull on its books for the run" replaces "was making"; the order's delete question and the line's remove question name the hulls a delete puts on the pipelines' books — "although handed over" for a delivered order; where hulls have started the open order's question no longer advises a cancel "to keep its figures" (a cancel moves the same hulls: it keeps the order's history), and both questions say "share" on a row two pipelines share (fourth check, the same day: wording only). `tests/test_confirm_guard.py` builds its dialog from base.html's own markup, finds nothing for a selector the markup does not have, and counts an exception in the guard as a failed case | Both lanes of the check would ship the round; these are its named changes. Early hulls had been asked of the DUE run, where the hull's pipeline can have a card that never counted them (paused in the run they started in); on a row another pipeline is attributed on, each pipeline that makes the hull counts its share of the installs, rounded up, and a chain that only draws the hull counts none — the cards move by a hull more than the order's count (two pipelines of the hull: the older pro-rata rule, their sum can pass what ESI shows by a hull) or by far fewer (a chain's share of the row is on no card); a pipeline deleted since has no card. Left as documented limits: the due run's Units read short by a line's early hulls while its order is open (`hull_cost` would have to read the settlement for every card), and a stage on a row no pipeline builds whose jobs were delivered and collected before a ▶ Update stock that came before Mark executed (limit (9)). Put to the user and RULED the same day (next row): deleting a DELIVERED order puts hulls that were handed over on the pipelines' books (run 4 of the review data: +80 hulls, +52.4B), and the delete question says it |
+| Special orders — a deleted order's hulls are the pipelines' on the books, delivered or not (user ruling 2026-12-21: "What it does today is good") | Deleting an order, or removing a line, takes its shares with it, and `costing.hull_cost` nets only the hull units of lines that still exist — so the hulls runs started for it count as the pipelines' on the Profit tab and the Index Runs list from then on, whatever the order was: open, cancelled (they were there already) or DELIVERED. The delete and remove questions name them ("— although handed over" for a delivered order). What a run built as the order's stage stays off the pipeline's count, as at a cancel (the run's record). No code changed with the ruling; `test_a_deleted_orders_hulls_are_the_pipelines_whatever_it_was` pins it | Asked after the third check measured it: a delivered Beyond 1 deleted to tidy the list restates run 4 by +80 hulls / +52.4B — hulls that were handed to the customer. The other way was put to the user and not taken: keep a delivered order's hulls off the pipelines' books after a delete, by recording them with the run's row as the stage is. A delete means the order never was, and its hulls are the pipelines' output; keeping the order keeps them on its own books |
+| Special orders — hulls on hand (2026-12-17) | Never claimed: an order always builds its hulls | The target index is defined as the run the hull job starts in; finished hulls of a pipeline are bound for sale |
+
 ## 11. Open Items
 
 - ~~Capital ship handling~~ — resolved: exact-quantity builds, structure-market
   sell quotes, and a dedicated fee pair all exist (v1.5/v1.6 + 2026-08-15 row).
 - ~~Market price source~~ — resolved: ESI throughout (adjusted prices, Jita
   4-4-filtered regional orders, v1.6 structure market).
+- **Special orders — known limits** (2026-12-17): (1) a hull a pipeline
+  also makes: the order's sale is read by the Ledger as a pipeline sale
+  (accepted, user ruling 3); (2) an order that takes working stock costs
+  the pipelines output: for that run their jobs start only as far as the
+  remaining stock feeds them (by user ruling, nothing is bought in its
+  place), and the line is only told so by its `takes pipeline stock`
+  badge and the run's `limited by` flags — the lost hulls are not
+  counted anywhere as the order's cost; (3) the order is costed the
+  stock it takes at that stock's vintage, as a pipeline hull's inputs
+  are — not at what re-making it later costs, and as the run it lags to
+  BUILT it also where that run bought it (user ruling 2026-12-20: a
+  missing install fee is the next run's, §7); (4) a line's own stock is
+  the plan's record (`build` less `own` rows of executed runs), not a
+  count of the hangar: a stage the user never installed shows as a
+  deficit on the row it was meant for and is made up there. Only the
+  hull job's own draw is settled against the job record — a run that
+  starts fewer hulls than it owed leaves that share of the components
+  the line's own and costs only the started share
+  (`engine.order_hull_runs`); (5) an order
+  hull that is also an intermediate of a standard chain is treated as a
+  final for the one run it is due in (buildable, never bought, exact) —
+  the standard share of that row follows; where the blacklist has the
+  pipelines buy it, only the order's units are built and the rest is
+  bought as usual (`order_std_bought`, review 2026-12-17); (6) the
+  Invention tab's "too close" is one test (due in the run being planned,
+  no copy on hand): lab time and lab slots are not modelled; (7) slot
+  levelling only looks at the orders' own jobs — a pool the pipelines
+  fill is the allocation's business, where the order's jobs go first;
+  (8) a job longer than the window is not netted from later pools (the
+  standing ruling R2), so an order's multi-cycle stage holds a slot the
+  plan still offers; (9) hull jobs started early are recognised only
+  where ESI can speak for them and nobody else could own them (§7) — an
+  early job of a hull a pipeline's chain also holds, or one the logged
+  pulls do not cover, is not credited: start an order's hull in the run
+  that lists it, or move the line's target to the open run first. A line
+  not yet due is only WARNED of its early jobs and keeps building its
+  components until the target is moved. What a run built of the hull
+  type as another line's stage comes off the pool first — what the ROW
+  built of it (`store.stage_built`: a stage the row's free stock
+  covered takes nothing off): where fewer
+  jobs of the type went in than the run planned, the stage is taken to
+  be whole and the hull jobs short — ESI cannot tell a stage job from a
+  hull job of one type, so a stage share that was cancelled or never
+  installed reads as hulls not started (sixth check 2026-12-20: 18
+  stage Archons cancelled, the hull line read 22 of its 40 started),
+  and the plan makes the difference again as hulls. The same reading
+  takes whatever else went in past the pipeline's wave for the stage,
+  up to its share: jobs the user added on the row, and — on a final
+  built in whole blueprint copies whose stage the hangar partly
+  covered — the rest of the copy, once a press after the sitting has
+  re-rounded the wave (10-run copies, 6 requested, a stage of 18, 12
+  in the hangar: two copies go in; the pipeline counts 14 of the 20
+  where the run is marked executed straight after the sitting and 10
+  where ▶ Update stock was pressed first — none of the user's finals
+  that feed an order is built in copies). Two more of the kind (third
+  check 2026-12-21, both older than ruling I): while its order is open,
+  a line's hulls that were started EARLY come off the count of the run
+  that owed them although its jobs were not among them — a pipeline
+  that makes the hull reads short by them there (4 of its own in, 3
+  early: 1 of 4) until the order is cancelled, or it or the line is
+  deleted — the pipeline's own hulls then come back onto that run's
+  count, and no message names them; and a stage on a row no pipeline builds, whose own jobs are DELIVERED
+  and collected before a ▶ Update stock that comes before Mark
+  executed, is hangar stock to that re-plan — the schedule claims it,
+  nothing is recorded as built, and a later line of that hull is
+  credited its units as hulls started early (install and mark executed
+  at one sitting, as the cycle is meant, and it cannot happen); (10) the open run's record of a
+  line is derived again at every re-plan — from the hangar as the cycle
+  found it (§7: with what this cycle's jobs drew and without what they
+  make, less the purchases that have landed). It rests on ESI's records.
+  What was bought by an owner whose buys are not counted, or traded
+  outside the market and contracts, is stock like any other: the line's
+  record then says "taken from stock", its cost is the stock's vintage,
+  and what the order took from the pipelines' stock comes back onto the
+  Buy list as the pipelines' gap (units of it already inside hull jobs
+  in build are taken as bought, and stay so while the jobs are in
+  build). A purchase "has landed" as far as the stock has grown past
+  the highest it stood at an earlier plan of the run, so one that lands
+  while as much of the item leaves the hangar is not seen — the plan
+  goes on listing it, and is short by what left. A job's draw is worked
+  out from the blueprint figures on record and the job's run count: a
+  copy whose ME is not the one entered, or a job of a type the plan
+  does not hold (an alchemy formula the plan proposed is worked out
+  from its route's own blueprint), moves the stock "as found" by the
+  difference, and hull
+  jobs of a due line are counted as the schedule packs them rather than
+  job by job (a few units where they went in split differently). A plan
+  that carries NO order's share forgets the run's purchase tracking, so
+  an order added back in the same cycle reads what had landed for the
+  earlier one as stock. Only jobs still IN FLIGHT are "this cycle's".
+  One DELIVERED before the run is executed is in the hangar and counts
+  as stock from the next plan on — built ahead, that is the point; for
+  a job of the sitting delivered early it means the lines' records are
+  worked out again from that stock: other lines may take it as stock or
+  spare, shares, costs and purchases move, and an item can come onto
+  the build-ahead list for the open index (the user's cycle delivers
+  nothing before Mark executed). What a build-ahead job still in flight
+  is bringing FOR THE LIST has drawn what it drew — not added back
+  (second check 2026-12-20, §7); the rest of such a job, and any job of
+  an item the list does not ask for, is read as a job of the sitting
+  with its inputs added back (an input another line needs now can read
+  as on hand until it is delivered), and an alchemy formula's draw is
+  never split this way — one
+  started BEFORE the run was first planned, between Mark executed and
+  the next plan, is in flight like any older job: its output counts as
+  stock at once; inputs
+  BOUGHT on the run for a build-ahead job, seen landed by one plan and
+  used by the job before the next, go on being read as a purchase in
+  the hangar — the line that takes that input reads so much less stock
+  of it, and where that input is itself on the build-ahead list the
+  list asks for less of it than is needed, by what the purchase exceeds
+  the stock left, until the run is executed (check of 2026-12-20: 711
+  to 1,600 units short on three inputs of one outside job) — and the
+  rows set out to build those units in-cycle, a run late for the date:
+  on that job the Buy list stood 13.6B higher and the orders' cost
+  14.0B higher, in flight and delivered alike, until Mark executed
+  (third check). Bring the inputs of a build-ahead job in from outside
+  the run's purchases where that is possible. A job that makes MORE
+  than the list asks leaves the Buy list at its figure without the job
+  until it is delivered (1,000 for 664: 19.9B above the delivered
+  plan, which counts the 336 extra as stock): build what the list
+  asks. Where the inputs of a due line's hull jobs were brought in
+  outside the purchase record, the first ▶ Update stock after the jobs
+  start still reads the previous plan's record and the second settles
+  (0.08B, 40 rows on one constructed case). Mark executed BEFORE the installs — all of them, or part-way
+  through a sitting: the late jobs are history for the next run as long
+  as that run is first planned AFTER them (the orders' cycle begins at
+  a run's first plan, which a Discard does not move — §7); with the
+  next run planned BEFORE the last run's jobs go in — also where that
+  plan is discarded again: its first plan stays — they are taken for
+  the new run's sitting, and what they made for the lines comes off the
+  stock twice: the new run force-buys units that are inside those jobs,
+  and although its Buy list recovers once they are delivered, the
+  forced purchases stay on its record and in the lines' cost. The way
+  out is to Reopen the executed run and mark it executed again AFTER
+  the installs: a first plan older than that Mark executed is
+  forgotten, and the next run starts afresh. Either way they count as the
+  new run's WAVE — the wave counts from the last Mark executed — and
+  the lines due in the executed run are scheduled again, in build (the
+  cut's own limit: install first, then Mark executed). On the very
+  first run the wave counts from the run row's own opening, which a
+  Discard does move: a first run discarded and planned again after its
+  sitting has its finals planned a second time, as without an order;
+  (11)
+  marking an order delivered with hulls still owed stops it at the next
+  run — the open run that carries it still lists what it owes; (12) an
+  order's hull jobs are its own jobs on a row (2026-12-18), but the
+  row's WINDOW — the job time and Runs / BPC the standard runs are
+  packed at — is the row's one figure: on a row shared with standard
+  jobs it stays the blueprint's TE and the pipeline's copies for the
+  STANDARD runs (the order's jobs hold the runs their line packed into
+  them — review 2026-12-18; a row only an order builds uses the
+  line's);
+  two lines of one hull on a row the orders alone build share the first
+  line's TE and the tighter Runs / BPC; (13) the open run's Industry
+  Jobs line for a shared hull shows the row's totals — the order's jobs
+  and the pipeline's are one line, tagged, not two; (14) a line's cost
+  for stages the open run already lists is that run's record until its
+  next ▶ Update stock, so a figure changed on the order shows first in
+  the build-ahead list (the schedule) and in the cost only after it;
+  (15) the build-ahead list counts NO stock below the short items — an
+  input on hand is the pipelines' next cycle, so a job listed there may
+  be coverable from spare stock the list does not see; (16) its job
+  sizes and times are an index run's (the planning window): built
+  outside the cycle the same runs go faster over more slots in shorter
+  jobs — the list gives the slot time, not a calendar date, and the app
+  does not know when the next index sitting is; (17) it sizes exact runs
+  from the blueprint's own ME / TE and the facility figures of each
+  item's class — where the builds are done elsewhere the draws differ;
+  (18) buying only SOME of the short items and building the rest is the
+  user's sum: the job list is all of them built from raws; (19) where
+  two orders' jobs want the same stock in one run the install check
+  serves the hulls by their return and the stages by chain depth — not
+  by the orders' own priority (the schedule hands stock out in priority
+  order; the two only differ when stock falls short of the schedule);
+  (20) the order books are today's for every run — the schedule assumes
+  the cheap units are there again each run and does not count what the
+  PIPELINES will buy of them in later runs; an estimate adds the
+  pipelines' part as the NEWEST plan has it (a cycle that buys more of
+  an input than usual still pays more), prices raws direct where a plan
+  would cover part of them from compressed ore (it errs high there),
+  and under ▶ Update stock the cheap units are the run's SAVED book —
+  the row's own decided purchase of them is not taken off first; (21)
+  the estimate of what a run's standard jobs draw (`_standard_draw`,
+  what counts as spare) assumes every deficit is built, so it errs
+  toward calling less stock spare — except for what the alchemy routes
+  draw (their reaction rows are added later: fuel blocks can read spare
+  by up to that draw);
+  (22) the items on the build-ahead list are on NO Buy list and the
+  index's plan counts on them (user ruling 2026-12-20): nothing on the
+  run's own lists fails while they are not there — the install check
+  reads them as it reads a purchase — so a list that is forgotten
+  shows only at the sitting (the Buy tab and the run page count the
+  items and link to the list; left out on the user's orders, 41 of 90
+  order hulls could not start, and pipeline jobs that share an input
+  with them). On a row the Buy list ALSO buys, a purchase that lands
+  counts to the orders first: buying the Buy list's part first empties
+  the list's line and puts the order's units on the Buy list instead
+  (the two lists together are right either way; one such row on the
+  user's data), and where an item has cheap units (the Buy list) and
+  date-forced ones (this list), what lands counts against the cheap
+  ones first. The Buy tab prices a shared row's own units at the row's
+  fill over BOTH parts — the list's units are the tail of the walk, so
+  the Buy list's read a little dear. An item being built ahead is OFF
+  the list while its job is in flight — what jobs started this cycle
+  are bringing of a type counts against its date-forced units, on the
+  list (named under it as in build) and on the run's row, like a
+  purchase that has landed (check of 2026-12-20) — and is stock once
+  the job is delivered ((10)). The app cannot tell an outside job from
+  one of the sitting: after a sitting that installed the item's own row
+  but not the order's job that needed it, that row's jobs in flight
+  read as the item on its way — and their draw as gone, so the schedule
+  is worked out from the half-installed hangar for those units: the
+  lines' records move, level by level — the jobs that sitting started
+  of an INPUT of such an item are counted as on the way for the orders
+  too and named on the in-build line, although the input was never on
+  the list (the user's orders, the list not bought at all: three
+  levels down — Carbon Fiber, Thermosetting Polymer, Oxy-Organic
+  Solvents, Hypnagogic Neurolink Enhancer — 29 shares, 3.7B on the
+  lines' costs; the Buy list and the list themselves about as they
+  were). Only where the list was NOT had ready before the sitting: with
+  it bought or built ahead nothing of it is still forced and the
+  sitting changes nothing. What was bought for an outside job
+  inside the buying cycle is read as the pipelines' stock while it is
+  in the hangar. The plan counts on ALL of the list's units, also the
+  part the order books do not hold — that part can only be built: with
+  the list bought and not built, a job the short-on-stock panel reads
+  as fed may lack it. Stock built ahead for one line's date-forced need
+  can be taken as spare by an earlier line's later stage of the same
+  item (the lines take stock in priority order), which leaves that much
+  on the list although the earlier line could have built it in the run
+  — one more delivery of that size clears it (1,503 units on the
+  user's data); (23) an ESI
+  update never works the schedule out again — the tab says so and
+  ↻ Recalculate does (user ruling 2026-12-20: it stays so); (24) a
+  later target can force MORE purchases than an earlier
+  one (built late, a stage's deeper inputs are forced where the earlier
+  date took the finished item from stock) — the rule stays (user
+  ruling 2026-12-20, §10), the tight warning says so where it happens,
+  and each order shows what every index it could be moved to would
+  force: one order moved at a time, from the run being planned to one
+  index past its longest chain (nine at most, its own always among
+  them), the purchases over building at the quote ((27)) and the
+  pipelines' stock at chain cost — not the hulls the pipelines lose by
+  it. A line's own "earliest without buying" is a probe of that line
+  alone, against the pools at its turn: moving the ORDER there can
+  still force purchases, on it or on another order; (25) on a tight
+  date an order may take a PIPELINE's finished hulls as an input (the
+  line is flagged `takes finished hulls`), never another order's ships
+  (user ruling 2026-12-20): the hulls started for the lines of orders
+  still OPEN — and those started early for a line not yet due — are off
+  the schedule's stock, off what the run's jobs may draw, and no chain
+  stock of the row that holds them (a pipeline whose chain draws that
+  hull re-makes what they stand in for). An order whose hulls were
+  handed over but which is not marked delivered goes on reserving that
+  many: no job may draw that many of the type — ANOTHER order's line
+  built from that hull waits beside hulls standing in the hangar, and
+  the row makes every one of them again (40 Archons, some 60B, on the
+  user's orders: second check 2026-12-20) — and the pipeline's own
+  stock of the hull reads short by them. The order says so (`N hulls
+  not in the hangar — delivered?`, read from the last ESI update when
+  it is newer than the last Mark executed — each line's hulls from the
+  jobs of the run that started them (`web._order_hull_state`; third
+  check 2026-12-20: matched against every unit of the type in build,
+  an older order was told its finished hulls were still in build and a
+  later one that its hulls had left). What has left is counted per
+  hull TYPE — the hulls open orders have out of their jobs against
+  what the hangar holds — and shown on EVERY open order with finished
+  hulls of that type, up to its own number, with the other orders it
+  may belong to: two orders' hulls of one type are the same item, and
+  three rules in a row for crediting the shortfall to one order (oldest
+  first, the latest sitting's first, the newer of one sitting) each
+  told some order that its hulls had left while they stood in the
+  hangar (third to fifth check 2026-12-20). So two orders can show the
+  same missing hulls; marking the one that was handed over clears
+  both. The badge says in its own words what is sure: an order's
+  finished hulls less ALL the hangar holds of the type must be its own
+  (`at least S hulls not in the hangar — delivered?`; plain `N hulls …`
+  only where that is every hull the order has out of its jobs), and
+  where none must be it reads `at least N hulls missing from the hangar
+  — this order's or X's?` in the warn colour — every count a floor,
+  never the most that can have left (sixth check 2026-12-20: "S to N"
+  and "up to N" said the opposite). An order's own lines of one hull
+  share what is in build of it; two ORDERS of one sitting are each
+  given all of it, so with that sitting's jobs only partly out less
+  than has left can show. A run's planned stage share of the hull is
+  taken to be the part still running (as the settlement does, (9)): in
+  a sitting half done — that run's stage hulls already delivered and
+  used, its hull jobs of the type still running — the hint reads as
+  many of the hulls in build as gone, until the jobs are delivered. A
+  run whose jobs the logged pulls do not cover is read from what is in
+  build of the type at all, less what the record has running in its
+  own runs. Over all orders it is the least that can have left: a
+  pipeline's own finished hulls of the type, and another line's stage
+  hulls waiting in the hangar, stand in for missing ones — on the
+  user's orders 57 of 90 hulls handed over showed; an asset list that
+  lags the job list can show it for a hull just delivered; hulls
+  started early for a line not yet due are not in it. The question on
+  `mark delivered` names what the jobs of the line's own sitting still
+  have in build, that run's stage jobs apart — it may be a pipeline's
+  job of the same hull, or, where two orders' hulls of one type went
+  in at one sitting, the other order's; with no job record for that
+  sitting it is whatever is in build of the type once the hangar is
+  counted): mark the order delivered when the hulls leave. Marked delivered while its hull jobs
+  are still in build, they are stock from the next plan on and another
+  line may take them (the button asks first). The ships stay set aside
+  while the order is open, also once no line is owed a hull any more.
+  The low-stock test of a row an order's hull is due on
+  still counts the order's hulls the run is about to build; (26) the build-ahead job walk still judges
+  "the market beats building it" by an input's quote, for any quantity
+  — the books' depth is counted in the schedule and in the cost to buy,
+  not in which inputs the walk stops at; (27) the "to be bought or built ahead to make it, … ISK over
+  building if bought" warning prices that premium at the quote; (28)
+  the row's own build-or-buy split walks the book behind ALL the cheap
+  units the schedule gives the order, also where the stock covers part
+  of the order's draw and fewer are bought — those rungs are bought by
+  nobody until a plan decides again (the row builds a little it could
+  have bought); a split the row first makes at an ▶ Update stock is
+  kept from then on (§6 `index_run_price_set`), so a later change to the
+  orders does not open it again before Re-Plan @ Today's $$$; (29) a
+  capacity
+  loser's fallback purchase is sized from the book each time: while the
+  need is not met it is asked again (on the user's data, Sulfuric Acid
+  with the reaction pool full); (30) spare stock is claimed only
+  within reach — the depth of the item's own chain (user ruling
+  2026-12-20): inside it the claim is still held and the row re-makes
+  the units meanwhile, for as many runs as that chain is deep (on the
+  user's data, 2 Ladar-FTL Interlink Communicators held four runs ahead
+  of an order at index 8); out of reach the line plans a late build and
+  its estimate costs the item as built, not as stock — a few tenths of
+  a million ISK per hull where every order is far, up to about 30M per
+  hull (some 2B an order) where one order is far and the others near,
+  for the spare stock the near ones leave is no longer claimed for it
+  (the near orders' estimates move as well: some 0.5B on Beyond 3 at
+  the plan, under 0.1B once that run's purchases have landed);
+  "earliest without buying" can move by a run when the claim opens,
+  and the claim opens a run early where the item's deepest input is
+  one the market beats (bought with no job before it); stock goes to
+  the line whose need comes within reach FIRST, whatever its order's
+  priority, and is then held for it (the user's orders all at index 9:
+  Beyond 3's nearer need takes the 870 Sense-Heuristic Neurolink
+  Enhancers the old rule gave Beyond 1 — 0.04B on the estimates);
+  spare stock the pipelines use up before a far order comes within
+  reach is built for it later; the rule is dropped for a LINE where it
+  would cost that line more than taking the stock (judged line by line,
+  at its turn — not for the schedule as a whole: where the orders' own
+  jobs fill a slot pool, a line that keeps the rule spends slots a
+  later line then lacks, and a line whose claim lapsed can find the
+  freed units gone to another line when a later working pulls its own
+  need within reach — either can be left a date-forced purchase the
+  old rule did not make. The independent check's random chains, most
+  with one- to three-slot pools: 5 lines and 3 schedules in 2,000
+  worlds worse than under the old rule, 210 schedules cheaper; none
+  with room in the pools, and none on the user's data); a claim still unused
+  after 12 workings of the schedule (`engine._AHEAD_PASSES`; the
+  claims only shrink and what is built ahead only grows, so this is
+  a backstop) stays set aside for the plan;
+  (31) the
+  out-of-date panel does not see a change to the pipelines, the slot
+  pools or a blueprint's figures — ↻ Recalculate takes them in; a
+  refreshed price cache is named beside the build-ahead list while a
+  run is open, and only Re-Plan @ Today's $$$ takes it into the
+  schedule (with no run open, ↻ Recalculate does); (32) on the Invention tab a line that stands alone (it
+  invents another way than the pipeline) is served after every
+  pipeline's stockpile target, a line that shares a section before it;
+  (33) the forward table's reaction slots are summed line by line
+  (lines sharing a reaction the pipelines also run share its jobs, so
+  the run's own count can be lower); a reaction only the orders run,
+  and every manufacturing stage, is counted line by line in the
+  schedule too, where the run's row packs the lines' runs together;
+  (34) after a sitting the plan has the slot pools free again — they
+  are the configured pools at every plan (user ruling R2) — so a row
+  the pool had left unbuilt gets jobs: on the user's data Sulfuric
+  Acid, bought for want of a reaction slot (2.4B), turns into a build
+  after the sitting and its raws (1.7B) come onto the Buy list; and
+  with the manufacturing pool full of an order's hull jobs, each one
+  installed mid-cycle hands a pipeline job its slot in the plan
+  (Archon ×400, one installed: +0.7B of purchases); (35) an order's
+  purchase on a row the pipelines build is priced at the pro-rata
+  average of ALL the cycle's purchase lines on the row, whatever their
+  date — also lines from before the run first carried an order, which
+  the schedule counts as stock; (36) cancelling an order after its run
+  was executed hands its started hulls to the pipelines' BOOKS (user
+  ruling 2026-12-20): the Profit tab and the Index Runs list restate
+  at the click — run 4 of the user's orders +80 hulls, +52.4B — and
+  back again on reopen, at the pipelines' cost per hull, not the
+  order's; a `short` badge on a pipeline whose own jobs did not go in
+  goes with it (Units 40 against 6 planned). On a run with no ESI
+  update since its Mark executed the count is the plan's figure, which
+  never passes what the plan sized: the hulls show in full after the
+  next ⟳ Update from ESI. Only the order's HULLS move — and only
+  those a pipeline has on its books for the run that started them (a
+  pipeline paused when the run was planned, added since or deleted
+  since counts none of them, and none started a run early: plain
+  hangar stock). Where another pipeline is attributed on the hull's
+  row, each pipeline that MAKES the hull counts its share of the row's
+  jobs, rounded up, and one whose chain only draws the hull counts
+  none: the cards move by a hull more than the order's count (two
+  pipelines of one hull — their sum can pass what ESI shows by a hull,
+  the older pro-rata rule, with or without an order) or by far fewer
+  (a chain's share of the row is on no card: of 1,000 released hulls
+  on a row a Hulk pipeline's chain draws a fifth of, 800 reach the
+  hull's card) — the page says "share" there, not a count. DELETING an
+  order or a line does the same as cancelling, at any time — also to a
+  DELIVERED order, whose hulls were handed over (the review data's
+  run 4: +80 hulls, +52.4B on the pipelines' books at the delete —
+  kept as it is by the user's ruling of 2026-12-21); the
+  delete questions name the hulls a pipeline's books take (not the
+  pipeline's own hulls that a line's EARLY hulls had kept off the due
+  run's count — limit (9) — which come back at the same click), and
+  keeping a delivered order keeps them off. What a run
+  built as its stage (a hull that goes into its hulls) stays off the
+  pipeline's count, also where the order is cancelled before the
+  sitting that would have used it and the units stand in the hangar —
+  and where the order, or the line, is DELETED after the run was
+  executed (the run recorded the figure; ESI cannot say whether the
+  order's own jobs had drawn the hulls by then). The record is the
+  row's: a run reopened and planned again after such a delete has none,
+  and an order deleted while the open run still lists it leaves none —
+  what that run goes on to build of its stage is the pipeline's; a run
+  executed before the record existed hands the stage back with the
+  shares.
+  With two orders of one hull due in one run and fewer jobs in than
+  both asked, the count nets the open order's PLANNED hulls, not the
+  ones credited to it: cancelling the order credited first leaves the
+  difference out of that run's figures for good (the other order's
+  missing hulls are built in a later run and counted there; one
+  pipeline never counts more than ESI shows). The plan is untouched: a
+  hull no pipeline makes stays plain hangar stock (only DELETING the
+  order passes it to another open order of that hull, as early hull
+  jobs), and where the released hulls feed another order's stage they
+  stay in the cancelled order's "spent" figure and are costed as built
+  on the other (its run tag says they were built). Reopening a closed
+  order makes its started hulls its ships again — the open run plans
+  again what counted on them (+21.1B on the user's run 5), and once
+  the next run is executed a stage that drew them is short for two
+  indexes; the button asks first, it does not refuse. Cancelling while
+  the run is still open and re-planning before Mark executed drops the
+  run's record of the order: its page reads `nothing on record` where
+  no executed run recorded anything for it — also when hulls went in
+  for it at the sitting and that re-plan dropped it before Mark
+  executed (they are on the pipelines' books or plain hangar stock, and
+  the Profit card's note names the cancelled order) — and otherwise the
+  executed runs' record with the blueprint cost (until that re-plan
+  the open run's lists still carry it). Handing back part of an order means deleting
+  the line — lowering a quantity hands nothing back, and every started
+  hull stays reserved while the order is open; (37) two lines of one hull with different
+  ME: installs are credited to the earlier line first, so with the
+  later line's copies installed first the run lists the job still to
+  start at the other line's ME; (38) the build-ahead list's cost to buy
+  takes a purchase to be off the run's saved book when it was made
+  before the prices were saved — one made between the last price
+  refresh and that moment is still on it, and the cost then reads a
+  little low; (39) a purchase line with no date counts as bought since
+  the run first carried an order (the app writes none: ESI's lines are
+  dated); (40) a Reopen whose schedule refresh failed is said as "a
+  change since could not be worked into it" — the panel does not name
+  the index the schedule on record was worked out for; (41) the
+  build-ahead list's cost to buy takes what has landed to be the
+  EARLIEST purchases: where a purchase made after the run's prices were
+  saved lands before an earlier one (two hauls, two markets), what is
+  left is walked from too high up the saved book and reads low until
+  the earlier one lands — the hangar cannot say which purchase a unit
+  came from; (42) of a composite's alchemy credit the schedule sets
+  aside what a formula started this cycle accounts for, less what the
+  OPEN run's for-sale hold hides of formulas still in flight — the job
+  record does not say which formula units are the chain's, so with a
+  for-sale hold and chain formulas of one route in flight the split is
+  the hold's figure. A PILE hides none of it — an older hold's, or the
+  open run's own once its for-sale formula is delivered; its hide still
+  comes out of the unrefined pool first (v1.31), so with the pile
+  reprocessed and this cycle's chain formulas in flight the run page's
+  On hand / in-flight split of that composite is off by the hide — the
+  total, and what the orders read, are right; (43) a new line of a ship
+  with nothing on record starts at ME 0 / TE 0 (user ruling
+  2026-12-20): for a researched blueprint the plan draws about a tenth
+  too much until the figure is typed on the row; a hull a pipeline's
+  chain builds as a stage starts at that chain's figure instead (the
+  developer's reading of the ruling); (44) with NO pipeline building a
+  hull type that is one open line's hull and another line's stage in
+  the same run (the hull's pipeline paused or absent), the schedule
+  packs the stage by the time window while the row — the orders' alone
+  — installs it on the due hull line's Runs / BPC: with the game's
+  once-per-job rounding the stage's jobs draw a few components more
+  than the run before built for them (the user's orders with the
+  Thanatos pipeline paused: 2 to 6 units of 15 capital components; one
+  Nidhoggur of 60 a run late, and one Zirnitra of 100). With the
+  pipeline active its row gives the packing and nothing is short. On
+  such a row of a sub-capital hull on multi-run copies the stage is
+  rounded up to whole copies in the run that hull line is due (five
+  Ravens on a 10-run copy beside a one-Raven stage: 15 runs). A rule
+  that gave the stage the hull line's copies in every run was built
+  and backed out on 2026-12-20: its own check found it rounding the
+  stage up in runs where the hull line was not due, flipping the
+  packing once the hull line was fully started, and overriding a due
+  line's own figure on its row.
 - **Net worth — known limits** (2026-12-03; the structure fallback was
   confirmed by the user 2026-12-04): (1) a type with a sell order at
   neither Jita nor the structure market (supercapitals, most blueprint
@@ -6192,7 +7729,18 @@ user's Windows machine against the live database.
   the ESI job record: jobs started before the cycle cut, or a record
   that does not reach them, leave the decided build standing in full;
   (9) the for-sale stat reads "—" when the re-plan leaves no spare
-  reaction slot (the tail never runs, so no route is priced).
+  reaction slot (the tail never runs, so no route is priced); (10) a
+  row ▶ Update stock splits for the first time keeps that split like
+  one made when the run was decided (2026-12-19) — also once what
+  raised its need (a line's quantity, a special order) has gone back:
+  the row then builds what it might have bought — and on a full pool
+  that moves other rows' jobs and purchases too — until Re-Plan @
+  Today's $$$, the only reset; (11) a row whose need GROWS after its
+  decided purchase has landed (a line raised, an order added) lists
+  the growth to buy at the saved book's cheap rungs — which its own
+  purchases have already taken — instead of building it: the cap reads
+  how far the deficit has shrunk, not the purchase record. Re-Plan @
+  Today's $$$ decides it on the real book.
 - **Unpriced contract releases are still estimated net of market fees**
   (review 2026-12-11): a run's Profit tab values alchemy units sold in a
   contract with no attributable price at today's Jita quote NET of the

@@ -170,6 +170,42 @@ def test_shared_t1_source_pool_never_double_credited(conn, ref):
     assert buy(data, material_id)["gross"] == expected
 
 
+def test_owners_of_a_shared_copy_stack_are_told_apart_by_owner_not_by_name(conn, ref):
+    """Review of the special orders' fixes (2026-12-19): the owners that
+    share a copy stack were listed once per NAME — two pipelines of one
+    name read as one. They are counted by who they are; and a section
+    never lists its own owner: two lines of one special order that
+    stand alone are the same owner."""
+    first = add_pipeline(conn, ref, "Arazu", 2)
+    second = add_pipeline(conn, ref, "Arazu", 2)
+    third = add_pipeline(conn, ref, "Lachesis", 2)
+    for pipeline_id, name in ((first, "Arazu"), (second, "Arazu"), (third, "Lachesis")):
+        enable_invention(conn, ref, pipeline_id, name)
+    data = engine.invention_stockpile(conn, ref, rich_snapshot(ref))
+    assert section(data, "Lachesis")["t1"]["shared"] == ["Arazu", "Arazu"]
+    assert sorted(
+        tuple(s["t1"]["shared"]) for s in data["sections"] if s["product_name"] == "Arazu"
+    ) == [("Arazu", "Lachesis"), ("Arazu", "Lachesis")]
+
+    conn.execute("DELETE FROM pipeline")
+    order_id = store.create_special_order(conn, "Recon pair", target_run_number=3)
+    for name in ("Arazu", "Lachesis"):
+        store.add_special_order_line(
+            conn, order_id, ref.type_id(name), 2, blueprint_mode="invented"
+        )
+    other = store.create_special_order(conn, "Another", target_run_number=3)
+    store.add_special_order_line(
+        conn, other, ref.type_id("Arazu"), 2, blueprint_mode="invented"
+    )
+    conn.commit()
+    data = engine.invention_stockpile(conn, ref, rich_snapshot(ref))
+    alone = [s for s in data["sections"] if s["pipeline_id"] is not None and s["pipeline_id"] < 0]
+    assert len(alone) == 3
+    assert sorted(tuple(s["t1"]["shared"]) for s in alone) == [
+        ("Another",), ("Another",), ("Recon pair",),
+    ]
+
+
 def test_relic_pipeline_on_tab(conn, ref):
     pid = add_pipeline(conn, ref, "Tengu", 2)
     enable_invention(conn, ref, pid, "Tengu", source_id=INTACT_HULL)

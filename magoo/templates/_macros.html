@@ -124,6 +124,10 @@
         data-alchemy="{{ (i.alchemy_output_qty or 0) if i.alchemy_output_qty is defined else 0 }}"
         data-installed="{{ (i.installed_qty or 0) if i.installed_qty is defined else 0 }}"
         data-held="{{ (i.held_for_sale_qty or 0) if i.held_for_sale_qty is defined else 0 }}"
+        data-order="{{ (i.order_qty or 0) if i.order_qty is defined else 0 }}"
+        data-orderhold="{{ (i.order_hold_qty or 0) if i.order_hold_qty is defined else 0 }}"
+        data-ships="{{ (i.order_ships_qty or 0) if i.order_ships_qty is defined else 0 }}"
+        data-orderdraw="{{ 1 if (order_tags is defined and i.type_id in order_tags and order_tags[i.type_id]|selectattr('draws')|list) else 0 }}"
         data-requested="{{ i.requested_qty if (i.requested_qty is defined and i.requested_qty is not none) else '' }}"
         data-wave="{{ i.wave_qty if (i.wave_qty is defined and i.wave_qty is not none) else '' }}"
         onclick="openDeficit(this)">{{ i.name }}</button>
@@ -131,6 +135,22 @@
 
 {% macro item_cell(i) -%}
     <td>{{ item_button(i) }}</td>
+{%- endmacro %}
+
+{# Special orders (user rulings 2026-12-17): the Index Runs pages stay
+   the one list of what to build and buy, so an order's work sits on the
+   same rows as standard and refill work — the hull job, a stage built
+   for it, what it buys or takes from stock — and each such row carries
+   one tag per order with a share of it; the tooltip says what the order
+   does there. `kind` narrows it to the list being drawn: 'jobs' — only
+   where the order's own jobs are on the row (its hull, a stage built for
+   it), so a row whose jobs are the standard refill is not marked as the
+   order's; 'buys' — only where it buys, or takes stock the row then has
+   to buy back; none — every share (the Stockpile tab). Reads order_tags
+   ({type_id: [...]}, web._order_tags) when the page passes it; `i` only
+   needs a type_id. #}
+{% macro order_badges(i, kind=none) -%}
+    {% if order_tags is defined and i.type_id in order_tags %}{% for t in order_tags[i.type_id] %}{% if kind is none or t[kind] %}<span class="badge accent" title="special order “{{ t.order }}” — {{ t.words }}">order: {{ t.tag }}</span>{% endif %}{% endfor %}{% endif %}
 {%- endmacro %}
 
 {# Section-header stats (2026-09-01): every job-table h2/h3 on Plan, Chain
@@ -166,18 +186,35 @@
     {% set per_job = i.install_per_job if (cut and i.install_per_job is defined and i.install_per_job) else plan_per_job %}
     {% set last = (runs - (jobs - 1) * per_job) if (cut and jobs) else per_job %}
     {% set uniform = cut and jobs and last == per_job %}
+    {# Jobs of different lengths (second and third check 2026-12-19): a row
+       that carries an order's hull jobs packs them at the LINE's own Runs / BPC
+       beside the pipelines'. The install check says so itself — it stamps
+       install_per_job 0 where the jobs it packed are not all of one length
+       (engine._grouped_per_job) — and then no cell pretends there is a "runs
+       per job" (they read '4 · last −7' and a job of −132 hours; inferred here
+       from the row's average instead, 'mixed' was missed where the average
+       happened to divide the runs and said of rows whose jobs were alike). The
+       second arm is a guard: figures no uniform packing can produce. #}
+    {# (grouped: the row carries an order's hull jobs STILL TO START — its
+       plan has no one "runs per job" to quote; fourth check 2026-12-19.
+       Not once the order's hulls are all installed — order_qty stays, the
+       jobs left are the pipelines' alone and the plan's figure is theirs;
+       fifth check 2026-12-20) #}
+    {% set grouped = i.order_qty is defined and i.order_qty and (i.installed_qty is not defined or (i.installed_qty or 0) < i.order_qty) %}
+    {% set mixed = jobs and ((i.order_qty is defined and i.order_qty and i.install_per_job is defined and i.install_per_job is not none and i.install_per_job == 0) or (cut and (last < 1 or last > per_job))) %}
     {# The pool, not an input, stopped the job (install_limited_by = −1,
        engine._LIMITED_BY_SLOTS): the plan lists more jobs than the pool
        after the Phase 6 backfill. #}
     {% set pool_cut = cut and i.install_limited_by is defined and i.install_limited_by is not none and i.install_limited_by < 0 %}
+    {% if mixed %}<td class="num muted" data-sort="0" title="{% if cut %}run {{ runs|qty }} of the {{ i.runs_allocated|qty }} planned runs in {% endif %}{{ jobs }} job{{ 's' if jobs != 1 }} of different lengths — an order's hull jobs hold the runs its own blueprint copies do, the pipelines' the row's own{% if cut %}{% if pool_cut %} — the pool has no free slot for the rest this cycle{% else %} — no more can run this cycle (short on {{ name_of(i.install_limited_by) if i.install_limited_by is not none else 'an input' }}){% endif %}{% endif %}">mixed</td>{% else %}
     <td class="num" data-sort="{{ last if (cut and jobs == 1) else (per_job if jobs else 0) }}"
-        title="{% if cut %}run {{ runs|qty }} of the {{ i.runs_allocated|qty }} planned runs{% if jobs %}{% if uniform %} as {{ jobs }} job{{ 's' if jobs != 1 }} of {{ per_job|qty }}{% if per_job < plan_per_job %} — the plan's {{ plan_per_job|qty }} per job, rounded to what the inputs feed{% endif %}{% elif jobs == 1 %} as 1 job of {{ last|qty }}{% else %}: {{ jobs - 1 }} job{{ 's' if jobs - 1 != 1 }} of {{ per_job|qty }} and a last job of {{ last|qty }}{% endif %}{% endif %}{% if pool_cut %} — the pool has no free slot for the rest this cycle (the plan lists more jobs than the pool){% else %} — no more can run this cycle (short on {{ name_of(i.install_limited_by) if i.install_limited_by is not none else 'an input' }}){% endif %}; the plan wanted {{ i.jobs_allocated }} job(s) of {{ plan_per_job|qty }}{% elif not i.jobs_allocated %}no job left to run this cycle{% if i.installed_qty is defined and i.installed_qty %} — this cycle's wave is already installed{% endif %}{% else %}{{ i.runs_allocated|qty }} runs across {{ i.jobs_allocated }} job(s){% endif %}{% if i.jobs_allocated %}; max {{ i.max_runs_per_job|qty }}/job{% endif %}">
-      {% if not jobs %}—{% elif cut and jobs == 1 %}{{ last|qty }}{% else %}{{ per_job|qty }}{% if cut and last != per_job %} <span class="muted">· last {{ last|qty }}</span>{% endif %}{% endif %}</td>
-    <td class="num {% if cut %}{{ 'bad' if not jobs else 'warn' }}{% endif %}" data-sort="{{ jobs }}"{% if cut %} title="{% if pool_cut %}{{ jobs }} of the {{ i.jobs_allocated }} planned jobs have a slot this cycle — the pool has no free slot for the rest{% elif jobs == i.jobs_allocated %}{% if uniform %}every planned job runs, but at {{ per_job|qty }} runs each rather than the plan's {{ plan_per_job|qty }}{% else %}every planned job runs; the last is short at {{ last|qty }} run{{ 's' if last != 1 }} rather than {{ per_job|qty }}{% endif %} — no more can run this cycle{% else %}{{ jobs }} of the {{ i.jobs_allocated }} planned jobs run this cycle{% endif %}"{% endif %}>{{ jobs }}</td>
+        title="{% if cut %}run {{ runs|qty }} of the {{ i.runs_allocated|qty }} planned runs{% if jobs %}{% if uniform %} as {{ jobs }} job{{ 's' if jobs != 1 }} of {{ per_job|qty }}{% if per_job < plan_per_job and not grouped %} — the plan's {{ plan_per_job|qty }} per job, rounded to what the inputs feed{% endif %}{% elif jobs == 1 %} as 1 job of {{ last|qty }}{% else %}: {{ jobs - 1 }} job{{ 's' if jobs - 1 != 1 }} of {{ per_job|qty }} and a last job of {{ last|qty }}{% endif %}{% endif %}{% if pool_cut %} — the pool has no free slot for the rest this cycle (the plan lists more jobs than the pool){% else %} — no more can run this cycle (short on {{ name_of(i.install_limited_by) if i.install_limited_by is not none else 'an input' }}){% endif %}; the plan wanted {{ i.jobs_allocated }} job(s){% if not grouped %} of {{ plan_per_job|qty }}{% else %}, an order's hull jobs among them at their own length{% endif %}{% elif not i.jobs_allocated %}no job left to run this cycle{% if i.installed_qty is defined and i.installed_qty %} — this cycle's wave is already installed{% endif %}{% else %}{{ i.runs_allocated|qty }} runs across {{ i.jobs_allocated }} job(s){% endif %}{% if i.jobs_allocated %}; max {{ i.max_runs_per_job|qty }}/job{% endif %}">
+      {% if not jobs %}—{% elif cut and jobs == 1 %}{{ last|qty }}{% else %}{{ per_job|qty }}{% if cut and last != per_job %} <span class="muted">· last {{ last|qty }}</span>{% endif %}{% endif %}</td>{% endif %}
+    <td class="num {% if cut %}{{ 'bad' if not jobs else 'warn' }}{% endif %}" data-sort="{{ jobs }}"{% if cut %} title="{% if pool_cut %}{{ jobs }} of the {{ i.jobs_allocated }} planned jobs have a slot this cycle — the pool has no free slot for the rest{% elif mixed %}{% if jobs == i.jobs_allocated %}every planned job runs, {% else %}{{ jobs }} of the {{ i.jobs_allocated }} planned jobs run this cycle, {% endif %}{{ runs|qty }} of the {{ i.runs_allocated|qty }} planned runs between them — no more can run this cycle{% elif jobs == i.jobs_allocated %}{% if uniform %}every planned job runs, but at {{ per_job|qty }} runs each{% if not grouped %} rather than the plan's {{ plan_per_job|qty }}{% endif %}{% else %}every planned job runs; the last is short at {{ last|qty }} run{{ 's' if last != 1 }} rather than {{ per_job|qty }}{% endif %} — no more can run this cycle{% else %}{{ jobs }} of the {{ i.jobs_allocated }} planned jobs run this cycle{% endif %}"{% endif %}>{{ jobs }}</td>
     {% set build_qty = (runs * i.portion_size) if cut else i.recommended_build_qty %}
     <td class="num" data-sort="{{ build_qty }}"{% if cut %} title="the plan builds {{ i.recommended_build_qty|qty }}; {{ build_qty|qty }} can be started now"{% endif %}>{% if not cut and not jobs %}—{% else %}{{ build_qty|qty }}{% endif %}</td>
     {% set job_runs = last if (cut and jobs == 1) else per_job %}
-    <td class="num"{% if cut and jobs > 1 and last != per_job %} title="the full jobs; the last job of {{ last|qty }} run{{ 's' if last != 1 }} takes {{ (i.time_per_run * last)|hours }}"{% endif %}>{% if not jobs %}—{% else %}{{ (i.time_per_run * job_runs)|hours }}{% endif %}</td>
+    {% if mixed %}<td class="num muted" title="jobs of different lengths: see each job's runs in the game">—</td>{% else %}<td class="num"{% if cut and jobs > 1 and last != per_job %} title="the full jobs; the last job of {{ last|qty }} run{{ 's' if last != 1 }} takes {{ (i.time_per_run * last)|hours }}"{% endif %}>{% if not jobs %}—{% else %}{{ (i.time_per_run * job_runs)|hours }}{% endif %}</td>{% endif %}
 {%- endmacro %}
 
 {# This cycle's wave already installed (v1.29 revision 7, user ruling
@@ -219,7 +256,7 @@
 {{ job_cells(i, execution) }}
     <td class="flags">{% if i.capacity_limited %}<span class="badge warn"
         title="the slot pool can't fit this item's full demand ({{ i.jobs_needed_unconstrained }} job(s) needed)">capacity</span>{% endif %}
-        {% if execution %}{{ installed_badge(i) }}{{ install_badge(i) }}{% endif %}
+        {% if execution %}{{ installed_badge(i) }}{{ install_badge(i) }}{{ order_badges(i, 'jobs') }}{% endif %}
         {% if i.market_buy_qty is defined and i.market_buy_qty %}<span class="badge accent"
           title="{{ i.market_buy_qty|qty }} units are cheaper on the market than building them (their sell orders land at or below the build cost{{ ' at plan time' if execution }}) and are on the Buy list, less any the alchemy route supplies instead; the jobs here build the rest">+buy {{ i.market_buy_qty|qty }}</span>{% endif %}
         {% if execution and i.low_stock %}<span class="badge warn"

@@ -25,7 +25,10 @@ log = logging.getLogger(__name__)
 # _MIGRATIONS grows, so an older build meets a clear refusal rather than
 # a 'no such column' traceback. Databases written before v1.21 carry 0,
 # which reads as 'older' — exactly right, since they predate the stamp.
-SCHEMA_VERSION = 15
+# (16 is the Special Orders format and has not been released: columns
+# added to it while it is being built — the review's fixes of
+# 2026-12-19 — stay under 16. The next change after it ships bumps it.)
+SCHEMA_VERSION = 16
 
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pipeline (
@@ -243,6 +246,36 @@ CREATE TABLE IF NOT EXISTS index_run_price_set (
     priced_at    TEXT NOT NULL,
     stamps       TEXT,
     payload      TEXT NOT NULL
+);
+-- When each run NUMBER was first planned (sixth round 2026-12-20) — the
+-- moment the special orders' cycle begins (engine._order_cycle_cut). It
+-- is the run row's own opening stamp, kept where a Discard cannot reach
+-- it: the run row is deleted and the run planned again takes a new
+-- stamp, after the jobs of a sitting that already went in. Written by
+-- every plan that is persisted (engine._keep_run_opening), never by
+-- hand; a number below the newest executed run's is dropped. Additive,
+-- as the table above.
+CREATE TABLE IF NOT EXISTS run_opening (
+    run_number       INTEGER PRIMARY KEY,
+    first_planned_at TEXT NOT NULL
+);
+-- What each EXECUTED run built of a type as an order line's STAGE — a
+-- hull that is another hull's input — recorded at Mark executed
+-- (stamp_run_stages; second independent check of ruling I's build,
+-- 2026-12-21). The figure is worked out from the orders' shares on the
+-- run's rows, and those go with the line when an order or a line is
+-- deleted: read back from the shares alone, a run whose stage hulls an
+-- order's own hull jobs had already used counted them as the
+-- pipeline's hulls again the moment the order was tidied away. One
+-- record per plan row, positive figures only: it goes with the row —
+-- a run planned again writes new rows, a discarded run none — and a
+-- row with none recorded is read from its shares as before (so is
+-- every run executed before this table). Additive, as the two tables
+-- above.
+CREATE TABLE IF NOT EXISTS run_stage_built (
+    index_run_item_id INTEGER PRIMARY KEY
+                      REFERENCES index_run_item ON DELETE CASCADE,
+    units             INTEGER NOT NULL
 );
 -- Alchemy for-sale holds (schema 14, user rulings 2026-10-31): one row
 -- per (run, composite) the run's plan proposed for-sale alchemy jobs on.
@@ -765,6 +798,154 @@ CREATE TABLE IF NOT EXISTS net_worth_holding (
     price_source TEXT,
     PRIMARY KEY (owner_kind, owner_id, component, type_id)
 );
+
+-- Special orders (schema 16, user rulings 2026-12-17): one-off ship
+-- orders built beside the standard pipelines. An order is opened with a
+-- name, a nickname (the short tag its work carries on the run lists;
+-- NULL = the name) and a TARGET INDEX (target_run_number): the index run
+-- its hull jobs are to START in — the ships come out during that cycle,
+-- which is when the order is delivered. Its lines are added afterwards:
+-- a hull, an exact quantity and a sale price per unit (NULL = the market
+-- sell quote at read time). Only 'open' orders are planned; 'delivered'
+-- and 'cancelled' keep their history and commit nothing.
+CREATE TABLE IF NOT EXISTS special_order (
+    order_id    INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    note        TEXT,
+    status      TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open','delivered','cancelled')),
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    modified_at TEXT NOT NULL DEFAULT (datetime('now')),
+    nickname    TEXT,
+    target_run_number INTEGER
+);
+-- A line's blueprint is set up like a Pipelines row (user ruling
+-- 2026-12-17): the Invention choice, Runs / BPC, and BPC cost.
+-- blueprint_mode: how the hull's blueprint is come by — 'bpo' (owned
+-- original, no blueprint cost), 'invented' (T2 / T3: the Invention tab
+-- carries the demand, the expected invention cost per run is the
+-- blueprint cost) or 'bpc' (a bought copy). NULL = decided from the game
+-- data (orders.blueprint_mode). bpc_cost_isk is the all-in ISK for ONE
+-- bought copy — the Pipelines page's figure — amortised over
+-- runs_per_bpc (1 where blank), which also caps the runs one job may
+-- hold on a bought copy.
+-- Every blueprint figure is the LINE's own, entered on the Special Orders
+-- page and never read from a pipeline (user ruling 2026-12-18):
+-- decryptor_type_id / invention_source_blueprint_id are its invention
+-- choice; me / te the ME / TE its hull jobs run at where it is not
+-- invented (written when the hull is added; NULL on a line an earlier
+-- development build made = the figure the hull's blueprint has on
+-- record, engine.order_default_me_te).
+-- invention_vintage: the invention economics as of
+-- the run the hull job was planned in (json, the index_run_invention
+-- figures), so the line's realized cost never follows today's prices.
+-- target_run_number is the ORDER's target index, copied onto each of its
+-- lines by the store (add_special_order_line takes it from the order,
+-- update_special_order moves every line with it) — never set per line.
+-- The last four columns are written by the scheduler, never by a form:
+-- the earliest index the line could start in without buying an
+-- intermediate, the index its hull job is scheduled in now (the target,
+-- or the open run once the target has passed), its warnings (json list
+-- of [code, text]) and when that was worked out.
+CREATE TABLE IF NOT EXISTS special_order_line (
+    line_id              INTEGER PRIMARY KEY,
+    order_id             INTEGER NOT NULL REFERENCES special_order ON DELETE CASCADE,
+    type_id              INTEGER NOT NULL,
+    quantity             INTEGER NOT NULL CHECK (quantity > 0),
+    target_run_number    INTEGER NOT NULL CHECK (target_run_number > 0),
+    sale_price_isk       REAL,
+    blueprint_mode       TEXT CHECK (blueprint_mode IN ('bpo','bpc','invented')),
+    bpc_cost_isk         REAL,
+    runs_per_bpc         INTEGER,
+    decryptor_type_id    INTEGER,
+    invention_source_blueprint_id INTEGER,
+    me                   INTEGER,
+    te                   INTEGER,
+    invention_vintage    TEXT,
+    earliest_run_number  INTEGER,
+    scheduled_run_number INTEGER,
+    warnings             TEXT,
+    scheduled_at         TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS special_order_line_order ON special_order_line (order_id);
+-- The forward ledger: what the open orders commit in the open run and in
+-- every index after it, one row per stage, rewritten whole each time the
+-- schedule is worked out (a plan, an order saved, Recalculate). role:
+--   hull   the final job (run_number = the index it starts in)
+--   build  an intermediate built for the line; need_run = the index its
+--          output is consumed in (the units are held until then)
+--   own    units built for the line in an executed run, used now
+--   spare  stock no standard line needs, claimed (held until need_run)
+--   stock  working stock the date forces the line to take (order wins)
+--   buy    an intermediate bought because building it would miss the
+--          target, or because the market beats building it
+--   raw    a raw input of the line's jobs, bought just in time
+-- qty is in units (runs / jobs on hull and build rows); cost_qty is the
+-- share of it the LINE consumes — below qty where a job's rounding
+-- makes more than the line needs.
+CREATE TABLE IF NOT EXISTS special_order_commitment (
+    line_id     INTEGER NOT NULL REFERENCES special_order_line ON DELETE CASCADE,
+    run_number  INTEGER NOT NULL,
+    type_id     INTEGER NOT NULL,
+    role        TEXT NOT NULL,
+    need_run    INTEGER NOT NULL,
+    qty         INTEGER NOT NULL,
+    cost_qty    REAL NOT NULL,
+    runs        INTEGER NOT NULL DEFAULT 0,
+    jobs        INTEGER NOT NULL DEFAULT 0,
+    activity_id INTEGER,
+    depth       INTEGER NOT NULL DEFAULT 0,
+    -- a 'buy' the target date forced (no time left to build the item);
+    -- 0 on one the market beats building, and on every other role
+    forced      INTEGER NOT NULL DEFAULT 0,
+    -- of qty, the units already inside hull jobs of the line that
+    -- started this cycle (on a hull row: the hull units in build)
+    started_qty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (line_id, run_number, type_id, role, need_run)
+);
+-- The same stages as each run's plan recorded them: an order's share of
+-- one index_run_item row (the tag on the Industry Jobs and Buy lines,
+-- and the line's realized-cost basis). Rewritten with the run's items by
+-- an in-place re-plan; an executed run's rows are history — what was
+-- built for a line there is the stock a later plan holds for it.
+-- One role exists only here: 'held' — spare stock the line claimed for
+-- a LATER index (need_run) and this run kept for it. It is a record, not
+-- a cost: the next plan reads the claim back from the newest executed
+-- run (engine.order_claims), and the stock is costed where it is used.
+CREATE TABLE IF NOT EXISTS index_run_item_order (
+    index_run_item_id INTEGER NOT NULL REFERENCES index_run_item,
+    line_id     INTEGER NOT NULL REFERENCES special_order_line ON DELETE CASCADE,
+    role        TEXT NOT NULL,
+    need_run    INTEGER NOT NULL,
+    qty         INTEGER NOT NULL,
+    cost_qty    REAL NOT NULL,
+    runs        INTEGER NOT NULL DEFAULT 0,
+    jobs        INTEGER NOT NULL DEFAULT 0,
+    depth       INTEGER NOT NULL DEFAULT 0,
+    forced      INTEGER NOT NULL DEFAULT 0,
+    started_qty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (index_run_item_id, line_id, role, need_run)
+);
+CREATE INDEX IF NOT EXISTS index_run_item_order_line ON index_run_item_order (line_id);
+-- The last blueprint-copy figures entered for each hull type: the
+-- default of the next line that orders it.
+CREATE TABLE IF NOT EXISTS special_order_bpc_default (
+    type_id              INTEGER PRIMARY KEY,
+    bpc_cost_isk         REAL,
+    runs_per_bpc         INTEGER
+);
+-- What the open orders — all of them together — need ON HAND that the
+-- index runs cannot make in time, and what building it ahead from raws
+-- takes (engine._order_prebuild; user rulings 2026-12-18). One row, a
+-- JSON document, rewritten with the forward ledger each time the
+-- schedule is worked out: the Special Orders page reads it and computes
+-- nothing.
+CREATE TABLE IF NOT EXISTS special_order_prebuild (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    computed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    plan        TEXT NOT NULL
+);
 """
 
 # Columns added after the original schema; applied idempotently.
@@ -1253,7 +1434,8 @@ _MIGRATIONS = (
     # final jobs started inside the current buying cycle are this
     # cycle's wave; the plan sizes the rest; ▶ Re-plan re-plans
     # the open run — the B1 stop rule is gone): per product, one
-    # [start_date, units] pair per manufacturing/reaction job ESI
+    # [start_date, units] entry ([start_date, units, 1] once ESI shows it
+    # delivered — 2026-12-19) per manufacturing/reaction job ESI
     # reports (active, paused, ready AND delivered — a delivered job must
     # keep counting or the next re-plan doubles the wave), json
     # {type_id: [[ESI ISO text, runs x portion], ...]}. The engine sums
@@ -1364,6 +1546,101 @@ _MIGRATIONS = (
     # request 2026-12-05). Read by networth.import_prompt, not by the
     # Settings dataclass.
     "ALTER TABLE settings ADD COLUMN networth_import_prompt INTEGER NOT NULL DEFAULT 1",
+    # Schema 16 (user rulings 2026-12-17): special orders. On a plan row:
+    # the units the open orders need this row to still hold after this
+    # run's installs (inside target_stock_qty, so the deficit identity
+    # the run page inverts is unchanged) and, on a hull, the units of
+    # this run's wave that are an order's (beside requested_qty, the
+    # pipelines' own). NULL on rows planned before the columns and on
+    # every row no order touches.
+    "ALTER TABLE index_run_item ADD COLUMN order_hold_qty INTEGER",
+    "ALTER TABLE index_run_item ADD COLUMN order_qty INTEGER",
+    # The order's nickname and target index (user rulings 2026-12-17) —
+    # in CREATE TABLE above; these reach a special_order table created
+    # by a development build of schema 16 before the columns existed.
+    "ALTER TABLE special_order ADD COLUMN nickname TEXT",
+    "ALTER TABLE special_order ADD COLUMN target_run_number INTEGER",
+    # A bought copy's cost is the cost of ONE copy (user ruling
+    # 2026-12-17, the Pipelines page's figure) — bpc_cost_isk, in CREATE
+    # TABLE above. A development build of schema 16 stored a cost per
+    # RUN instead: carry it over (× the copy's runs) and drop the old
+    # column. On every other database each of these fails harmlessly
+    # (duplicate column / no such column).
+    "ALTER TABLE special_order_line ADD COLUMN bpc_cost_isk REAL",
+    "UPDATE special_order_line SET bpc_cost_isk = "
+    "bpc_cost_per_run_isk * COALESCE(runs_per_bpc, 1) "
+    "WHERE bpc_cost_isk IS NULL AND bpc_cost_per_run_isk IS NOT NULL",
+    "ALTER TABLE special_order_line DROP COLUMN bpc_cost_per_run_isk",
+    "ALTER TABLE special_order_bpc_default ADD COLUMN bpc_cost_isk REAL",
+    "UPDATE special_order_bpc_default SET bpc_cost_isk = "
+    "bpc_cost_per_run_isk * COALESCE(runs_per_bpc, 1) "
+    "WHERE bpc_cost_isk IS NULL AND bpc_cost_per_run_isk IS NOT NULL",
+    "ALTER TABLE special_order_bpc_default DROP COLUMN bpc_cost_per_run_isk",
+    # Which purchases the target date forces (user ruling 2026-12-18: an
+    # order lists the materials it has to buy to make its index) — in
+    # CREATE TABLE above; these reach the two tables of a development
+    # build of schema 16.
+    "ALTER TABLE special_order_commitment ADD COLUMN forced INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE index_run_item_order ADD COLUMN forced INTEGER NOT NULL DEFAULT 0",
+    # A line's own ME / TE (user ruling 2026-12-18: every blueprint
+    # figure of an order is entered on the order) — in CREATE TABLE above.
+    "ALTER TABLE special_order_line ADD COLUMN me INTEGER",
+    "ALTER TABLE special_order_line ADD COLUMN te INTEGER",
+    # ... and a run's "an order it still lists was removed" mark (review
+    # 2026-12-18): deleting an order or a hull cascades away the shares
+    # the run's lists are compared with, so the delete itself records
+    # that the run carries it; the run's next persisted plan clears it.
+    "ALTER TABLE index_run ADD COLUMN orders_removed INTEGER NOT NULL DEFAULT 0",
+    # ... and a row's "the pipelines BUY this; only an order's units are
+    # built on it" mark (PlanItem.order_std_bought, review 2026-12-18):
+    # the row carries the order's blueprint, and without the mark the
+    # pipelines' realized cost read their bought units as built. NULL on
+    # every other row.
+    "ALTER TABLE index_run_item ADD COLUMN order_std_bought INTEGER",
+    # ... and, on a stage, the units already inside hull jobs of the line
+    # that started this cycle (second check 2026-12-19): the record
+    # keeps how they were come by, and the run's lists say they are in
+    # build rather than still to buy, take or install.
+    "ALTER TABLE special_order_commitment ADD COLUMN started_qty INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE index_run_item_order ADD COLUMN started_qty INTEGER NOT NULL DEFAULT 0",
+    # ... and the moment a run first carried an order's share (its plan's
+    # planned_start — the hangar snapshot that plan was made from): only
+    # what the run's purchase record shows bought SINCE counts toward the
+    # orders' purchases. NULL on a run that carries none.
+    "ALTER TABLE index_run ADD COLUMN orders_since TEXT",
+    # ... with, per type the orders' chains build, the highest the stock
+    # as the cycle found it has stood at the run's plans, how far it has
+    # grown since then, and the purchases inferred from hull jobs in
+    # build (JSON {type_id: [highest stock, growth, inferred]} —
+    # set_orders_since): a purchase the record shows has LANDED as far
+    # as the stock grew.
+    "ALTER TABLE index_run ADD COLUMN orders_stock TEXT",
+    # (third check 2026-12-19) the stored schedule is behind the orders:
+    # a change to them could not be worked into it (set_orders_dirty).
+    "ALTER TABLE settings ADD COLUMN orders_schedule_dirty INTEGER NOT NULL DEFAULT 0",
+    # (user ruling 2026-12-20) the items on "To have ready by index N"
+    # are off that index's Buy list, and the plan goes on counting on
+    # them: on a plan row, the units that arrive that way — beside
+    # recommended_buy_qty, never inside it — and their part of the row's
+    # fill (hub_buy_qty / structure_buy_qty / unfilled_qty stay the fill
+    # of everything arriving; the Buy tab's venue lists take these off).
+    # NULL on every row no order's date-forced units arrive on.
+    "ALTER TABLE index_run_item ADD COLUMN order_ready_qty INTEGER",
+    "ALTER TABLE index_run_item ADD COLUMN order_ready_hub_qty INTEGER",
+    "ALTER TABLE index_run_item ADD COLUMN order_ready_structure_qty INTEGER",
+    "ALTER TABLE index_run_item ADD COLUMN order_ready_unfilled_qty INTEGER",
+    # (second check 2026-12-20) on a hull's row: the open orders' own
+    # ships standing in its stock (engine.PlanItem.order_ships_qty) — no
+    # job may draw them and the row's deficit is sized without them, so
+    # the run pages have to be able to say why on hand and in jobs do
+    # not add up to the deficit. NULL where there are none.
+    "ALTER TABLE index_run_item ADD COLUMN order_ships_qty INTEGER",
+    # (user ruling 2026-12-20, question D) what the schedule would force
+    # with the order's hulls at each index it could be moved to — JSON
+    # [{target, own, all, stock, stock_all}], written with the schedule
+    # (engine._order_target_options); NULL where no schedule covers the
+    # order.
+    "ALTER TABLE special_order ADD COLUMN target_options TEXT",
 )
 
 # Persisted ESI state so planning is decoupled from the (slow) ESI pull.
@@ -1377,7 +1654,7 @@ CREATE TABLE IF NOT EXISTS esi_snapshot (
     character_isk   REAL NOT NULL DEFAULT 0,
     corporation_isk REAL NOT NULL DEFAULT 0,
     job_ends        TEXT,            -- json {activity_id: [iso end dates]}
-    job_starts      TEXT             -- json {type_id: [[start, units], ...]}
+    job_starts      TEXT             -- json {type_id: [[start, units], ...]}; [start, units, 1] once delivered
 );
 """
 
@@ -2568,6 +2845,58 @@ def update_purchase(
         )
 
 
+def run_purchased_units(
+    conn: sqlite3.Connection, index_run_id: int | None, since=None
+) -> dict[int, int]:
+    """{type_id: units} a run's purchase record holds of each type bought
+    AS ITSELF after `since` (any shape utc_text reads; a line with no
+    date counts) — its run_purchase lines, the raws a refined ore was
+    turned into left out (those are the ore's purchase). Empty for no
+    run, for no `since`, and where nothing was bought after it."""
+    cut = utc_text(since)
+    if index_run_id is None or cut is None:
+        return {}
+    out: dict[int, int] = {}
+    for row in conn.execute(
+        "SELECT type_id, quantity, date FROM run_purchase "
+        "WHERE index_run_id = ? AND via_type_id IS NULL",
+        (index_run_id,),
+    ):
+        when = utc_text(row["date"]) if row["date"] else None
+        if when is None or when > cut:
+            out[int(row["type_id"])] = out.get(int(row["type_id"]), 0) + int(row["quantity"])
+    return out
+
+
+def set_orders_since(
+    conn: sqlite3.Connection, index_run_id: int, carried: bool,
+    stock: Mapping[int, tuple[int, int, int]] | None = None,
+) -> None:
+    """Keep index_run.orders_since — the planned_start of the first plan
+    of the run that carried an order's share (kept by every later one) —
+    and orders_stock, the {type_id: (highest stock, growth, inferred
+    purchases)} the plan worked out
+    (engine._order_plan). Both NULL again once a plan carries none."""
+    import json
+
+    if carried:
+        conn.execute(
+            "UPDATE index_run SET orders_since = "
+            "COALESCE(orders_since, planned_start, datetime('now')), "
+            "orders_stock = ? WHERE index_run_id = ?",
+            (
+                json.dumps({str(t): list(v) for t, v in sorted((stock or {}).items())}),
+                index_run_id,
+            ),
+        )
+    else:
+        conn.execute(
+            "UPDATE index_run SET orders_since = NULL, orders_stock = NULL "
+            "WHERE index_run_id = ?",
+            (index_run_id,),
+        )
+
+
 def delete_purchase(
     conn: sqlite3.Connection, index_run_id: int, purchase_id: int
 ) -> None:
@@ -2972,6 +3301,45 @@ def write_run_price_set(
     )
 
 
+def add_run_price_splits(conn: sqlite3.Connection, index_run_id: int, splits: dict) -> None:
+    """Add build / buy splits ({type id: [bought, build, installed]},
+    engine.decided_splits) to the price set of `index_run_id` for the
+    types it holds no split for — what an ▶ Update stock decided for a
+    row first split after the run's prices were saved. A split already
+    on record stays as it is; with no set (or an unreadable one) nothing
+    is written. No commit: inside the plan's own transaction."""
+    import json
+
+    row = conn.execute(
+        "SELECT payload FROM index_run_price_set WHERE index_run_id = ?",
+        (index_run_id,),
+    ).fetchone()
+    if row is None:
+        return
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    held = payload.get("splits")
+    if not isinstance(held, dict):
+        held = {}
+    fresh = {
+        str(t): [int(v) for v in split]
+        for t, split in splits.items()
+        if str(t) not in held
+    }
+    if not fresh:
+        return
+    held.update(fresh)
+    payload["splits"] = held
+    conn.execute(
+        "UPDATE index_run_price_set SET payload = ? WHERE index_run_id = ?",
+        (json.dumps(payload, separators=(",", ":")), index_run_id),
+    )
+
+
 def save_run_price_set(
     conn: sqlite3.Connection, index_run_id: int, payload: dict,
     stamps: str | None = None, priced_at: str | None = None,
@@ -3214,8 +3582,10 @@ def save_esi_snapshot(
     job_starts: dict[int, list[list]] | None = None,
 ) -> int:
     """job_starts: {product type_id: [[start_date, units], ...]} — one
-    pair per manufacturing/reaction job of that product that ESI
-    reports, delivered ones included, units = runs x portion
+    entry per manufacturing/reaction job of that product that ESI
+    reports, delivered ones included ([start_date, units, 1] — the
+    special orders' schedule sets aside only what is in flight),
+    units = runs x portion
     (esi.refresh_state; revision 7, 2026-09-29). The engine counts the
     units started after the cycle cut as this cycle's wave. None stores
     NULL — "not recorded", which the plan reads as nothing installed
@@ -3493,7 +3863,8 @@ def latest_esi_snapshot(conn: sqlite3.Connection):
     """The newest snapshot as a dict (fetched_at, on_hand, in_progress,
     active_jobs, character_isk, corporation_isk, job_ends, job_starts)
     with int keys restored, or None if ESI has never been pulled.
-    job_starts is {type_id: [[start, units], ...]} or None (not recorded,
+    job_starts is {type_id: [[start, units], ...]} ([start, units, 1] for
+    a delivered job) or None (not recorded,
     or the old scalar format)."""
     import json
 
@@ -3533,3 +3904,608 @@ def latest_esi_snapshot(conn: sqlite3.Connection):
         # unknown, not "no jobs".
         "job_starts": job_starts,
     }
+
+
+# ---------------------------------------------------------------------------
+# Special orders (schema 16, user rulings 2026-12-17)
+# ---------------------------------------------------------------------------
+#
+# Rows only: the schedule is worked out by orders.schedule (pure math) and
+# engine.order_schedule (its inputs); nothing here knows what a stage means
+# beyond its role name.
+
+ORDER_STATUSES = ("open", "delivered", "cancelled")
+# An order's tag on the run lists, over special_order aliased `o`: its
+# nickname, or its name where it has none (user ruling 2026-12-17).
+ORDER_TAG_SQL = "COALESCE(NULLIF(TRIM(o.nickname), ''), o.name)"
+ORDER_BLUEPRINT_MODES = ("bpo", "bpc", "invented")
+# The stage roles, and 'held' — not a stage: a run's record of spare
+# stock claimed for a LATER run and held through this one (written by the
+# engine on a run's shares only, never on the forward ledger).
+ORDER_ROLES = ("hull", "build", "own", "spare", "stock", "buy", "raw", "held")
+
+# What a caller may set on a line. Not target_run_number: the target
+# index is the ORDER's (user ruling 2026-12-17) and the store alone
+# copies it onto the lines.
+_ORDER_LINE_FIELDS = (
+    "type_id", "quantity", "sale_price_isk",
+    "blueprint_mode", "bpc_cost_isk", "runs_per_bpc",
+    "decryptor_type_id", "invention_source_blueprint_id",
+    "me", "te",
+)
+
+
+def _order_target(value) -> int:
+    """A target index as given to an order: a whole number of at least 1."""
+    try:
+        target = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("an order needs a target index of at least 1") from None
+    if target <= 0:
+        raise ValueError("an order needs a target index of at least 1")
+    return target
+
+
+def special_orders(conn: sqlite3.Connection, status: str | None = None) -> list[sqlite3.Row]:
+    """Every order, newest first; `status` keeps one status only."""
+    if status is None:
+        return conn.execute(
+            "SELECT * FROM special_order ORDER BY order_id DESC"
+        ).fetchall()
+    return conn.execute(
+        "SELECT * FROM special_order WHERE status = ? ORDER BY order_id DESC",
+        (status,),
+    ).fetchall()
+
+
+def special_order(conn: sqlite3.Connection, order_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM special_order WHERE order_id = ?", (order_id,)
+    ).fetchone()
+
+
+def create_special_order(
+    conn: sqlite3.Connection, name: str, note: str | None = None, *,
+    nickname: str | None = None, target_run_number: int | None = None,
+) -> int:
+    """Open an order: its name, its nickname (the short tag on the run
+    lists; blank = the name) and its target index — the index run its
+    hull jobs start in. The target may be left None here and set later
+    (update_special_order), but lines can only be added once it is set."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("an order needs a name")
+    target = None if target_run_number is None else _order_target(target_run_number)
+    cur = conn.execute(
+        "INSERT INTO special_order (name, note, nickname, target_run_number) "
+        "VALUES (?, ?, ?, ?)",
+        (name, (note or "").strip() or None, (nickname or "").strip() or None, target),
+    )
+    return int(cur.lastrowid)
+
+
+def update_special_order(
+    conn: sqlite3.Connection, order_id: int, *, name: str | None = None,
+    note: str | None = None, status: str | None = None,
+    nickname: str | None = None, target_run_number: int | None = None,
+) -> None:
+    """Change the given fields (None = leave alone; note '' and nickname
+    '' clear them). A new target index moves every line of the order
+    with it — the lines carry the order's target, never their own."""
+    sets, params = [], []
+    if name is not None:
+        name = name.strip()
+        if not name:
+            raise ValueError("an order needs a name")
+        sets.append("name = ?")
+        params.append(name)
+    if note is not None:
+        sets.append("note = ?")
+        params.append(note.strip() or None)
+    if nickname is not None:
+        sets.append("nickname = ?")
+        params.append(nickname.strip() or None)
+    if status is not None:
+        if status not in ORDER_STATUSES:
+            raise ValueError(f"unknown order status {status!r}")
+        sets.append("status = ?")
+        params.append(status)
+    if target_run_number is not None:
+        target = _order_target(target_run_number)
+        sets.append("target_run_number = ?")
+        params.append(target)
+        conn.execute(
+            "UPDATE special_order_line SET target_run_number = ? WHERE order_id = ?",
+            (target, order_id),
+        )
+    if not sets:
+        return
+    conn.execute(
+        f"UPDATE special_order SET {', '.join(sets)}, modified_at = datetime('now') "
+        "WHERE order_id = ?",
+        (*params, order_id),
+    )
+
+
+def delete_special_order(conn: sqlite3.Connection, order_id: int) -> None:
+    """Remove an order with its lines, its commitments and its shares of
+    every run (ON DELETE CASCADE; connections run with foreign keys on)."""
+    conn.execute("DELETE FROM special_order WHERE order_id = ?", (order_id,))
+
+
+def _order_line_values(values: Mapping[str, Any]) -> dict:
+    out = {}
+    for key, value in values.items():
+        if key not in _ORDER_LINE_FIELDS:
+            raise ValueError(f"unknown order line field {key!r}")
+        out[key] = value
+    if "quantity" in out and (out["quantity"] is None or int(out["quantity"]) <= 0):
+        raise ValueError("an order line needs a quantity of at least 1")
+    mode = out.get("blueprint_mode")
+    if mode is not None and mode not in ORDER_BLUEPRINT_MODES:
+        raise ValueError(f"unknown blueprint mode {mode!r}")
+    for key in ("sale_price_isk", "bpc_cost_isk"):
+        if out.get(key) is not None and float(out[key]) < 0:
+            raise ValueError(f"{key} cannot be negative")
+    if out.get("runs_per_bpc") is not None and int(out["runs_per_bpc"]) <= 0:
+        raise ValueError("runs per BPC must be at least 1")
+    for key, top in (("me", 10), ("te", 20)):
+        if out.get(key) is not None and not 0 <= int(out[key]) <= top:
+            raise ValueError(f"{key.upper()} must be between 0 and {top}")
+    return out
+
+
+def add_special_order_line(
+    conn: sqlite3.Connection, order_id: int, type_id: int, quantity: int,
+    **fields_,
+) -> int:
+    """Add a hull to an order. The line takes the ORDER's target index
+    (user ruling 2026-12-17) — an order with none yet takes no lines."""
+    values = _order_line_values(
+        {"type_id": type_id, "quantity": quantity, **fields_}
+    )
+    order = conn.execute(
+        "SELECT target_run_number FROM special_order WHERE order_id = ?",
+        (order_id,),
+    ).fetchone()
+    if order is None:
+        raise ValueError(f"no special order {order_id}")
+    if order["target_run_number"] is None:
+        raise ValueError("set the order's target index before adding hulls")
+    columns = ["order_id", "target_run_number", *values]
+    cur = conn.execute(
+        f"INSERT INTO special_order_line ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)})",
+        (order_id, order["target_run_number"], *values.values()),
+    )
+    conn.execute(
+        "UPDATE special_order SET modified_at = datetime('now') WHERE order_id = ?",
+        (order_id,),
+    )
+    return int(cur.lastrowid)
+
+
+def update_special_order_line(conn: sqlite3.Connection, line_id: int, **fields_) -> None:
+    values = _order_line_values(fields_)
+    if not values:
+        return
+    conn.execute(
+        f"UPDATE special_order_line SET {', '.join(f'{k} = ?' for k in values)} "
+        "WHERE line_id = ?",
+        (*values.values(), line_id),
+    )
+    conn.execute(
+        "UPDATE special_order SET modified_at = datetime('now') WHERE order_id = "
+        "(SELECT order_id FROM special_order_line WHERE line_id = ?)",
+        (line_id,),
+    )
+
+
+def delete_special_order_line(conn: sqlite3.Connection, line_id: int) -> None:
+    """Delete one hull of an order. The order counts as changed
+    (modified_at): the schedule shown is older than this until it is
+    worked out again."""
+    conn.execute(
+        "UPDATE special_order SET modified_at = datetime('now') WHERE order_id = "
+        "(SELECT order_id FROM special_order_line WHERE line_id = ?)",
+        (line_id,),
+    )
+    conn.execute("DELETE FROM special_order_line WHERE line_id = ?", (line_id,))
+
+
+def special_order_lines(
+    conn: sqlite3.Connection, order_id: int | None = None, open_only: bool = False
+) -> list[sqlite3.Row]:
+    """Order lines with their order's name, tag and status, in PRIORITY
+    order — the earlier target first, then the older order, then the
+    older line: the order stock, slots and installed hulls are handed
+    out in. `order_tag` is what the order's work is labelled with on the
+    run lists: its nickname, or its name where it has none."""
+    sql = (
+        f"SELECT l.*, o.name AS order_name, {ORDER_TAG_SQL} AS order_tag, "
+        "o.status AS order_status "
+        "FROM special_order_line l JOIN special_order o USING (order_id)"
+    )
+    where, params = [], []
+    if order_id is not None:
+        where.append("l.order_id = ?")
+        params.append(order_id)
+    if open_only:
+        where.append("o.status = 'open'")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY l.target_run_number, l.order_id, l.line_id"
+    return conn.execute(sql, params).fetchall()
+
+
+def special_order_line(conn: sqlite3.Connection, line_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT l.*, o.name AS order_name, {ORDER_TAG_SQL} AS order_tag, "
+        "o.status AS order_status "
+        "FROM special_order_line l JOIN special_order o USING (order_id) "
+        "WHERE l.line_id = ?",
+        (line_id,),
+    ).fetchone()
+
+
+def has_open_special_orders(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM special_order_line l JOIN special_order o USING (order_id) "
+        "WHERE o.status = 'open' LIMIT 1"
+    ).fetchone() is not None
+
+
+def order_bpc_default(conn: sqlite3.Connection, type_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM special_order_bpc_default WHERE type_id = ?", (type_id,)
+    ).fetchone()
+
+
+def remember_order_bpc_default(
+    conn: sqlite3.Connection, type_id: int, bpc_cost_isk, runs_per_bpc
+) -> None:
+    """Keep the last blueprint-copy figures entered for a hull type — the
+    cost of one copy and its runs (a figure left blank keeps the
+    remembered one)."""
+    conn.execute(
+        "INSERT INTO special_order_bpc_default (type_id, bpc_cost_isk, runs_per_bpc) "
+        "VALUES (?, ?, ?) ON CONFLICT (type_id) DO UPDATE SET "
+        "bpc_cost_isk = COALESCE(excluded.bpc_cost_isk, bpc_cost_isk), "
+        "runs_per_bpc = COALESCE(excluded.runs_per_bpc, runs_per_bpc)",
+        (type_id, bpc_cost_isk, runs_per_bpc),
+    )
+
+
+def write_order_schedule(
+    conn: sqlite3.Connection, stages: Iterable[Mapping[str, Any]],
+    summaries: Mapping[int, Mapping[str, Any]],
+) -> None:
+    """Replace the forward ledger with `stages` (dicts carrying the
+    special_order_commitment columns) and stamp each line's summary
+    ({line_id: {earliest_run_number, scheduled_run_number, warnings}} —
+    warnings a JSON-ready list). A line with no summary (its order was
+    closed since) loses its commitments and keeps its last summary. No
+    commit: the caller's transaction."""
+    import json
+
+    conn.execute("DELETE FROM special_order_commitment")
+    # (what each index would force was worked out with the schedule this
+    # one replaces: write_order_target_options puts the new figures back)
+    conn.execute("UPDATE special_order SET target_options = NULL")
+    # (a schedule written is a schedule worked out: set_orders_dirty)
+    conn.execute("UPDATE settings SET orders_schedule_dirty = 0 WHERE id = 1")
+    conn.executemany(
+        "INSERT INTO special_order_commitment (line_id, run_number, type_id, role, "
+        "need_run, qty, cost_qty, runs, jobs, activity_id, depth, forced, started_qty) "
+        "VALUES (:line_id, :run_number, :type_id, :role, :need_run, :qty, "
+        ":cost_qty, :runs, :jobs, :activity_id, :depth, :forced, :started_qty)",
+        [{"forced": 0, "started_qty": 0, **stage} for stage in stages],
+    )
+    for line_id, summary in summaries.items():
+        conn.execute(
+            "UPDATE special_order_line SET earliest_run_number = ?, "
+            "scheduled_run_number = ?, warnings = ?, scheduled_at = datetime('now') "
+            "WHERE line_id = ?",
+            (
+                summary.get("earliest_run_number"),
+                summary.get("scheduled_run_number"),
+                json.dumps(summary.get("warnings") or []),
+                line_id,
+            ),
+        )
+
+
+def write_order_target_options(
+    conn: sqlite3.Connection, options: Mapping[int, Any]
+) -> None:
+    """Stamp each order's target what-if ({order_id: [{target, own, all,
+    stock, stock_all}]} — engine._order_target_options). After
+    write_order_schedule, which clears every order's. No commit."""
+    import json
+
+    for order_id, rows in options.items():
+        conn.execute(
+            "UPDATE special_order SET target_options = ? WHERE order_id = ?",
+            (json.dumps(rows), order_id),
+        )
+
+
+def set_orders_dirty(conn: sqlite3.Connection) -> None:
+    """Mark the stored special-order schedule as BEHIND the orders: a
+    change to them (a save, a delete, a run executed or reopened) could
+    not be worked into it. The Special Orders page says so until a
+    schedule is written again (write_order_schedule clears the mark).
+    No commit."""
+    conn.execute("UPDATE settings SET orders_schedule_dirty = 1 WHERE id = 1")
+
+
+def orders_dirty(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT orders_schedule_dirty FROM settings WHERE id = 1"
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def run_opening(conn: sqlite3.Connection, run_number: int) -> str | None:
+    """When run `run_number` was FIRST planned, as the run_opening table
+    keeps it — where a Discard cannot reach it — or None."""
+    row = conn.execute(
+        "SELECT first_planned_at FROM run_opening WHERE run_number = ?", (run_number,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def keep_run_opening(conn: sqlite3.Connection, run_number: int, opened_at: str) -> None:
+    """Record `opened_at` as the first plan of run `run_number`, and drop
+    the numbers below the newest executed run's — no plan is made for
+    those again (the newest executed run itself may be reopened). No
+    commit: the plan's own transaction."""
+    conn.execute(
+        "INSERT INTO run_opening (run_number, first_planned_at) VALUES (?, ?) "
+        "ON CONFLICT(run_number) DO UPDATE SET first_planned_at = excluded.first_planned_at",
+        (run_number, opened_at),
+    )
+    conn.execute(
+        "DELETE FROM run_opening WHERE run_number < COALESCE("
+        "(SELECT MAX(run_number) FROM index_run WHERE status = 'complete'), 0)"
+    )
+
+
+def write_order_prebuild(conn: sqlite3.Connection, plan: Mapping[str, Any] | None) -> None:
+    """Replace the stored build-ahead list (engine._order_prebuild) —
+    None, or a list with nothing short and nothing in build, leaves no
+    row. No commit: the caller's transaction, the forward ledger's."""
+    import json
+
+    conn.execute("DELETE FROM special_order_prebuild")
+    if plan and (plan.get("short") or plan.get("in_build")):
+        conn.execute(
+            "INSERT INTO special_order_prebuild (id, plan) VALUES (1, ?)",
+            (json.dumps(plan),),
+        )
+
+
+def order_prebuild(conn: sqlite3.Connection) -> dict | None:
+    """The stored build-ahead list with `computed_at`, or None where
+    the open orders are short of nothing and nothing of the list is in
+    build (or there are none). `short` may be empty with `in_build`
+    set: everything the list asked for is being built ahead."""
+    import json
+
+    row = conn.execute(
+        "SELECT computed_at, plan FROM special_order_prebuild WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    plan = json.loads(row["plan"])
+    plan["computed_at"] = row["computed_at"]
+    return plan
+
+
+def order_commitments(conn: sqlite3.Connection, line_id: int | None = None) -> list[sqlite3.Row]:
+    """The forward ledger, by index then depth."""
+    sql = "SELECT * FROM special_order_commitment"
+    params: tuple = ()
+    if line_id is not None:
+        sql += " WHERE line_id = ?"
+        params = (line_id,)
+    sql += " ORDER BY run_number, depth, type_id, role"
+    return conn.execute(sql, params).fetchall()
+
+
+def stage_built(staged, installed, deficit, wave) -> int:
+    """Of the `staged` units a run's schedule dated on a plan row as an
+    order line's STAGE — a hull that is another hull's input (role
+    'build') — the units the row itself BUILT, read from the figures the
+    row was planned and saved at:
+
+        installed + deficit − wave
+
+    `installed` (installed_qty) is what went in this cycle, `deficit`
+    (deficit_qty) what the row still listed to build and `wave`
+    (wave_qty) the pipelines' wave on it with the orders' hull units —
+    engine._final_wave: deficit = the wave not yet installed + what the
+    FREE STOCK did not cover of the hold, so the sum less the wave is
+    what the row built, or still listed, past the wave. It does not move
+    as the jobs go in (an installed stage unit joins the free stock and
+    leaves the deficit).
+
+    The schedule dates a stage whether or not stock covers it; the row
+    nets it against its free stock — unsold hulls of earlier waves, a
+    closed order's hulls — and builds only the rest. Taken whole, a
+    stage the hangar covered took the pipeline's OWN hulls off its
+    Units (independent check of ruling I's build, 2026-12-20: twelve
+    unsold Archons in the hangar, twelve jobs in — six the pipeline's —
+    and the Profit tab counted none) and a due hull line's jobs off its
+    credit. Only what stock covered comes off: a row short of slots, or
+    one the sitting left short, still counts the stage first (§11
+    Special orders (9)). Orders first, as everywhere: where another
+    pipeline draws the final too, what the row built past the wave is
+    the stage's before it is that draw's — and so is whatever else went
+    in past the wave, up to the share: jobs the user added, or the rest
+    of a whole blueprint copy once a press after the sitting has
+    re-rounded the wave (§11 Special orders (9): 10-run copies, 6
+    requested, a stage of 18 and 12 in the hangar — two copies go in,
+    and the figure reads 6 before such a press and 10 after it).
+    Bounding the figure by the stock the cycle found was tried and
+    taken out again (second check 2026-12-21): with an order's own hull
+    job drawing the same row that cycle the stock is not free, and the
+    bound read 1 of a stage of 3.
+
+    A row no pipeline's wave and no order's hull is on (`wave` None)
+    takes nothing off: its deficit is what the stock did not cover of
+    the chain's target, the orders' hold in it — and there the
+    scheduler claims the stock a stage finds (role 'held'), so the
+    share is the built part already. The same reading, orders first,
+    holds where the plan's own loop shrinks such a row's deficit below
+    the share. One case it misses (third check 2026-12-21, older than
+    the figure; §11 Special orders (9)): the stage's own jobs DELIVERED
+    and collected, then ▶ Update stock before Mark executed — a
+    delivered job is history to the orders' schedule, so its output is
+    hangar stock, the scheduler claims it ('held') and no 'build' share
+    is left for the run to record."""
+    return max(
+        0,
+        min(
+            int(staged or 0),
+            int(installed or 0) + int(deficit or 0) - int(wave or 0),
+        ),
+    )
+
+
+def row_stage_built(row, staged) -> int:
+    """stage_built over one saved plan row (an index_run_item row),
+    `staged` being the 'build' shares the orders hold on it."""
+    return stage_built(staged, row["installed_qty"], row["deficit_qty"], row["wave_qty"])
+
+
+_STAGE_ROWS = (
+    "SELECT i.*, s.staged FROM index_run_item i JOIN ("
+    "  SELECT index_run_item_id, SUM(qty) AS staged FROM index_run_item_order "
+    "  WHERE role = 'build' GROUP BY index_run_item_id"
+    ") s USING (index_run_item_id) "
+)
+
+
+def stamp_run_stages(conn: sqlite3.Connection, index_run_id: int) -> None:
+    """Record what the run's rows built as order stages (run_stage_built)
+    — at Mark executed, with the status change, so the figure outlives
+    the shares it is worked out from: an order or a line deleted later
+    takes its shares with it, and stage hulls its own hull jobs had
+    already used were the pipeline's hulls again. A plan row's record
+    is written ONCE: a row is what one plan saved, so a run reopened
+    and executed again as it stands keeps its record — the order may be
+    gone by then, or part of it — and a run planned again has new rows
+    and none. The caller's transaction."""
+    for row in conn.execute(
+        _STAGE_ROWS + "WHERE i.index_run_id = ?", (index_run_id,)
+    ).fetchall():
+        built = row_stage_built(row, row["staged"])
+        if built > 0:
+            conn.execute(
+                "INSERT OR IGNORE INTO run_stage_built (index_run_item_id, units) "
+                "VALUES (?, ?)",
+                (row["index_run_item_id"], built),
+            )
+
+
+def run_stage_stamp(conn: sqlite3.Connection, index_run_item_id: int) -> int | None:
+    """The stage figure Mark executed recorded for a plan row, or None
+    where it recorded none."""
+    row = conn.execute(
+        "SELECT units FROM run_stage_built WHERE index_run_item_id = ?",
+        (index_run_item_id,),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def order_stage_built(conn: sqlite3.Connection) -> dict[tuple[int, int], int]:
+    """{(index_run_id, type_id): units} — what each EXECUTED run's row
+    built of its type as an order line's stage: the figure recorded at
+    Mark executed (run_stage_built), else row_stage_built over the
+    shares the row still holds. Every built stage is in it, components
+    too; its readers look up hull types only. The one figure the hull
+    settlement (engine._order_hull_settlement), the Special Orders hint
+    (web._order_hull_state) and — row by row — the pipelines' hull
+    count (costing.hull_cost) take off before anything else is
+    counted."""
+    out: dict[tuple[int, int], int] = {}
+    for row in conn.execute(
+        _STAGE_ROWS
+        + "JOIN index_run r ON r.index_run_id = i.index_run_id "
+        "WHERE r.status = 'complete'"
+    ):
+        built = row_stage_built(row, row["staged"])
+        if built > 0:
+            out[(row["index_run_id"], row["type_id"])] = built
+    # ... and what a run recorded stands, whatever became of the order.
+    for row in conn.execute(
+        "SELECT i.index_run_id, i.type_id, b.units FROM run_stage_built b "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "JOIN index_run r ON r.index_run_id = i.index_run_id "
+        "WHERE r.status = 'complete'"
+    ):
+        out[(row["index_run_id"], row["type_id"])] = int(row["units"])
+    return out
+
+
+def order_run_rows(
+    conn: sqlite3.Connection, line_id: int | None = None,
+    index_run_id: int | None = None, executed_only: bool = False,
+) -> list[sqlite3.Row]:
+    """An order's shares of the runs' plan rows — index_run_item_order
+    with the run it belongs to (index_run_id, run_number, status) and the
+    row's type — oldest run first."""
+    sql = (
+        "SELECT a.*, i.type_id, i.index_run_id, r.run_number, r.status AS run_status "
+        "FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "JOIN index_run r USING (index_run_id)"
+    )
+    where, params = [], []
+    if line_id is not None:
+        where.append("a.line_id = ?")
+        params.append(line_id)
+    if index_run_id is not None:
+        where.append("i.index_run_id = ?")
+        params.append(index_run_id)
+    if executed_only:
+        where.append("r.status = 'complete'")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY r.run_number, a.depth, i.type_id"
+    return conn.execute(sql, params).fetchall()
+
+
+def run_carries_lines(
+    conn: sqlite3.Connection, index_run_id: int | None, line_ids: Iterable[int]
+) -> bool:
+    """Does the run's plan hold a share of any of these order lines?"""
+    line_ids = list(line_ids)
+    if index_run_id is None or not line_ids:
+        return False
+    marks = ",".join("?" * len(line_ids))
+    return conn.execute(
+        "SELECT 1 FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        f"WHERE i.index_run_id = ? AND a.line_id IN ({marks}) LIMIT 1",
+        (index_run_id, *line_ids),
+    ).fetchone() is not None
+
+
+def set_orders_removed(conn: sqlite3.Connection, index_run_id: int, removed: bool) -> None:
+    """Mark (or clear) that the run still lists an order or a hull that
+    was deleted after it was planned — index_run.orders_removed."""
+    conn.execute(
+        "UPDATE index_run SET orders_removed = ? WHERE index_run_id = ?",
+        (1 if removed else 0, index_run_id),
+    )
+
+
+def delete_run_order_rows(conn: sqlite3.Connection, index_run_id: int) -> None:
+    """Drop a run's order shares — BEFORE its items (foreign keys)."""
+    conn.execute(
+        "DELETE FROM index_run_item_order WHERE index_run_item_id IN "
+        "(SELECT index_run_item_id FROM index_run_item WHERE index_run_id = ?)",
+        (index_run_id,),
+    )
