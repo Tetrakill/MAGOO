@@ -3,7 +3,7 @@
 **Standalone industry planning application for EVE Online**
 
 Stack: Python · Flask · SQLite · SciPy · Jinja2
-Status: v1.33.0 built and live (▶ Update stock and Re-Plan @ Today's $$$ on the open run — every decision held at the run's saved prices until a re-decision previewed in a pop-up; contract sales carry no market fees on the Ledger; the Net Worth tab — a whole-account snapshot on every ESI update, valued at Jita sell, graphed over time, with a jEveAssets history import; planning is its own button and an ESI update never re-plans; the 2026-12-05 review's fixes; Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
+Status: v1.34.0 built and live (Special Orders — one-off ship orders scheduled into the index runs ahead of the standard lines, each hull with its own blueprint figures, cost and profit, and one build-ahead list of what the date forces; ▶ Update stock and Re-Plan @ Today's $$$ on the open run — every decision held at the run's saved prices until a re-decision previewed in a pop-up; contract sales carry no market fees on the Ledger; the Net Worth tab — a whole-account snapshot on every ESI update, valued at Jita sell, graphed over time, with a jEveAssets history import; planning is its own button and an ESI update never re-plans; the 2026-12-05 review's fixes; Alchemy for Profit — a per-route Never-run grid, a profit tail over the spare reaction slots, and a for-sale hold anchored to ESI installs and settled by observed sales, booked on the Ledger and the Profit tab; the Profit tab counts the hulls ESI shows installed, and the Index Runs list carries the opening Buy total with revenue and profit per run; the Buy tab — purchases recorded from ESI, realized cost at what was paid, one live run per buying cycle; engine, MILP allocation, sizing feedback
 loop iterated to convergence, alchemy — landed route comparison,
 lag-based costing, capital + structure pricing, Upwell structures /
 rigs / components in scope, two-venue buying (Jita vs C-J6 landed) with
@@ -31,7 +31,7 @@ the installer is still buildable), native WebView2 window,
 shared-client-id PKCE login in the user's own browser, versioned schema
 with pre-migration backups, portable zip self-heals the Mark of the Web
 on first launch)
-Last updated: 2026-12-11
+Last updated: 2026-12-21
 
 ---
 
@@ -4702,7 +4702,7 @@ confirmed open item (2026-08-20).
 | Market prices | Done — public ESI adjusted prices + cached regional orders + the structure market's best prices and sell ladders (`market.py`) |
 | Web UI | **Done** — dashboard, pipelines (bulk Excel paste incl. per-ship ME/TE), settings (globals + per-class build settings + tracked systems), characters (in-app SSO), index runs with buy/build/reaction lists, Multibuy export, wallet-vs-buy-total check, per-run Profit tab (lagged, on executed runs) + current-prices Profit page (v1.5) |
 | ESI guideline compliance | Done — central `esi_request`: descriptive User-Agent, error-limit backoff (X-ESI-Error-Limit / 420 / Retry-After), 5xx retry. Per-endpoint cache-expiry honoring deferred (snapshot volume is one pull per cycle) |
-| Test suite | 1548 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration) |
+| Test suite | 1915 tests passing (industry, classification, BOM, engine, cost lots, blacklist, job ceilings, JIT purchasing, alchemy, price cache + region-wide fallback, lag + current costing, capital pricing, structure pricing/freight exemption, Thukker rigs, chain-cost savings, consumption feedback, ESI refresh scoping + fitted/deployed stock, structure planning, two-venue buying (venue chooser, ladders, buy quotes, venue persistence, per-venue freight), run-tab template renders, compressed sourcing, buy fill pricing + venue splitting, invention comparison, review regressions, game-data re-import after an update, fill-aware build-vs-buy + pricing basis, compressed re-solve + partly wanted batches, SDE import atomicity, schema/settings integrity, the sales ledger — pull idempotency, the contiguous transactions cursor, owner normalisation, role/scope/token/rate-group degrade, contract attribution, venue-aware net income, unrealized profit, Top 10s, calendar windows, SVG charts, page and ESI-tab renders, the three-step ESI update, schema 9 migration, the install check — rationing, packing, finals by return, per-job cycle need, the stock-aware slot backfill and the startable-jobs cap, alchemy under contention, per-sale-date cost vintages, schema 10 and 11 migrations, alchemy in stuck jobs' slots, split-row buy moves and the timing guard, built fuel bought just in time, unrealized revenue, the Buy tab — ESI-recorded purchases (wallet buys, accepted item exchanges, contract scaling, unplanned-ore conversion, buying-cycle windows, per-owner Count buys, the default inbound freight venue), realized cost from purchase lines (the blend, the covered-raw re-blend, freight by purchase location, the zero-purchase identity), the live run (re-plan in place, pools always the settings', hangar ore as minerals, this cycle's installed finals), schema 12 migrations and the upgrade replay, the four-column Buy tab, Multibuy All and the per-group lists, the Industry Jobs / Stockpile renames, the ESI job record — recording and status flips, the pull log's coverage, the executed run's installed hulls, the Profit tab's wording — and the Index Runs list — the frozen opening Buy total, revenue and profit per run, the estimate, the dashes and the failure guard — and alchemy for profit: the Never-run grid, the profit tail, its shared cap and the running-jobs netting, the route cost at fills and compressed cover, the for-sale hold's anchors, derivation from the job record, life, bites and plan-figure fallback, the settle (issue-date order, room, the closing bound, split contracts), Mark sold / undo under the write lock, the guards on Mark executed, Reopen and Discard, the Sell in Jita panel and the For sale stat, the Stockpile annotations, the Profit tab's and the Ledger's alchemy tables, the Index Runs estimate and its failure badge, the schema 14 migration, special orders — the pure scheduler, the engine glue, costing and the books, the tab and the run-page tags, the rulings and every review round's regressions, the standard plans held field for field against a golden file while no order is open, and the confirmation dialog's guard run in node) |
 
 First live index run (2026-08-15, Hulk ×8 pipeline): 78 items, 68 already
 covered by stock + 129 in-progress corp jobs, 0 builds (all slots occupied —
@@ -6023,6 +6023,89 @@ Tests 555 → 560 (`test_pinned_type_lets_another_ore_cover_the_rest`,
 `test_a_row_the_market_cannot_fill_is_dropped_not_under_costed`,
 `test_a_partly_wanted_batch_is_bought_only_when_it_beats_direct`,
 `test_thin_structure_book_splits_the_multibuy_like_the_venue_cell`).
+
+### v1.34.0 (2026-12-21): the Special Orders tab — one-off ship orders scheduled into the index runs ahead of the standard lines, with their own cost, profit and build-ahead list — commit 4d82e7a
+
+The user's request of 2026-12-17: large one-off orders for ships (378
+hulls across the first three) to be built beside the standard
+pipelines, in as few index runs as the chain allows, without the plan
+turning into a second buy list. Built on `dev` over 2026-12-17 to
+2026-12-21 and tried by the user on copies of production throughout.
+§2 feature 22 is the description; §7 "Special orders" the calculation;
+§10 the rulings, row by row; §11 "Special orders" the known limits.
+
+**The tab.** An order is opened with a name, a nickname (its short tag
+on the run lists) and ONE target index — the index run its hull jobs go
+in. Hulls are added afterwards: a hull, an exact quantity, a sale price,
+and blueprint figures that are the LINE's own (Runs / BPC, ME, TE, the
+Invention choice, BPC cost — a new line starts from what is on record
+for the hull's blueprint, else ME 0 / TE 0, and from then on nothing is
+read from or written to the Pipelines page). Each line and each order shows
+its cost, profit and margin; the header totals all open orders.
+
+**The index runs stay the master list.** The tab issues no instruction
+of its own. What an order needs in a run is on that run's Industry Jobs
+and Buy lists, on the same rows as standard work, tagged
+`order: <nickname>`; with no order due, a run's plan is the standard
+plan field for field (pinned by `tests/golden/standard_plans.json`).
+Saving an order never re-plans a run, and neither does an ESI update:
+the open run takes a change in on ▶ Update stock or Re-Plan @ Today's
+$$$, and the tab says while it has not.
+
+**The schedule** (`magoo/orders.py`, a pure scheduler over injected
+inputs; `engine.py` feeds and persists it). Every stage starts in the
+latest run that still makes the target, one index run of lead per chain
+level. Stock is taken only where the date forces it; a pipeline's
+working stock an order takes is NOT bought back (user ruling: "treat it
+like spinning up"). Spare stock is claimed only within reach of the run
+that uses it. An intermediate the market beats landed is bought, as deep
+as the order book holds below the build cost. An order's jobs take their
+slots before the pipelines' finals and the MILP; the slot pools stay the
+configured pools. ↻ Recalculate and every save work the schedule out at
+the prices the open run was decided at, so the tab and ▶ Update stock
+agree.
+
+**To have ready by index N.** One list for all open orders together:
+what could not be started early enough in an index run and stock does
+not cover. It is on no run's Buy list — the tab alone asks for it — with
+the cost to buy, the cost to build from raw materials, what building
+saves in ISK and percent, a Multibuy, and every job building it ahead
+takes.
+
+**Whose hulls.** A hull a pipeline also makes counts to the order first
+in its target run. An open order's started hulls are its ships — no
+stock for any job — until it is marked delivered. Cancelling or deleting
+an order moves its started hulls onto the pipelines' books (the Profit
+tab's Units and the Index Runs list) and changes no plan; a stage hull —
+one built as another hull's input — is counted as far as the run's row
+built it, and what a run built as a stage is recorded when the run is
+marked executed (`run_stage_built`), so the figure outlives the order.
+An order's sale carries no market fees.
+
+**Schema 16, one-way.** New tables `special_order`,
+`special_order_line`, `special_order_commitment`,
+`index_run_item_order`, `special_order_bpc_default`,
+`special_order_prebuild`, `run_opening`, `run_stage_built`; order
+columns on `index_run_item`, `index_run` and `settings`. The reference
+build gains `ref_type_market_group` (which blueprints are NPC-seeded),
+so the game data is re-imported once on the first launch. The ESI
+snapshot marks a delivered job's entry in `job_starts`.
+
+**Also.** Destructive buttons ask in an in-page dialog (`data-confirm`,
+`dialog#confirm`) instead of the browser's own prompt; the deficit
+dialog and the run pages carry the orders' tags and holds.
+
+**Reviews.** One independent review on 2026-12-17 (10 defects) and a
+second on 2026-12-18 (45 issues) were fixed over seven rounds; nine
+questions (A–I) were put to the user and ruled on 2026-12-20, and one
+more on 2026-12-21 (a deleted order's hulls are the pipelines',
+delivered or not). The last build went through four further independent
+find-and-refute checks, the final two reading "ship". 303 hand-written
+mutations of the new code are each caught by a test, and a 20-state
+buy-install-execute cycle on a copy of production plans identically
+with and without the changes where no order is open.
+
+Tests 1548 → 1915.
 
 ### v1.33.0 (2026-12-11): ▶ Update stock and Re-Plan @ Today's $$$ on the open run — its decisions are held until a previewed re-decision; contract sales carry no market fees — commit f389551
 
