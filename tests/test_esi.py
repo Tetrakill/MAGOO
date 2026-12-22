@@ -829,7 +829,9 @@ def test_a_delivered_job_records_its_start_but_credits_nothing(
     finished and was delivered before Mark executed still belongs to the
     wave — dropping it would let the next re-plan plan the whole wave
     again. So the feeds include completed jobs and a delivered job
-    records [start, runs x portion] in job_starts ONLY: its output is on
+    records [start, runs x portion, 1] in job_starts ONLY — the 1 marks
+    it delivered (2026-12-19: the special orders' schedule sets aside
+    only this cycle's jobs still in flight) — its output is on
     hand, so no in_progress, no active-job count, no job_ends. It still
     passes the tracked-system filter and the job_id dedup; a delivered
     LAB job records nothing."""
@@ -859,7 +861,7 @@ def test_a_delivered_job_records_its_start_but_credits_nothing(
         corp_wallets={2001: 0.0},
     )
     state = esi.refresh_state(conn, ref)
-    assert state["job_starts"] == {hulk: [["2026-09-25T09:30:00Z", 2]]}
+    assert state["job_starts"] == {hulk: [["2026-09-25T09:30:00Z", 2, 1]]}
     assert state["in_progress"] == {}
     assert state["active_jobs"] == {
         config.ACTIVITY_MANUFACTURING: 0, config.ACTIVITY_REACTION: 0,

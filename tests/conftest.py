@@ -84,6 +84,19 @@ def template_app():
             "update_banner": lambda: None,
         }
     ]
+    # plan_action() is a jinja GLOBAL (v1.33), not a context processor,
+    # so the stub above does not cover it: the run pages, the runs list
+    # and the dashboard call it lazily, and the real one opens
+    # config.DB_PATH — the developer's own database — and runs
+    # ensure_schema on it. Harmless while its schema matches; on a branch
+    # that bumps SCHEMA_VERSION the first render test MIGRATED that
+    # database and dropped a pre-upgrade backup into the real
+    # data/backups (found 2026-12-17, the schema-16 work). "No run is
+    # open, nothing blocks planning" is what a render test gets.
+    app.jinja_env.globals["plan_action"] = lambda: {
+        "open_id": None, "open_number": None, "planned_start": None,
+        "blocked": None, "stale_since": None, "priced_at": None,
+    }
     return app
 
 
@@ -117,6 +130,50 @@ def _no_writes_into_the_real_backups_dir():
         f"test wrote into the real data/backups: {sorted(added)} (removed) — "
         "monkeypatch config.DATA_DIR / DB_PATH to the temp dir"
     )
+
+
+@pytest.fixture(autouse=True)
+def _fast_test_databases(monkeypatch):
+    """Create every test database without synced writes.
+
+    Nearly every test builds a fresh state database and runs
+    store.ensure_schema on it: ~290 DDL statements (the schema, then every
+    migration), each committing on its own. With SQLite's default
+    synchronous=FULL each commit waits for the disk — measured 2026-12-17:
+    ~0.9 s per database on an idle machine and several seconds on a busy
+    one, against ~0.1 s with synced writes off and ~0.03-0.1 s for the
+    plan the test is actually about. That wait, about 1,500 times over,
+    WAS the suite's 25 minutes.
+
+    A test database lives in tmp_path and dies with the test, so nothing
+    about it needs to survive a power cut. synchronous=OFF changes
+    durability only — never what a connection reads, what a transaction
+    rolls back, or what another connection sees — and it is per
+    connection, so only the connection ensure_schema is called on runs
+    without syncs (the one the test goes on to write through). The app's
+    own store.connect() settings and store.ensure_schema itself are
+    untouched: this wraps the call, in tests only.
+
+    MAGOO_TEST_SYNC=1 runs the suite at SQLite's real settings."""
+    import os
+    import sqlite3 as _sqlite3
+
+    from magoo import store
+
+    if os.environ.get("MAGOO_TEST_SYNC") == "1":
+        yield
+        return
+    real = store.ensure_schema
+
+    def ensure_schema(conn, *args, **kwargs):
+        try:
+            conn.execute("PRAGMA synchronous = OFF")
+        except _sqlite3.OperationalError:
+            pass  # inside a transaction: keep the caller's setting
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(store, "ensure_schema", ensure_schema)
+    yield
 
 
 @pytest.fixture(scope="session")

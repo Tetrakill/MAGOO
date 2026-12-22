@@ -18,6 +18,7 @@ Phases:
   8. Cost-lot bookkeeping primitives (FIFO vintage costing)
 """
 
+import contextvars
 import json
 import logging
 import math
@@ -28,7 +29,7 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import coo_matrix
 
-from . import bom, config, costing, industry, store
+from . import bom, config, costing, industry, orders, store
 
 log = logging.getLogger(__name__)
 
@@ -111,8 +112,9 @@ class Snapshot:
     # from a stored snapshot hours old never saw the purchases made since.
     fetched_at: str | None = None
     # v1.29 revision 7 (user ruling 2026-09-29): per product type, one
-    # [start_date, units] pair per manufacturing / reaction job ESI
-    # reports — active, paused, ready AND delivered, units = runs ×
+    # [start_date, units] entry per manufacturing / reaction job ESI
+    # reports — active, paused, ready AND delivered (a delivered job's
+    # entry is [start_date, units, 1] since 2026-12-19), units = runs ×
     # portion (esi.refresh_state, read back by store.latest_esi_snapshot;
     # start_date is ESI's ISO text, verbatim). plan_index_run counts the
     # units started after its cycle_cut as THIS cycle's wave
@@ -130,6 +132,14 @@ class Snapshot:
     # caps the bought share at what the decided build leaves instead of
     # walking them again. Empty = no decided split: every other plan.
     decided_splits: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    # When the price side was saved as a run's price set (the caller of
+    # with_price_inputs passes the set's own time): its order books are
+    # as they stood THEN, so they still hold the rungs of everything
+    # bought since. None = today's cache, which holds none of the
+    # purchases ESI has shown (the update that brings a purchase
+    # refreshes the prices first). Read by the special orders'
+    # build-ahead list alone (_order_plan).
+    priced_at: str | None = None
 
     def price(self, type_id: int) -> float | None:
         return self.prices.get(type_id)
@@ -377,6 +387,145 @@ class PlanItem:
     # from slots whose allocated jobs cannot start this cycle. Not
     # persisted; the plan-time figure the tests read.
     backfilled_jobs: int = 0
+    # Special orders (schema 16, user rulings 2026-12-17) — all zero /
+    # False on a row no open order touches, which is every row of a plan
+    # made with no open order (the standard engine's output is then
+    # field for field what it was). Stamped once by _apply_order_plan,
+    # never reset by the feedback loop.
+    #   order_hold_qty  units the orders need this row to still hold
+    #                   after this run's installs, for a job of theirs in
+    #                   a later run — INSIDE target_stock_qty (persisted)
+    #   order_qty       on a hull: the units of this run's wave that are
+    #                   an order's — exact, never rounded to whole copies
+    #                   (persisted, beside the pipelines' requested_qty)
+    #   order_runs      runs the orders need STARTED on this row in this
+    #                   run (the hull's and the stages built for them) —
+    #                   their slots come first
+    #   order_drawn     an order's job draws this buildable in this run —
+    #                   from stock (its own, spare, or the working stock
+    #                   a tight date forces: the order wins it) or from
+    #                   the units bought for it (order_buy_qty)
+    #   order_buy_qty   of that draw, the units the schedule has
+    #                   BOUGHT for the order in this run: what a tight
+    #                   date forces beyond the stock, and what the market
+    #                   beats building — bought just in time, on top of
+    #                   whatever the row buys toward its own target.
+    #                   Nothing is bought
+    #                   for what an order leaves the PIPELINES short of
+    #                   (user ruling 2026-12-17) — their jobs wait and
+    #                   the row re-makes it, as when a line is spun up
+    #   order_row       the row is in the plan because of an order (it
+    #                   may carry no pipeline demand at all)
+    #   order_market_qty  of order_buy_qty, the units bought because
+    #                   the market beats building them (not date-forced):
+    #                   they take the book's cheap rungs FIRST, so the
+    #                   row's own build-or-buy split walks the rungs
+    #                   behind them (_market_split)
+    order_hold_qty: int = 0
+    order_qty: int = 0
+    order_runs: int = 0
+    order_drawn: bool = False
+    #   order_buy_total_qty  every unit the schedule has bought for the
+    #                   orders on this row in this run, the part already
+    #                   inside hull jobs in build included (order_buy_qty
+    #                   is the part whose jobs are still to start)
+    #   order_landed_qty  the units of this type bought since the run
+    #                   first carried an order that are IN THE HANGAR —
+    #                   what the run's purchase record holds
+    #                   (run_purchase: ESI's wallet buys and accepted
+    #                   contracts), as far as the stock has grown since
+    #                   (_order_plan). They count toward the orders'
+    #                   purchases first: what is still to buy for an
+    #                   order is the total less these (_order_bought).
+    #                   0 where no order buys
+    order_buy_qty: int = 0
+    order_market_qty: int = 0
+    order_buy_total_qty: int = 0
+    order_landed_qty: int = 0
+    #   order_forced_qty  of order_buy_qty, the units the DATE forces —
+    #                   the ones on the build-ahead list ("To have ready
+    #                   by index N", _order_prebuild); the rest is what
+    #                   the market beats building (order_market_qty)
+    #   order_ready_qty  user ruling 2026-12-20: the date-forced units
+    #                   are NOT on the run's Buy list — the user buys
+    #                   them, or builds them ahead outside the cycle,
+    #                   from that list — and the plan COUNTS ON them
+    #                   being in the hangar at the sitting. This is the
+    #                   part of the row's arrivals that comes that way
+    #                   (_order_ready, Phase 7): never inside
+    #                   recommended_buy_qty, always beside it wherever
+    #                   the plan asks "what will be there" — the slots,
+    #                   the feedback loop, the install check, the
+    #                   low-stock test — and wherever a purchase is
+    #                   priced (the fill, the order's cost). Persisted
+    #   order_ready_hub_qty / _structure_qty / _unfilled_qty  that part's
+    #                   share of the row's fill: hub_buy_qty,
+    #                   structure_buy_qty and unfilled_qty stay the fill
+    #                   of EVERYTHING arriving (the order's cost reads
+    #                   them), and the Buy tab's venue lists take these
+    #                   off — the Buy list's own units walk the book
+    #                   first, the list's units are the tail of the
+    #                   same walk (_sourcing_pass). Persisted
+    #   order_ships_qty  on a hull's row: the open orders' own SHIPS
+    #                   standing in its stock — hull jobs started for
+    #                   their lines, built or in build, not handed over
+    #                   yet. No job may draw them (user ruling
+    #                   2026-12-20: another order's ships are never an
+    #                   input — _job_stock), and they are no chain stock
+    #                   either: the row's deficit and its low-stock test
+    #                   are sized without them (_chain_stock,
+    #                   _final_wave). on_hand_qty and in_progress_qty
+    #                   stay what ESI shows. Persisted (the deficit
+    #                   dialog names them)
+    order_ships_qty: int = 0
+    #   order_in_flight_qty  units of the type in flight from jobs
+    #                   STARTED THIS CYCLE, which the orders' schedule
+    #                   leaves out of its stock (it is worked out
+    #                   against the hangar as the cycle found it) and
+    #                   the row's stock holds. Before the sitting that
+    #                   is an outside job building a list item ahead:
+    #                   counted against the date-forced units, like a
+    #                   purchase that has landed (_order_ready; check of
+    #                   2026-12-20 — counted as stock AND as list units
+    #                   still to come, the row built less and the
+    #                   install check read jobs installable that the
+    #                   hangar could not feed). Not persisted
+    order_in_flight_qty: int = 0
+    order_forced_qty: int = 0
+    order_ready_qty: int = 0
+    order_ready_hub_qty: int = 0
+    order_ready_structure_qty: int = 0
+    order_ready_unfilled_qty: int = 0
+    order_row: bool = False
+    #   order_std_bought  the production blacklist has the pipelines BUY
+    #                   this type, and the row is buildable in this run
+    #                   only because an order's hull is due on it: the
+    #                   order's units are built, everything the standard
+    #                   jobs draw is still bought just in time
+    #                   (_apply_order_plan makes it so).
+    order_std_bought: bool = False
+    #   order_groups    the orders' hull jobs on this row in this run
+    #                   that are still to start, in priority order —
+    #                   (runs, jobs, ME) per line. They are the ORDER's
+    #                   jobs (user ruling 2026-12-18: an order's
+    #                   blueprint figures are entered on the order, never
+    #                   read from a pipeline): packed as the line's own
+    #                   Runs / BPC and TE pack them, drawn at the line's
+    #                   own ME, and never sharing a job with the row's
+    #                   standard runs — which keep the blueprint's
+    #                   figures (_draw_calculator, _order_jobs)
+    #   order_group_runs  the hull runs those groups started from, before
+    #                   this cycle's installs came off them
+    #   te_override     the TE the row's job time is worked out at — the
+    #                   line's, on a row only an order builds
+    #   order_group_limits  beside order_groups, line for line: the
+    #                   most runs ONE hull job of that line holds (its
+    #                   Runs / BPC inside its window) — what the rest of
+    #                   a partly started line is packed at
+    order_groups: tuple = ()
+    order_group_runs: int = 0
+    order_group_limits: tuple = ()
+    te_override: int | None = None
 
     @property
     def buildable(self) -> bool:
@@ -403,12 +552,145 @@ class Plan:
     # could price, profitable or not (the last alchemy pass's figures).
     # Transient: never persisted. Empty when the tail did not run.
     alchemy_sale_candidates: dict[int, dict] = field(default_factory=dict)
+    # Special orders (2026-12-17): what the open orders asked of this
+    # run — the schedule, the lines and what was stamped on the rows
+    # (OrderPlan); None when no open order line is owed anything.
+    orders: "OrderPlan | None" = None
 
     def by_action(self, action: str) -> list[PlanItem]:
         return sorted(
             (i for i in self.items.values() if i.recommended_action == action),
             key=lambda i: i.depth,
         )
+
+
+# ---------------------------------------------------------------------------
+# Special orders: the hulls due in the run being planned
+# ---------------------------------------------------------------------------
+
+# The order hulls whose final job is due in the run plan_index_run is
+# working on (user rulings 2026-12-17). Such a hull is treated like a
+# pipeline final by everything that asks "is this a final?" in order to
+# decide a BUY — it is never flipped to a purchase,
+# never rounded up, ranked first by the install check — so those places
+# read _final_types. A context variable, not a parameter: the phases
+# keep their signatures (the tests call them directly), a thread plans
+# one run at a time, and with no open order the set is empty, so
+# _final_types is exactly the pipelines' finals. The stockpile
+# arithmetic (targets, the wave, cycle need, R7) keeps reading the
+# pipelines' finals alone: an order's hull is one job, not a line.
+_ORDER_HULLS: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "magoo_order_hulls", default=frozenset()
+)
+
+
+def _final_types(conn) -> set[int]:
+    """The active pipelines' finals plus the order hulls due in the run
+    being planned."""
+    return {
+        p["final_product_type_id"] for p in store.active_pipelines(conn)
+    } | _ORDER_HULLS.get()
+
+
+def _order_wave(item: "PlanItem") -> tuple[int, int]:
+    """(order_credit, order_left) of a hull row an order is due on: the
+    units of the order's part already installed this cycle and the part
+    still to start. Installs count to the order FIRST (user ruling 3,
+    2026-12-17) — the pipeline's wave is what is left. (0, 0) on every
+    row no order hull is due on."""
+    if item.order_qty <= 0:
+        return 0, 0
+    credit = min(item.order_qty, max(0, item.installed_qty))
+    return credit, item.order_qty - credit
+
+
+def _order_jobs(item: "PlanItem") -> int:
+    """The jobs the orders' runs on this row take: each line's hull jobs
+    as its own schedule packed them (order_groups — what is still to
+    start), and the stages built for an order at the row's own window.
+    0 on every row no order starts a job on."""
+    jobs = sum(group[1] for group in item.order_groups)
+    built = max(0, item.order_runs - item.order_group_runs)
+    if built and item.max_runs_per_job > 0:
+        jobs += math.ceil(built / item.max_runs_per_job)
+    return jobs
+
+
+def _std_installed(item: "PlanItem") -> int:
+    """The units installed this cycle that are the PIPELINES' — what is
+    left of installed_qty once the order's part has taken its share."""
+    return max(0, item.installed_qty - item.order_qty)
+
+
+def _group_part(item: "PlanItem") -> tuple[int, int]:
+    """(runs, jobs) of the orders' hull jobs still to start on this row
+    (order_groups). (0, 0) on every row no order hull is due on."""
+    return (
+        sum(group[0] for group in item.order_groups),
+        sum(group[1] for group in item.order_groups),
+    )
+
+
+def _order_part(item: "PlanItem") -> int:
+    """The runs of this row's plan that are an ORDER's: its hull jobs
+    still to start and the stages built for it. The install check serves
+    exactly these first; the row's other runs are standard work and are
+    served with the pipelines' (review 2026-12-18). 0 on every row no
+    order starts a job on."""
+    group_runs, _jobs = _group_part(item)
+    return group_runs + max(0, item.order_runs - item.order_group_runs)
+
+
+def _group_jobs(item: "PlanItem", runs: int) -> int:
+    """The jobs the first `runs` of the orders' hull runs on this row
+    take, each line's as its own schedule packed them — the count
+    _draw_calculator walks the groups with, so a draw and its job figure
+    never disagree."""
+    jobs, left = 0, runs
+    for group_runs, group_jobs, _me in item.order_groups:
+        take = min(left, group_runs)
+        if take <= 0:
+            break
+        if group_jobs > 0:
+            # ... at the runs one of the line's jobs holds — the rule
+            # _runs_in_jobs converts the other way with, so the two
+            # agree on every count (second check 2026-12-19: in
+            # proportion, 5 of a 7-run line in 3 jobs read as 3 jobs
+            # where its 3-run jobs hold them in 2).
+            jobs += min(group_jobs, math.ceil(take / math.ceil(group_runs / group_jobs)))
+        else:
+            jobs += math.ceil(take / max(1, item.max_runs_per_job))
+        left -= take
+    return jobs
+
+
+def _runs_in_jobs(item: "PlanItem", jobs: int) -> int:
+    """The runs `jobs` jobs of a (non-saturating) row hold: its plan's
+    total, capped at the jobs' windows. On a row carrying an order's
+    hull jobs those come first — as their slots do — each line's at the
+    runs ITS schedule packed into a job (the line's own Runs / BPC and
+    TE); the row's window caps only the standard runs, in the jobs left
+    (review 2026-12-18: converting every job at the row's window dropped
+    order hulls whose jobs all had a slot)."""
+    if not item.order_groups:
+        return min(item.total_runs_needed, jobs * item.max_runs_per_job)
+    runs, left = 0, jobs
+    for group_runs, group_jobs, _me in item.order_groups:
+        take = min(left, group_jobs)
+        if take <= 0:
+            break
+        runs += (
+            group_runs
+            if take >= group_jobs
+            else min(group_runs, take * math.ceil(group_runs / group_jobs))
+        )
+        left -= take
+    group_runs, _group_jobs_total = _group_part(item)
+    standard = max(0, item.total_runs_needed - group_runs)
+    return min(
+        item.total_runs_needed,
+        runs + min(standard, max(0, left) * item.max_runs_per_job),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +739,10 @@ def _expand_and_merge(conn, ref, output_qty=None) -> dict[int, PlanItem]:
     # consumes another pipeline's final as a blacklisted intermediate would
     # otherwise strip that final's buildability (order-dependent).
     if blacklist is not None:
+        # (An order hull due in this run is NOT exempt here — review
+        # 2026-12-17: the pipelines go on buying a type the blacklist
+        # names, and nothing under it joins their chains. The order makes
+        # the row buildable for its own units: _apply_order_plan.)
         finals = {p["final_product_type_id"] for p in pipelines}
         category_check = blacklist
         blacklist = lambda t: t not in finals and category_check(t)
@@ -556,6 +842,14 @@ def _apply_targets(
     ).items():
         merged[material_id].target_stock_qty += extra
 
+    # Special orders (2026-12-17): the units the open orders need this
+    # row to still hold after this run's installs sit on top of the
+    # target — a reservation is a raised target, since ESI cannot tell
+    # the units apart. 0 on every row without an order.
+    for item in merged.values():
+        if item.order_hold_qty > 0:
+            item.target_stock_qty += item.order_hold_qty
+
     for item in merged.values():
         item.on_hand_qty = snapshot.on_hand.get(item.type_id, 0)
         item.in_progress_qty = snapshot.in_progress.get(item.type_id, 0)
@@ -634,9 +928,16 @@ def _apply_targets(
             # stock, net of the wave's own installed units, which
             # in-flight output already holds (contract amendment 2).
             # Single-role finals have no component share.
+            # ... as does what the open ORDERS need this final to still
+            # hold after this run (2026-12-17, review of that day: the
+            # hold raised the target and the deficit ignored it, so a
+            # hull's component that is also a pipeline's final was never
+            # built for the order). 0 without one.
             component_share = item.cycle_need_qty - item.requested_qty
             _credit, wave_left, free_stock = _final_wave(ref, item)
-            item.deficit_qty = wave_left + max(0, component_share - free_stock)
+            item.deficit_qty = wave_left + max(
+                0, component_share + item.order_hold_qty - free_stock
+            )
         else:
             # A stage must END the cycle back at target, so the deficit
             # includes what this cycle's downstream jobs will consume
@@ -645,13 +946,27 @@ def _apply_targets(
             # Without this term, a fully-stocked stage plans zero jobs,
             # gets drained by this cycle's consumers, and the whole line
             # oscillates full/empty one cycle out of phase.
-            item.deficit_qty = max(
-                0,
-                item.target_stock_qty
-                + item.cycle_need_qty
-                - item.on_hand_qty
-                - item.in_progress_qty,
+            # An order hull due on a row that is no pipeline's final
+            # (2026-12-17): its units are this run's job, never netted
+            # against stock — the part not yet installed is added on
+            # top, and the part already installed (in flight, or
+            # delivered) is the order's, not chain stock. Both 0 without
+            # an order. The credit comes off the stock only as far as
+            # the stock goes (review 2026-12-17): hulls installed,
+            # delivered and handed over are in neither figure, and an
+            # unclamped credit read their absence as a deficit — the
+            # run built them, and bought their components, again.
+            # ... and the open orders' ships from executed runs are no
+            # chain stock either (_chain_stock, check of 2026-12-20).
+            _credit, order_left = _order_wave(item)
+            stock = _chain_stock(item)
+            item.deficit_qty = order_left + max(
+                0, item.target_stock_qty + item.cycle_need_qty - stock
             )
+            if item.order_std_bought:
+                # The pipelines buy this type; only the order's hulls
+                # are built here (_apply_order_plan).
+                item.deficit_qty = order_left
 
 
 def _composite_extra_targets(
@@ -696,6 +1011,12 @@ def _composite_extra_targets(
             and item.alchemy_profit_jobs >= item.jobs_allocated > 0
         ):
             continue
+        # Nor is a composite only a special order makes (2026-12-17: the
+        # row carries no pipeline demand): the adder stocks a LINE's
+        # inputs a run ahead, and an order's one job is scheduled with
+        # exactly the inputs it draws.
+        if item.order_row and item.merged_min_qty == 0:
+            continue
         mat_mult = industry.build_multiplier(
             ref,
             class_settings.get(item.item_class, industry.NPC_STATION),
@@ -728,10 +1049,7 @@ def _steady_packing(
         return []
     jobs = math.ceil(runs / max_runs)
     info = ref.type_info(item.type_id)
-    saturating = (
-        item.activity_id == config.ACTIVITY_REACTION
-        and info.group_id not in config.NON_SATURATING_REACTION_GROUPS
-    )
+    saturating = _saturating_reaction(ref, item)
     exact_total = item.type_id in finals or (
         info.category_id == config.CATEGORY_SHIP
         and info.group_id in config.EXACT_QTY_SHIP_GROUPS
@@ -940,9 +1258,13 @@ def _wave_units(ref, item: PlanItem) -> int:
     one figure _final_wave sizes by and plan_index_run persists as
     wave_qty for the Industry Jobs badge and the deficit dialog."""
     wave = item.requested_qty
-    if item.installed_qty > 0 and _whole_copy_batch(ref, item):
+    # The pipelines' own installs decide (2026-12-17: an order due on
+    # the same hull takes this cycle's installs first — _std_installed
+    # is installed_qty without one).
+    if _std_installed(item) > 0 and _whole_copy_batch(ref, item):
         wave = _runs_for_units(ref, item, wave) * item.portion_size
-    return wave
+    # An order's units are exact — on top, never rounded to whole copies.
+    return wave + item.order_qty
 
 
 def _final_wave(ref, item: PlanItem) -> tuple[int, int, int]:
@@ -975,10 +1297,19 @@ def _final_wave(ref, item: PlanItem) -> tuple[int, int, int]:
     netted out, so the share errs toward building. Single-role finals
     have no component share; for them free_stock only matters to the
     low-stock projection, whose stock term is wave_credit + free_stock
-    (a wave installed and delivered, or sold, still counts as made)."""
+    (a wave installed and delivered, or sold, still counts as made).
+
+    The open orders' ships from EXECUTED runs standing in the stock are
+    no free stock either (check of 2026-12-20; _chain_stock is the same
+    rule for a stage): order_ships_qty less the hulls credited to a due
+    line this cycle, which the wave credit above already holds."""
     wave = _wave_units(ref, item)
     credit = min(wave, max(0, item.installed_qty))
-    free_stock = max(0, item.on_hand_qty + item.in_progress_qty - credit)
+    order_credit, _left = _order_wave(item)
+    shipped = max(0, item.order_ships_qty - order_credit)
+    free_stock = max(
+        0, item.on_hand_qty + item.in_progress_qty - credit - shipped
+    )
     return credit, wave - credit, free_stock
 
 
@@ -1009,6 +1340,8 @@ def _job_windower(conn, ref):
     def window(item: PlanItem) -> tuple[float, int]:
         setting = class_settings.get(item.item_class, industry.NPC_STATION)
         _me, te = me_te(item.blueprint_id, item.activity_id)
+        if item.te_override is not None:
+            te = item.te_override
         time_mult = industry.build_multiplier(
             ref,
             setting,
@@ -1055,13 +1388,28 @@ def _size_jobs(conn, ref, merged: dict[int, PlanItem]):
         # rest in exact runs: _final_wave already counted the wave in
         # whole copies (revision 7, contract amendment 8). Only finals
         # carry a requested share.
-        remainder = item.requested_qty > 0 and item.installed_qty > 0
+        # Special orders (2026-12-17): the order's part of a hull row is
+        # sized in exact runs and the pipelines' part by the rule above,
+        # each on its own — 8 pipeline hulls on 10-run copies plus 3
+        # ordered ones is 10 + 3 runs, never 20. With no order due on the
+        # row order_left is 0 and _std_installed is installed_qty.
+        _order_credit, order_left = _order_wave(item)
+        remainder = item.requested_qty > 0 and _std_installed(item) > 0
         item.total_runs_needed = _runs_for_units(
-            ref, item, item.deficit_qty, whole_copies=not remainder
+            ref, item, item.deficit_qty - order_left, whole_copies=not remainder
         )
         item.jobs_needed_unconstrained = math.ceil(
             item.total_runs_needed / item.max_runs_per_job
         )
+        if order_left > 0:
+            # The order's hull jobs are its own (2026-12-18): the jobs
+            # its lines' schedules packed them in, on top of the jobs the
+            # standard runs take — never one job shared between the two.
+            order_runs = math.ceil(order_left / item.portion_size)
+            item.total_runs_needed += order_runs
+            item.jobs_needed_unconstrained += sum(
+                group[1] for group in item.order_groups
+            ) or math.ceil(order_runs / item.max_runs_per_job)
         item.recommended_action = "build"
 
 
@@ -1253,6 +1601,12 @@ def _chain_coster(conn, ref, snapshot: Snapshot):
     blacklist = _blacklist_checker(conn, ref)
     pipelines = store.active_pipelines(conn)
     finals = {p["final_product_type_id"] for p in pipelines}
+    # An order hull due in this run (2026-12-17) is built whatever the
+    # blacklist says — so it is costed as BUILT where it is asked for
+    # itself (the root of a walk) and by the blacklist where it is
+    # another item's input: the pipelines go on buying it, and their
+    # chain costs read as on any other run (review 2026-12-17).
+    order_hulls = _ORDER_HULLS.get()
     bpc_per_unit: dict[int, float] = {}
     # Review 2026-09-05 (finding A4): the invention inputs the figure
     # priced at zero (datacores / relic / decryptor with no quote), per
@@ -1284,20 +1638,25 @@ def _chain_coster(conn, ref, snapshot: Snapshot):
             # bpc_divisor: the stashed manual runs while a (stale)
             # invention flag holds the materialized value in runs_per_bpc.
             bpc_per_unit[tid] = p["bpc_cost_isk"] / costing.bpc_divisor(p)
-    memo: dict[int, tuple[float, int]] = {}
+    memo: dict[tuple[int, bool], tuple[float, int]] = {}
 
     def buy_cost(type_id: int) -> float | None:
         return _landed_price(ref, settings, snapshot, type_id)
 
     def chain(type_id: int, visiting: frozenset = frozenset()):
-        if type_id in memo:
-            return memo[type_id]
+        # `own`: an order hull at the root of the walk (never true
+        # without an open order, so the key is the type alone).
+        own = not visiting and type_id in order_hulls
+        key = (type_id, own)
+        if key in memo:
+            return memo[key]
         blueprint = ref.blueprint_for_product(type_id)
         buildable = (
             blueprint is not None
             and type_id not in visiting
             and (
                 type_id in finals
+                or own
                 or not (blacklist and blacklist(type_id))
             )
         )
@@ -1353,8 +1712,8 @@ def _chain_coster(conn, ref, snapshot: Snapshot):
         )
         total += bpc_per_unit.get(type_id, 0.0)
         unpriced += bpc_unpriced.get(type_id, 0)
-        memo[type_id] = (total, unpriced)
-        return memo[type_id]
+        memo[key] = (total, unpriced)
+        return memo[key]
 
     return chain, buy_cost
 
@@ -1493,9 +1852,18 @@ def _resize_build(ref, item: PlanItem, units: int) -> None:
 
 def _saturating_reaction(ref, item: PlanItem) -> bool:
     """A reaction whose every job runs the full window (composites and
-    the like): its output is a whole-job multiple, not the deficit."""
+    the like): its output is a whole-job multiple, not the deficit — the
+    surplus refills the pipelines' stockpile.
+
+    Never a row ONLY an order builds (order_row; review 2026-12-18): no
+    standard line draws the item, so a full window's surplus would be
+    bought and built for nobody. Such a row is sized like every other
+    stage of the order — the runs the order needs, in uniform jobs — and
+    the scheduler asks for exactly that (orders.Node.saturating is False
+    for it, _order_plan)."""
     return (
         item.activity_id == config.ACTIVITY_REACTION
+        and not item.order_row
         and ref.type_info(item.type_id).group_id
         not in config.NON_SATURATING_REACTION_GROUPS
     )
@@ -1576,7 +1944,23 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
     chain_cost = item.unit_chain_cost
     if units <= 0 or chain_cost is None:
         return
-    taken = ladders.rungs_taken(item.type_id, units)
+    # Special orders (review 2026-12-18): what the schedule buys for an
+    # order at the market's cheap rungs in this run (order_market_qty) is
+    # bought on top of the row's own purchase — and takes those rungs
+    # first. The row's own cycle quantity is split against the rungs
+    # behind them; walked from the top it counted the same cheap units a
+    # second time and bought the excess dearer than building. 0 on every
+    # row no order buys on: the walk is then the book from the top.
+    ahead = max(0, item.order_market_qty)
+
+    def walk(skip: int, quantity: int = units):
+        if skip <= 0:
+            return ladders.rungs_taken(item.type_id, quantity)
+        return _skip_cheapest(
+            ladders.rungs_taken(item.type_id, quantity + skip), skip
+        )
+
+    taken = walk(ahead)
     if not taken:
         return
     decided = ladders.snapshot.decided_splits.get(item.type_id)
@@ -1593,13 +1977,21 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
         # so the market's share is what the deficit leaves beyond it, and
         # the cheap units past that are the ones already bought: they are
         # skipped, and the walk continues on the rungs behind them.
+        # The cheap units are counted over the quantity the DECISION
+        # walked (bought + build) wherever the deficit has shrunk below
+        # it (third check 2026-12-19: counted over today's deficit, a
+        # row whose bought share exceeded its build share found, once
+        # the whole purchase had landed, as many "new" cheap units as it
+        # had left to build — bought them, and dropped the build; any
+        # over-bought row did the same).
         _bought, build, installed = decided
         build_left = max(0, build - max(0, item.installed_qty - installed))
         cap = max(0, units - build_left)
-        cheap_now = sum(take for landed, _p, take, _v in taken if landed <= chain_cost)
+        seen = taken if _bought + build <= units else walk(ahead, _bought + build)
+        cheap_now = sum(take for landed, _p, take, _v in seen if landed <= chain_cost)
         if cheap_now > cap:
             skip = cheap_now - cap
-            taken = _skip_cheapest(ladders.rungs_taken(item.type_id, units + skip), skip)
+            taken = walk(ahead + skip)
     cheaper = dearer = 0
     cheaper_cost = dearer_cost = 0.0
     for landed, _price, take, _venue in taken:
@@ -1637,9 +2029,7 @@ def _market_split(ref, item: PlanItem, ladders: _LadderLookup) -> None:
 def _allocate_slots(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, backfill: bool = True):
     chain, buy_cost = _chain_coster(conn, ref, snapshot)
     ladders = _LadderLookup(snapshot, store.get_settings(conn), ref)
-    finals = {
-        p["final_product_type_id"] for p in store.active_pipelines(conn)
-    }
+    finals = _final_types(conn)
 
     for activity_id in (config.ACTIVITY_MANUFACTURING, config.ACTIVITY_REACTION):
         contenders = [
@@ -1693,19 +2083,37 @@ def _allocate_slots(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, 
         # fallback either (Phase 7 cannot flip them to buy). Both in
         # merged-plan order, deterministic.
         free = slots
+        # Special orders (user ruling 2026-12-17): in every run an order
+        # touches, its jobs claim their slots before anything else — the
+        # hull's and the stages built for it, at the row's own window;
+        # what is left of the pool is allocated below exactly as before
+        # (finals, unpriced, then the MILP — the lowest-savings items
+        # are the ones bought). No row carries order runs without an
+        # open order, and then nothing here has taken a slot.
+        for item in contenders:
+            if item.order_runs > 0 and item.max_runs_per_job > 0:
+                take = min(
+                    item.jobs_needed_unconstrained, _order_jobs(item), free
+                )
+                item.jobs_allocated = take
+                free -= take
         rest = []
         for item in contenders:
             if item.type_id in finals:
-                take = min(item.jobs_needed_unconstrained, free)
-                item.jobs_allocated = take
+                take = min(
+                    item.jobs_needed_unconstrained - item.jobs_allocated, free
+                )
+                item.jobs_allocated += take
                 free -= take
             else:
                 rest.append(item)
         priced = []
         for item in rest:
             if item.build_savings_per_unit is None:
-                take = min(item.jobs_needed_unconstrained, free)
-                item.jobs_allocated = take
+                take = min(
+                    item.jobs_needed_unconstrained - item.jobs_allocated, free
+                )
+                item.jobs_allocated += take
                 free -= take
             else:
                 priced.append(item)
@@ -1723,21 +2131,24 @@ def _allocate_slots(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, 
         for i in priced:
             per_unit = i.build_savings_per_unit
             full_weight = per_unit * i.portion_size * i.max_runs_per_job
-            saturating = (
-                activity_id == config.ACTIVITY_REACTION
-                and ref.type_info(i.type_id).group_id
-                not in config.NON_SATURATING_REACTION_GROUPS
-            )
+            saturating = _saturating_reaction(ref, i)
+            # The jobs an order's part did not already take above (all of
+            # them without one).
+            wanted = i.jobs_needed_unconstrained - i.jobs_allocated
+            if wanted <= 0:
+                continue
             if saturating:
-                cols.append((i, full_weight, i.jobs_needed_unconstrained))
+                cols.append((i, full_weight, wanted))
                 continue
             last_runs = (
                 i.total_runs_needed
                 - (i.jobs_needed_unconstrained - 1) * i.max_runs_per_job
             )
-            if i.jobs_needed_unconstrained > 1:
-                cols.append((i, full_weight, i.jobs_needed_unconstrained - 1))
+            if wanted > 1:
+                cols.append((i, full_weight, wanted - 1))
             cols.append((i, per_unit * i.portion_size * last_runs, 1))
+        if not cols:
+            continue  # the orders' jobs covered every priced contender
         n = len(cols)
         weights = np.array([w for _item, w, _u in cols])
         upper = np.array([u for _item, _w, u in cols], dtype=float)
@@ -1812,7 +2223,7 @@ def _allocate_slots(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, 
         charged = (
             J * item.max_runs_per_job
             if sat
-            else min(item.total_runs_needed, J * item.max_runs_per_job)
+            else _runs_in_jobs(item, J)
         )
         before = draw_of(item, charged, J) if J > 0 and charged > 0 else {}
 
@@ -2119,7 +2530,7 @@ def _alchemy_pass(
     # composite (_apply_targets): that is stock, not a job.
     blocked = store.alchemy_blacklist(conn)
     slots = snapshot.slots_available.get(config.ACTIVITY_REACTION, 0)
-    finals = {p["final_product_type_id"] for p in store.active_pipelines(conn)}
+    finals = _final_types(conn)
     # Every pipeline's final, active or not — the Ledger's finals set
     # (ledger.finals): a final's sales are the finals' Ledger's, so no
     # for-sale hold may ever claim them (review 2026-10-31 #18 / #123).
@@ -2699,7 +3110,14 @@ def _draw_calculator(conn, ref):
     (0 jobs = one job), with the game's once-per-job rounding: the runs
     split divmod-style, the extra jobs running one more run. The one
     material walk _planned_consumption and the install check share, so
-    the two can never disagree on a job's draw."""
+    the two can never disagree on a job's draw.
+
+    A row carrying special-order hull jobs (item.order_groups, user
+    ruling 2026-12-18): those jobs come first — as their slots do — and
+    each line's draw at the LINE's own ME; whatever runs are left are the
+    row's standard ones, at the blueprint's ME, in the jobs left. The
+    scheduler's probe of a line's hull is one group that covers every
+    run, so it and the plan row it lands on draw alike."""
     class_settings = store.get_class_settings(conn)
     me_te = store.me_te_resolver(conn)
     per_item: dict[int, tuple] = {}
@@ -2725,17 +3143,47 @@ def _draw_calculator(conn, ref):
             )
         me, mat_mult, materials = cached
         jobs = jobs if jobs > 0 else 1
-        base_runs, extra = divmod(runs, jobs)
         out: dict[int, int] = {}
-        for material_id, base_qty in materials:
-            qty = (jobs - extra) * industry.required_quantity(
-                base_runs, base_qty, me, mat_mult
-            )
-            if extra:
-                qty += extra * industry.required_quantity(
-                    base_runs + 1, base_qty, me, mat_mult
+
+        def add(part_me: int, part_runs: int, part_jobs: int) -> None:
+            base_runs, extra = divmod(part_runs, part_jobs)
+            for material_id, base_qty in materials:
+                qty = (part_jobs - extra) * industry.required_quantity(
+                    base_runs, base_qty, part_me, mat_mult
                 )
-            out[material_id] = qty
+                if extra:
+                    qty += extra * industry.required_quantity(
+                        base_runs + 1, base_qty, part_me, mat_mult
+                    )
+                out[material_id] = out.get(material_id, 0) + qty
+
+        if not item.order_groups:
+            add(me, runs, jobs)
+            return out
+        per_job = max(1, item.max_runs_per_job)
+        left_runs, left_jobs = runs, jobs
+        for group_runs, group_jobs, group_me in item.order_groups:
+            take = min(left_runs, group_runs)
+            if take <= 0:
+                continue
+            if group_jobs <= 0:
+                # A scheduler probe: every run is the line's, in the
+                # jobs the caller packed them in.
+                part_jobs = left_jobs if take == left_runs else math.ceil(take / per_job)
+            else:
+                # The line's own jobs — all of them, or the share of
+                # them the runs asked about fill.
+                part_jobs = math.ceil(group_jobs * take / group_runs)
+            if left_jobs > 0:
+                part_jobs = min(part_jobs, left_jobs)
+            part_jobs = max(1, part_jobs)
+            add(group_me, take, part_jobs)
+            left_runs -= take
+            left_jobs = max(0, left_jobs - part_jobs)
+            if left_runs <= 0:
+                break
+        if left_runs > 0:
+            add(me, left_runs, max(1, left_jobs))
         return out
 
     return draw_of
@@ -2797,6 +3245,89 @@ def _packed_draw(draw_of, item: PlanItem, runs: int, per_job: int) -> dict[int, 
     return out
 
 
+def _grouped_draw(
+    draw_of, item: PlanItem, runs: int, plan_runs: int, plan_jobs: int
+) -> dict[int, int]:
+    """What the first `runs` runs draw on a row carrying an order's hull
+    jobs (order_groups), in the order the install check serves them: the
+    orders' jobs first, each line's as its schedule packed them and at
+    its own ME; then the row's standard runs at the blueprint's — the
+    plan's own split when every run installs, otherwise full jobs and
+    one short last job (_packed_draw). The groups are walked ONCE, so a
+    partial install never counts an order's runs twice (review
+    2026-12-18: _packed_draw's two calls each started from the groups
+    again)."""
+    if runs <= 0:
+        return {}
+    if runs >= plan_runs:
+        return draw_of(item, plan_runs, plan_jobs)
+    group_runs, group_jobs = _group_part(item)
+    head = min(runs, group_runs)
+    out = dict(draw_of(item, head, _group_jobs(item, head))) if head else {}
+    tail = runs - head
+    if tail > 0:
+        std_runs = plan_runs - group_runs
+        std_jobs = max(1, plan_jobs - group_jobs)
+        standard = replace(item, order_groups=())
+        for m, qty in _packed_draw(
+            draw_of, standard, tail, -(-std_runs // std_jobs)
+        ).items():
+            out[m] = out.get(m, 0) + qty
+    return out
+
+
+def _grouped_per_job(item: PlanItem, runs: int, plan_runs: int, plan_jobs: int) -> int:
+    """The runs one job holds where the jobs _grouped_jobs counts for
+    `runs` runs are all of one length (the last may be shorter) — else
+    0: an order's hull jobs hold the runs the LINE's blueprint copies
+    do, the row's standard jobs the row's own, and a row that carries
+    both has no "runs per job" to show (the run page then says 'mixed'
+    — third check 2026-12-19: inferred on the page from the row's
+    average, 'mixed' was missed where the average happened to divide
+    the runs, and said of rows whose jobs were all alike)."""
+    lengths: list[int] = []
+    left = min(runs, plan_runs)
+    for group_runs, group_jobs, _me in item.order_groups:
+        take = min(left, group_runs)
+        if take <= 0:
+            break
+        each = (
+            math.ceil(group_runs / group_jobs) if group_jobs > 0
+            else max(1, item.max_runs_per_job)
+        )
+        full, last = divmod(take, each)
+        lengths += [each] * full + ([last] if last else [])
+        left -= take
+    if left > 0:
+        group_runs, group_jobs = _group_part(item)
+        each = max(1, -(-(plan_runs - group_runs) // max(1, plan_jobs - group_jobs)))
+        full, last = divmod(left, each)
+        lengths += [each] * full + ([last] if last else [])
+    if not lengths:
+        return 0
+    each = lengths[0]
+    if all(n == each for n in lengths[:-1]) and 1 <= lengths[-1] <= each:
+        return each
+    return 0
+
+
+def _grouped_jobs(item: PlanItem, runs: int, plan_runs: int, plan_jobs: int) -> int:
+    """The jobs _grouped_draw's packing of `runs` runs takes."""
+    if runs <= 0:
+        return 0
+    if runs >= plan_runs:
+        return plan_jobs
+    group_runs, group_jobs = _group_part(item)
+    head = min(runs, group_runs)
+    jobs = _group_jobs(item, head) if head else 0
+    tail = runs - head
+    if tail > 0:
+        std_runs = plan_runs - group_runs
+        std_jobs = max(1, plan_jobs - group_jobs)
+        jobs += -(-tail // -(-std_runs // std_jobs))
+    return jobs
+
+
 def _uniform_jobs(runs: int, per_job: int) -> tuple[int, int]:
     """(jobs, runs per job) for an INTERMEDIATE installing `runs` runs the
     way Phase 7 sizes it (user ruling 2026-09-09): the jobs its plan's
@@ -2823,6 +3354,10 @@ def install_draw_of(draw_of, item: PlanItem) -> dict[int, int]:
         return {}
     if runs >= item.runs_allocated:
         return draw_of(item, item.runs_allocated, item.jobs_allocated)
+    if item.order_groups:
+        return _grouped_draw(
+            draw_of, item, runs, item.runs_allocated, item.jobs_allocated
+        )
     per_job = item.install_per_job or -(
         -item.runs_allocated // max(1, item.jobs_allocated)
     )
@@ -2893,6 +3428,114 @@ def _fuel_block_bought(ref, item: PlanItem, snapshot: Snapshot, finals) -> bool:
     )
 
 
+def _job_stock(item: PlanItem) -> int:
+    """What a row holds that this cycle's jobs may DRAW: on hand and in
+    flight — less the open orders' own ships standing in it
+    (order_ships_qty: 0 on every row but a hull's, and on every plan with
+    no open order). User ruling 2026-12-20: another order's ships are
+    never an input. The schedule keeps them out of its pools
+    (_order_plan); counted here as stock, the install check still handed
+    them to the next line's hull jobs, and what the schedule had that
+    line get in their place was not counted on."""
+    return max(0, item.on_hand_qty + item.in_progress_qty - item.order_ships_qty)
+
+
+def _chain_stock(item: PlanItem) -> int:
+    """What a stage's own DEFICIT is sized against, and its low-stock
+    test reads: on hand and in flight, less the orders' hulls standing
+    in it — the ones credited this cycle to a line due on the row
+    (_order_wave) and the open orders' ships from executed runs
+    (order_ships_qty holds both once the orders are on the rows; before
+    that, and on every plan with no open order, both are 0).
+
+    They are the orders', not chain stock. Check of 2026-12-20: with
+    ruling E no job may draw an open order's ships (_job_stock), but the
+    row still counted them here — so a pipeline whose chain consumes
+    that hull (a Golem line and an order's Ravens) neither drew them nor
+    re-made what they stood in for, and the row never read low. Clamped
+    at 0: hulls installed, delivered and handed over are in neither
+    figure, and an unclamped credit read their absence as a deficit."""
+    credit, _left = _order_wave(item)
+    return max(
+        0,
+        item.on_hand_qty + item.in_progress_qty - max(credit, item.order_ships_qty),
+    )
+
+
+def _order_ready(item: PlanItem) -> int:
+    """The units of a buildable an order's job draws in this run that the
+    plan COUNTS ON from the build-ahead list ("To have ready by index
+    N"): of what is still to come for the orders on the row, the part the
+    DATE forces. User ruling 2026-12-20: those items are bought, or built
+    ahead outside the index cycle, from that list — they are not on the
+    run's Buy list — and the plan goes on counting on them being in the
+    hangar when the jobs go in (netted out of the plan altogether, the
+    order's jobs could not start, their slots went to the pipelines and
+    204B of other purchases took the list's place on the user's three
+    orders).
+
+    The list's own arithmetic (_order_prebuild): what has been bought of
+    the type and has landed counts against the market's cheap units
+    first and the date-forced ones last; what a job started this cycle
+    is bringing (order_in_flight_qty — an outside job building the item
+    ahead) counts against the date-forced ones: it IS the list's units,
+    and the row's stock holds it already. So the figure here is the
+    list's quantity of the item for this run."""
+    return max(0, _order_forced_left(item) - item.order_in_flight_qty)
+
+
+def _order_forced_left(item: PlanItem) -> int:
+    """The date-forced units of the orders' draw on the row still to
+    come once the landed purchases are counted — before what is in
+    build (_order_ready)."""
+    if item.order_forced_qty <= 0:
+        return 0
+    total = max(item.order_buy_total_qty, item.order_buy_qty)
+    return max(0, min(item.order_forced_qty, total - item.order_landed_qty))
+
+
+def _order_bought(item: PlanItem, snapshot: Snapshot, finals) -> int:
+    """The units that ARRIVE, just in time, for the jobs of the ORDERS
+    drawing this buildable in this run: what the schedule says they have
+    to get beyond the stock (order_buy_qty) — a tight date forces the
+    item and the stock does not cover it, or the market beats building
+    it. The order takes the stock first; this is only the rest of ITS
+    draw. Two parts:
+
+    * the date-forced units come from the build-ahead list (_order_ready
+      — the user buys them or builds them ahead; never on the Buy list,
+      user ruling 2026-12-20) and are counted whatever the type: also of
+      a pipeline's final and of a type with no market price, which
+      nothing can BUY;
+    * the units the market beats building are bought by Phase 7 — where
+      the type can be bought at all (not a final, and priced).
+
+    Nothing arrives for what the order leaves the PIPELINES short of
+    (user ruling 2026-12-17, "treat it like spinning up"; the first
+    build bought that gap too): the standard jobs drawing the item are
+    rationed by the install check — the order's jobs first — and the
+    row re-makes what was taken by the plain deficit rule, so the line
+    catches up over the following runs. 0 on every plan with no open
+    order."""
+    if item.order_buy_qty <= 0 or not item.buildable:
+        return 0
+    # ... less what has been bought for it and has LANDED
+    # (order_landed_qty; second check 2026-12-19). Counted against the
+    # stock alone, an order's purchase in the hangar read as the
+    # pipelines' stock, the schedule bought it again, and the cap on
+    # this purchase let the pipelines' gap through in its place (5 to
+    # 10B back on the Buy list after the user had bought everything on
+    # it). A purchase still on its way stays listed, like every other.
+    total = max(item.order_buy_total_qty, item.order_buy_qty)
+    coming = min(item.order_buy_qty, max(0, total - item.order_landed_qty))
+    ready = _order_ready(item)
+    if item.type_id in finals or snapshot.price(item.type_id) is None:
+        return min(coming, ready)
+    # ... and less the date-forced units a job started this cycle is
+    # already bringing (_order_ready): they are in the row's stock.
+    return max(0, coming - (_order_forced_left(item) - ready))
+
+
 def _allocation_availability(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
     """available_of(type_id) at ALLOCATION time (Phases 6–6.5), before
     the buys are sized: a raw input is bought just-in-time for whatever
@@ -2902,7 +3545,7 @@ def _allocation_availability(conn, ref, merged: dict[int, PlanItem], snapshot: S
     is what is on hand and in flight plus the units the market already
     beat (market_buy_qty) plus the fallback buy Phase 7 gives its
     uncovered need (_fallback_buy_of). Finals are never bought."""
-    finals = {p["final_product_type_id"] for p in store.active_pipelines(conn)}
+    finals = _final_types(conn)
 
     def available_of(m: int) -> int:
         row = merged.get(m)
@@ -2913,13 +3556,22 @@ def _allocation_availability(conn, ref, merged: dict[int, PlanItem], snapshot: S
         if _fuel_block_bought(ref, row, snapshot, finals):
             # Phase 7 buys a built fuel block's shortfall just in time.
             return _UNLIMITED
+        if row.order_std_bought:
+            # ... and a type the blacklist has the pipelines buy, on the
+            # run an order's hull makes its row buildable: bought just
+            # in time, exactly as on every other run.
+            return _UNLIMITED
         if (
             m not in finals
             and row.build_savings_per_unit is not None
             and row.build_savings_per_unit <= 0
         ):
             return _UNLIMITED
-        available = row.on_hand_qty + row.in_progress_qty + row.market_buy_qty
+        available = _job_stock(row) + row.market_buy_qty
+        # ... plus the units bought for an order's own job this run (a
+        # tight date — _order_bought). Never more: what an order takes
+        # from the stock leaves the standard jobs that much short.
+        available += _order_bought(row, snapshot, finals)
         # What its jobs (and its alchemy) will not cover, Phase 7 buys
         # where a market exists — a capacity loser's fallback, capped at
         # the rungs the market holds (the same sizing as _finalize) —
@@ -2960,7 +3612,7 @@ def _sized_runs(ref, finals: set, item: PlanItem, jobs: int) -> int:
         saturating = False
     if saturating:
         return jobs * item.max_runs_per_job
-    runs = min(item.total_runs_needed, jobs * item.max_runs_per_job)
+    runs = _runs_in_jobs(item, jobs)
     if runs > 0 and not _exact_total(ref, finals, item):
         runs = -(-runs // jobs) * jobs
     return runs
@@ -2995,17 +3647,24 @@ def _fallback_buy_of(
 def _final_availability(merged: dict[int, PlanItem], snapshot: Snapshot):
     """available_of(type_id) once every buy is sized (Phase 7.6): on hand
     + in-flight output + this cycle's purchases (compressed-covered share
-    included) less the units no stored sell order held."""
+    included) less the units of them no stored sell order held (they
+    cannot be bought) + what the orders' build-ahead list brings
+    (order_ready_qty — user ruling 2026-12-20: off the Buy list, still
+    counted on). ALL of the list's units: they are to be bought or BUILT
+    ahead, so the part the books do not hold is counted on like the
+    rest (check of 2026-12-20: left out, the panel read an order's jobs
+    short of units the list itself tells the user to have ready)."""
 
     def available_of(m: int) -> int:
         row = merged.get(m)
         if row is None:
             return snapshot.on_hand.get(m, 0) + snapshot.in_progress.get(m, 0)
         return (
-            row.on_hand_qty
-            + row.in_progress_qty
+            _job_stock(row)
             + row.recommended_buy_qty
-            - row.unfilled_qty
+            + row.order_ready_qty
+            # (unfilled_qty is the fill of both: the Buy list's own part)
+            - max(0, row.unfilled_qty - row.order_ready_unfilled_qty)
             + row.compressed_covered_qty
         )
 
@@ -3048,17 +3707,28 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
     packing, and the full plan draws as Phase 7 split it."""
     settings = store.get_settings(conn)
     draw_of = _draw_calculator(conn, ref)
-    finals = {
-        p["final_product_type_id"] for p in store.active_pipelines(conn)
-    }
+    finals = _final_types(conn)
     out = _Rationing(available_of=available_of)
 
+    # Special orders (user ruling 2026-12-17): where an order and a
+    # standard job want the same stock in the same run, the order wins —
+    # its hull jobs and the stages built for it are served in the first
+    # pass, ahead of the pipelines' finals. Only the ORDER's runs: a row
+    # an order shares with standard work is served in two tranches —
+    # the order's runs (head, below) first, and the row's standard runs
+    # with the pipelines' own: a pipeline final's by its return, an
+    # intermediate's in proportion (review 2026-12-18: serving the row
+    # whole let a pipeline's runs on it outrank another order line's
+    # jobs and take the stock bought for them — 3 of 10 ordered hulls
+    # installed while the pipeline's 6 on the shared row did). No row
+    # carries an order's runs without an open order: head is then empty
+    # and the passes are the finals' and the intermediates', as before.
+    pipeline_finals = {
+        p["final_product_type_id"] for p in store.active_pipelines(conn)
+    }
+
     def saturating(item: PlanItem) -> bool:
-        return (
-            item.activity_id == config.ACTIVITY_REACTION
-            and ref.type_info(item.type_id).group_id
-            not in config.NON_SATURATING_REACTION_GROUPS
-        )
+        return _saturating_reaction(ref, item)
 
     # Planned runs / jobs per consumer: Phase 7's figures once it has
     # run; before it (allocation time) the runs its jobs will carry.
@@ -3081,7 +3751,7 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
             runs = (
                 jobs * item.max_runs_per_job
                 if saturating(item)
-                else min(item.total_runs_needed, jobs * item.max_runs_per_job)
+                else _runs_in_jobs(item, jobs)
             )
         else:
             continue
@@ -3098,6 +3768,21 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
     consumers = [merged[t] for t in R]
     if not consumers and not sale_R:
         return out
+    # The order's runs on each row — what the first pass serves of it.
+    head: dict[int, int] = {}
+    for c in consumers:
+        order_runs = min(R[c.type_id], _order_part(c))
+        if order_runs > 0:
+            head[c.type_id] = order_runs
+
+    def ranked_rest(c: PlanItem) -> bool:
+        # Are the row's runs past its order's served in the ranked pass?
+        # A final's are — a PIPELINE's final where an order shares the
+        # row (an order hull the pipelines only use as an input has
+        # their refill of it share with the other intermediates).
+        if c.type_id in head:
+            return c.type_id in pipeline_finals
+        return c.type_id in finals
 
     def per_job(item: PlanItem) -> int:
         # The plan's own runs per job (Phase 7: intermediates uniform,
@@ -3136,10 +3821,25 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
         full = R[item.type_id]
         if runs >= full:
             return draw_of(item, full, J[item.type_id])
+        if item.order_groups:
+            # The orders' hull jobs first, at their lines' figures, then
+            # the standard runs — one walk of the groups.
+            return _grouped_draw(draw_of, item, runs, full, J[item.type_id])
         if uniform(item):
             jobs, each = _uniform_jobs(runs, per_job(item))
             return draw_of(item, min(full, jobs * each), jobs)
         return _packed_draw(draw_of, item, runs, per_job(item))
+
+    def since(item: PlanItem, base: int, runs: int) -> dict[int, int]:
+        # What `runs` more runs draw on top of the row's first `base`.
+        if base <= 0:
+            return draw(item, runs)
+        before = draw(item, base)
+        return {
+            m: qty - before.get(m, 0)
+            for m, qty in draw(item, base + runs).items()
+            if qty > before.get(m, 0)
+        }
 
     def stamp(item: PlanItem, runs: int) -> None:
         # The install figures at the packing draw() judged.
@@ -3148,7 +3848,16 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
         if runs >= full:
             out.startable_runs[t] = full
             out.startable_jobs[t] = J[t]
-            out.per_job[t] = per_job(item)
+            # (0 on a row whose jobs are of different lengths — an
+            # order's hull jobs beside the pipelines': _grouped_per_job)
+            out.per_job[t] = (
+                _grouped_per_job(item, full, full, J[t])
+                if item.order_groups else per_job(item)
+            )
+        elif item.order_groups:
+            out.startable_runs[t] = runs
+            out.startable_jobs[t] = _grouped_jobs(item, runs, full, J[t])
+            out.per_job[t] = _grouped_per_job(item, runs, full, J[t])
         elif uniform(item):
             jobs, each = _uniform_jobs(runs, per_job(item))
             out.startable_runs[t] = min(full, jobs * each)
@@ -3178,53 +3887,93 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
     # return reads too high, so they rank after every fully priced final
     # rather than take scarce stock on a figure the badge disowns
     # (review 2026-09-09).
-    ranked_finals = sorted(
-        (c for c in consumers if c.type_id in finals),
-        key=lambda c: (
-            out.returns[c.type_id] is None,
-            c.savings_unpriced_inputs > 0,
-            -(out.returns[c.type_id] or 0.0),
-            c.depth,
-            c.name,
+    # The ranked pass, one tranche at a time — (row, runs of it already
+    # served, runs asked, an order's): every order's runs, then the
+    # finals' (a shared pipeline final's standard runs among them).
+    tranches = [(c, 0, head[c.type_id], True) for c in consumers if c.type_id in head]
+    tranches += [
+        (c, head.get(c.type_id, 0), R[c.type_id] - head.get(c.type_id, 0), False)
+        for c in consumers
+        if ranked_rest(c) and R[c.type_id] > head.get(c.type_id, 0)
+    ]
+    tranches.sort(
+        key=lambda entry: (
+            not entry[3],  # an order's runs before any pipeline final
+            out.returns.get(entry[0].type_id) is None,
+            entry[0].savings_unpriced_inputs > 0,
+            -(out.returns.get(entry[0].type_id) or 0.0),
+            entry[0].depth,
+            entry[0].name,
         ),
     )
-    for rank, item in enumerate(ranked_finals, 1):
-        out.priority[item.type_id] = rank
+    rank = 0
+    for item, _base, _span, _order in tranches:
+        if item.type_id in finals and item.type_id not in out.priority:
+            rank += 1
+            out.priority[item.type_id] = rank
 
-    def fits(item: PlanItem, runs: int) -> bool:
+    def fits(item: PlanItem, base: int, runs: int) -> bool:
         return all(
-            qty <= remaining.get(m, 0) for m, qty in draw(item, runs).items()
+            qty <= remaining.get(m, 0)
+            for m, qty in since(item, base, runs).items()
         )
 
-    def binding(item: PlanItem, runs: int) -> int | None:
+    def binding(item: PlanItem, base: int, runs: int) -> int | None:
         # The material that stops the next run — the one most over.
         over = [
             (qty - remaining.get(m, 0), m)
-            for m, qty in draw(item, runs + 1).items()
+            for m, qty in since(item, base, runs + 1).items()
             if qty > remaining.get(m, 0)
         ]
         return max(over)[1] if over else None
 
-    for item in ranked_finals:
-        full = R[item.type_id]
-        if fits(item, full):
-            runs = full
+    served: dict[int, int] = {}
+    for item, base, span, _order in tranches:
+        t = item.type_id
+        if base and served.get(t, 0) < base:
+            # The order's runs on the row were cut: its inputs ran out,
+            # and none of its standard runs go in.
+            continue
+        if fits(item, base, span):
+            runs = span
         else:
-            lo, hi = 0, full - 1
+            lo, hi = 0, span - 1
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                if fits(item, mid):
+                if fits(item, base, mid):
                     lo = mid
                 else:
                     hi = mid - 1
             runs = lo
-        stamp(item, runs)
-        out.limited_by[item.type_id] = None if runs == full else binding(item, runs)
-        for m, qty in draw(item, runs).items():
+        served[t] = base + runs
+        stamp(item, base + runs)
+        out.limited_by[t] = None if runs == span else binding(item, base, runs)
+        for m, qty in since(item, base, runs).items():
             remaining[m] -= qty
 
     # --- intermediates: the same share of their plan, per material ----
-    inter = [c for c in consumers if c.type_id not in finals]
+    # ... and with them the standard runs of a row an order's runs were
+    # served on above (base_of: those runs; 0 on every other row), once
+    # all of the order's went in.
+    def shares(c: PlanItem) -> bool:
+        if ranked_rest(c):
+            return False
+        t = c.type_id
+        if t not in head:
+            return True
+        return R[t] > head[t] and served.get(t, 0) >= head[t]
+
+    inter = [c for c in consumers if shares(c)]
+    base_of = {c.type_id: head.get(c.type_id, 0) for c in inter}
+    span_of = {c.type_id: R[c.type_id] - base_of[c.type_id] for c in inter}
+    share_plan = {
+        c.type_id: (
+            since(c, base_of[c.type_id], span_of[c.type_id])
+            if base_of[c.type_id]
+            else planned[c.type_id]
+        )
+        for c in inter
+    }
     frac: dict[int, float] = {}
     limited_by: dict[int, int | None] = {}
     active = {c.type_id: c for c in inter}
@@ -3234,11 +3983,11 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
         # least room per unit of active draw binds first.
         best_f, best_m = 1.0, None
         for m in materials:
-            weight = sum(planned[t].get(m, 0) for t in active)
+            weight = sum(share_plan[t].get(m, 0) for t in active)
             if weight <= 0:
                 continue
             taken = sum(
-                planned[t].get(m, 0) * f
+                share_plan[t].get(m, 0) * f
                 for t, f in frac.items()
             )
             room = remaining.get(m, 0) - taken
@@ -3249,18 +3998,24 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
             for t in list(active):
                 frac[t], limited_by[t] = 1.0, None
             break
-        for t in [t for t in active if planned[t].get(best_m, 0) > 0]:
+        for t in [t for t in active if share_plan[t].get(best_m, 0) > 0]:
             frac[t], limited_by[t] = best_f, best_m
             del active[t]
     runs_of = {
-        c.type_id: min(R[c.type_id], _floor(frac[c.type_id] * R[c.type_id]))
+        c.type_id: min(
+            span_of[c.type_id], _floor(frac[c.type_id] * span_of[c.type_id])
+        )
         for c in inter
     }
+
+    def share_draw(c: PlanItem, runs: int) -> dict[int, int]:
+        return since(c, base_of[c.type_id], runs)
+
     # Whole runs and per-job rounding: trim until every material fits.
     while True:
         exact: dict[int, int] = {}
         for c in inter:
-            for m, qty in draw(c, runs_of[c.type_id]).items():
+            for m, qty in share_draw(c, runs_of[c.type_id]).items():
                 exact[m] = exact.get(m, 0) + qty
         over = [
             (exact[m] - remaining.get(m, 0), m)
@@ -3272,12 +4027,13 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
         _excess, m = max(over)
         drawers = [
             c for c in inter
-            if runs_of[c.type_id] > 0 and draw(c, runs_of[c.type_id]).get(m, 0) > 0
+            if runs_of[c.type_id] > 0
+            and share_draw(c, runs_of[c.type_id]).get(m, 0) > 0
         ]
         if not drawers:
             break  # cannot happen: a positive draw needs positive runs
         victim = max(
-            drawers, key=lambda c: draw(c, runs_of[c.type_id]).get(m, 0)
+            drawers, key=lambda c: share_draw(c, runs_of[c.type_id]).get(m, 0)
         )
         runs_of[victim.type_id] -= 1
         limited_by[victim.type_id] = m
@@ -3287,13 +4043,13 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
         added = False
         for c in sorted(
             inter,
-            key=lambda c: (runs_of[c.type_id] / R[c.type_id], c.name),
+            key=lambda c: (runs_of[c.type_id] / span_of[c.type_id], c.name),
         ):
             runs = runs_of[c.type_id]
-            if runs >= R[c.type_id]:
+            if runs >= span_of[c.type_id]:
                 continue
-            before = draw(c, runs)
-            after = draw(c, runs + 1)
+            before = share_draw(c, runs)
+            after = share_draw(c, runs + 1)
             if all(
                 exact.get(m, 0) - before.get(m, 0) + qty <= remaining.get(m, 0)
                 for m, qty in after.items()
@@ -3306,11 +4062,11 @@ def _ration(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, availabl
             break
     for c in inter:
         runs = runs_of[c.type_id]
-        stamp(c, runs)
+        stamp(c, base_of[c.type_id] + runs)
         out.limited_by[c.type_id] = (
-            None if runs >= R[c.type_id] else limited_by.get(c.type_id)
+            None if runs >= span_of[c.type_id] else limited_by.get(c.type_id)
         )
-        for m, qty in draw(c, runs).items():
+        for m, qty in share_draw(c, runs).items():
             remaining[m] -= qty
 
     # --- for-sale alchemy jobs: what the chain left (ruling (g)) --------
@@ -3480,13 +4236,14 @@ def _install_check(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
         over = sum(i.install_jobs or 0 for i in rows) - pool
         if over <= 0:
             continue
-        finals = {
-            p["final_product_type_id"] for p in store.active_pipelines(conn)
-        }
+        finals = _final_types(conn)
         def cut(item: PlanItem) -> None:
-            last = item.install_runs - (item.install_jobs - 1) * item.install_per_job
-            item.install_runs -= max(1, last)
-            item.install_jobs -= 1
+            if item.order_groups:
+                _cut_group_job(item)
+            else:
+                last = item.install_runs - (item.install_jobs - 1) * item.install_per_job
+                item.install_runs -= max(1, last)
+                item.install_jobs -= 1
             # Only claim the pool where nothing else already bound the
             # row: overwriting a short input's type id lost the one
             # thing the user could act on (buy it), and blamed the
@@ -3525,16 +4282,8 @@ def _install_check(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
                     break
                 cut(min(candidates, key=lambda i: (profit_per_slot(i), i.name)))
                 over -= 1
-        order = sorted(
-            rows,
-            key=lambda i: (
-                2 if i.type_id in finals else 0 if i.backfilled_jobs else 1,
-                (i.build_savings_per_unit or 0.0) * i.portion_size * i.max_runs_per_job,
-                i.name,
-            ),
-        )
-        for item in order:
-            while over > 0 and (item.install_jobs or 0) > 0:
+        for item, keep in _trim_order(rows, finals):
+            while over > 0 and (item.install_jobs or 0) > keep:
                 cut(item)
                 over -= 1
             if over <= 0:
@@ -3550,26 +4299,83 @@ def _install_check(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
         row.install_short_qty = max(0, total - r.available[m])
 
 
+def _cut_group_job(item: PlanItem) -> None:
+    """Take one job off the install figures of a row carrying an
+    order's hull jobs. Such a row holds jobs of more than one length:
+    its LAST job goes — a standard one while any installs, the orders'
+    after them — and the per-job figure is stamped again for the jobs
+    left (third check 2026-12-19: the stamp from before the cut stood,
+    and the page said 'mixed' of jobs that were by then all alike)."""
+    jobs, runs = item.install_jobs - 1, item.install_runs
+    while runs > 0 and _grouped_jobs(
+        item, runs, item.runs_allocated, item.jobs_allocated
+    ) > jobs:
+        runs -= 1
+    item.install_runs, item.install_jobs = runs, jobs
+    item.install_per_job = _grouped_per_job(
+        item, runs, item.runs_allocated, item.jobs_allocated
+    )
+
+
+def _trim_order(rows, finals) -> list[tuple[PlanItem, int]]:
+    """[(row, the jobs that turn leaves it)] in the order the install
+    check gives slots up when the startable jobs exceed a pool: backfilled
+    jobs, intermediates, finals — each class from the least saving per
+    slot — and an order's JOBS last of all (2026-12-17). Its jobs, not
+    its rows: a row an order shares with standard work comes up twice,
+    its standard jobs in their own class (keeping the order's) and the
+    order's only after everything else (second check 2026-12-19: the
+    whole row was held back, so the pipelines' jobs on it outranked
+    every other pipeline job for a slot)."""
+    parts = []
+    for item in rows:
+        weight = (
+            (item.build_savings_per_unit or 0.0)
+            * item.portion_size * item.max_runs_per_job
+        )
+        standard = 2 if item.type_id in finals else 0 if item.backfilled_jobs else 1
+        if item.order_runs > 0:
+            keep = min(item.install_jobs or 0, _order_jobs(item))
+            if not item.order_groups and item.install_per_job:
+                # A stage built for an order on a row the install check
+                # packs in uniform jobs: the order's runs in jobs of
+                # THAT length (third check 2026-12-19: counted at the
+                # row's window, the standard turn cut the row down to
+                # jobs that held fewer runs than the order's part).
+                keep = min(
+                    item.install_jobs or 0,
+                    math.ceil(
+                        min(_order_part(item), item.install_runs or 0)
+                        / item.install_per_job
+                    ),
+                )
+            parts.append((standard, weight, item.name, item, keep))
+            parts.append((3, weight, item.name, item, 0))
+        else:
+            parts.append((standard, weight, item.name, item, 0))
+    return [
+        (item, keep)
+        for _class, _weight, _name, item, keep in sorted(
+            parts, key=lambda part: part[:3]
+        )
+    ]
+
+
 def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
     me_te = store.me_te_resolver(conn)
     class_settings = store.get_class_settings(conn)
-    final_products = {
-        p["final_product_type_id"] for p in store.active_pipelines(conn)
-    }
+    final_products = _final_types(conn)
 
     for item in merged.values():
         if item.recommended_action != "build":
             continue
-        saturating_reaction = (
-            item.activity_id == config.ACTIVITY_REACTION
-            and ref.type_info(item.type_id).group_id
-            not in config.NON_SATURATING_REACTION_GROUPS
-        )
+        saturating_reaction = _saturating_reaction(ref, item)
         if saturating_reaction:
             # A slot allocated to a reaction always runs the full cycle
             # window, even if that overshoots the deficit. Hybrid polymers
             # and molecular-forged materials are exempt — they size to the
-            # deficit like manufactured items.
+            # deficit like manufactured items — and so is a row only an
+            # order builds (_saturating_reaction).
             item.runs_allocated = item.jobs_allocated * item.max_runs_per_job
         else:
             # Every job of an INTERMEDIATE runs the SAME count: round the
@@ -3580,10 +4386,7 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
             # ignore stock by design), and the round-up broke the
             # batch/BPC-rounded total — so their last job runs short
             # (decision 2026-08-20).
-            item.runs_allocated = min(
-                item.total_runs_needed,
-                item.jobs_allocated * item.max_runs_per_job,
-            )
+            item.runs_allocated = _runs_in_jobs(item, item.jobs_allocated)
             exact_total = item.type_id in final_products or (
                 ref.type_info(item.type_id).category_id == config.CATEGORY_SHIP
                 and ref.type_info(item.type_id).group_id
@@ -3661,6 +4464,24 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
     # just in time, for direct reactions and alchemy alike. Exactly the
     # shortfall, no purchase margin: a stockpile at target (steady state)
     # buys nothing. Its jobs still refill the stockpile for next cycle.
+    # Special orders, user ruling 2026-12-20: what the DATE forces an
+    # order to get of a buildable is on the build-ahead list ("To have
+    # ready by index N") and NOT on this run's Buy list — the user buys
+    # it, or builds it ahead outside the cycle, from there. The plan
+    # counts on it all the same (order_ready_qty: beside every purchase
+    # below, never inside one) — as far as this cycle's draw exceeds the
+    # stock, like a purchase.
+    for item in merged.values():
+        item.order_ready_hub_qty = 0
+        item.order_ready_structure_qty = 0
+        item.order_ready_unfilled_qty = 0
+        ready = _order_ready(item)
+        item.order_ready_qty = (
+            min(ready, max(0, consumption.get(item.type_id, 0) - _job_stock(item)))
+            if ready > 0
+            else 0
+        )
+    just_in_time: dict[int, int] = {}
     for item in merged.values():
         if not _fuel_block_bought(ref, item, snapshot, final_products):
             continue
@@ -3669,7 +4490,71 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
             - item.on_hand_qty
             - item.in_progress_qty
             - item.recommended_buy_qty
+            - item.order_ready_qty
         )
+        if short > 0:
+            item.recommended_buy_qty += short
+            just_in_time[item.type_id] = short
+            item.recommended_action = (
+                "both" if item.recommended_build_qty > 0 else "buy"
+            )
+    # Special orders (user rulings 2026-12-17): a buildable an order's
+    # job draws in this run. The order wins the stock; what the schedule
+    # BUYS for it — a tight date forces the item beyond the stock, or the
+    # market beats building it — arrives just in time: the order's own
+    # units, never more than this cycle's draw exceeds the stock by. The
+    # date-forced part comes from the build-ahead list (order_ready_qty,
+    # above — user ruling 2026-12-20); the part the market beats is
+    # bought here. No
+    # purchase margin (this cycle's own jobs deliver next cycle). What
+    # the order leaves the standard jobs short of is NOT bought (ruling
+    # of the same day, "treat it like spinning up"): they wait, and the
+    # row re-makes it. A row's stock never counts an order hull's
+    # installed units twice — only non-finals reach here.
+    #
+    # These are exactly the units the sizing took off the row's deficit
+    # for the order (the feedback loop's `bought`), so they go ON TOP of
+    # what the row buys toward its own target — the market-beaten share,
+    # a capacity loser's fallback. Netting those purchases off here
+    # counted one purchase twice, for the target and for the order, and
+    # the row ended the cycle below target by it (review 2026-12-18:
+    # 7.5B under-bought on eight rows of one run, every one flagged low
+    # stock). A built fuel block's just-in-time purchase above already
+    # covers the whole of this cycle's shortfall, the order's part of it
+    # included.
+    for item in merged.values():
+        units = _order_bought(item, snapshot, final_products)
+        if not units:
+            continue
+        short = (
+            min(units, max(0, consumption.get(item.type_id, 0) - _job_stock(item)))
+            - just_in_time.get(item.type_id, 0)
+            - item.order_ready_qty
+        )
+        if short > 0:
+            item.recommended_buy_qty += short
+            item.recommended_action = (
+                "both" if item.recommended_build_qty > 0 else "buy"
+            )
+    # ... and a type the production blacklist has the pipelines BUY, in
+    # the run an order's hull is due on it (review 2026-12-17): the row
+    # is buildable for the order's units alone, so what the standard
+    # jobs draw is bought as on any other run — the raw-input rule below
+    # (the draw plus the purchase margin, net of stock), with the stock
+    # net of the order's own installed hulls and the order's held units
+    # on top. Left to the buildable rules the row built the pipelines'
+    # units too, and this cycle's jobs found none to install from.
+    for item in merged.values():
+        if not item.order_std_bought:
+            continue
+        # (net of the order's own installed hulls — and of the open
+        # orders' ships from executed runs: _chain_stock)
+        stock = _chain_stock(item)
+        item.target_stock_qty = (
+            _ceil(consumption.get(item.type_id, 0) * margin_mult)
+            + item.order_hold_qty
+        )
+        short = max(0, item.target_stock_qty - stock)
         if short > 0:
             item.recommended_buy_qty += short
             item.recommended_action = (
@@ -3684,9 +4569,11 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
         item.target_stock_qty = _ceil(
             consumption.get(item.type_id, 0) * margin_mult
         )
+        # (_chain_stock: on hand + in flight — less, on a hull type the
+        # pipelines BUY, the open orders' ships standing in it, which no
+        # job may draw: second check 2026-12-20)
         item.deficit_qty = max(
-            0,
-            item.target_stock_qty - item.on_hand_qty - item.in_progress_qty,
+            0, item.target_stock_qty - _chain_stock(item)
         )
         item.recommended_buy_qty = item.deficit_qty
         item.recommended_action = "buy" if item.deficit_qty > 0 else None
@@ -3708,11 +4595,12 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
         )
     }
     for item in merged.values():
-        if not item.buildable:
-            continue
+        if not item.buildable or item.order_std_bought:
+            continue  # (a row the pipelines buy is just in time too)
         if not any(p in primed for p in item.pipeline_share):
             continue
-        stock = item.on_hand_qty + item.in_progress_qty
+        # (without the orders' hulls standing in it — _chain_stock)
+        stock = _chain_stock(item)
         if item.type_id in final_products:
             # Revision 7: a final's wave installed this cycle counts as
             # made even once delivered and sold — wave_credit +
@@ -3721,10 +4609,15 @@ def _finalize(conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot):
             # would read as low stock (it builds 0 more, holds 0).
             credit, _left, free_stock = _final_wave(ref, item)
             stock = credit + free_stock
+        # (what the orders' build-ahead list brings is drawn by their
+        # jobs this cycle like a purchase made for them: left out, every
+        # row it feeds read "won't sustain the next run" — 1 row became
+        # 19 on the user's three orders)
         projected = (
             stock
             + item.recommended_build_qty
             + item.recommended_buy_qty
+            + item.order_ready_qty
             + item.alchemy_output_qty
             - consumption.get(item.type_id, 0)
         )
@@ -3829,10 +4722,15 @@ def _sourcing_pass(
     has_ladder = ladders.has_ladder
     direct_fill = ladders.direct_fill
 
+    # (with the units the orders' build-ahead list brings — user ruling
+    # 2026-12-20: they are off the Buy list, but the row is priced over
+    # them as before. A row only an order's date-forced units arrive on
+    # would otherwise keep its best quote: no fill, no thin-book flag,
+    # and the orders' cost read 32.5B low on the user's three orders)
     bought = {
-        item.type_id: item.recommended_buy_qty
+        item.type_id: item.recommended_buy_qty + item.order_ready_qty
         for item in merged.values()
-        if item.recommended_buy_qty > 0
+        if item.recommended_buy_qty + item.order_ready_qty > 0
         and item.alchemy_for_type_id is None
         and item.type_id not in finals
         and not item.compressed_outputs
@@ -4408,6 +5306,46 @@ def _sourcing_pass(
         # The Phase 1 depth figure described the single-quote choice; the
         # fill supersedes it.
         item.structure_units_cheaper = None
+        if item.order_ready_qty > 0:
+            # User ruling 2026-12-20: of this fill, the part the orders'
+            # build-ahead list brings. The Buy list's own units walk the
+            # book first; the list's are the tail of the same walk — the
+            # list prices its items behind what is bought ahead of them
+            # too (_order_prebuild). The row's venue figures stay the
+            # fill of everything (the order's cost reads them); the Buy
+            # tab takes these off its venue lists.
+            listed = max(0, qty - item.order_ready_qty)
+            part_hub = part_structure = part_unfilled = 0
+            if listed > 0:
+                part = direct_fill(type_id, listed)
+                part_hub, part_structure = part.hub_units, part.structure_units
+                part_unfilled = part.unfilled
+                if part_unfilled and part.remainder_venue is not None:
+                    if part.remainder_venue == store.BUY_VENUE_STRUCTURE:
+                        part_structure += part_unfilled
+                    else:
+                        part_hub += part_unfilled
+                    part_unfilled = 0
+            parts = [
+                max(0, hub_qty - part_hub),
+                max(0, structure_qty - part_structure),
+                max(0, unfilled - part_unfilled),
+            ]
+            # (an order with a minimum volume can make the shorter walk
+            # take other rungs than the longer one starts with: keep the
+            # three parts adding up to the list's units)
+            excess = sum(parts) - item.order_ready_qty
+            for index in sorted(range(3), key=lambda k: -parts[k]):
+                take = min(parts[index], max(0, excess))
+                parts[index] -= take
+                excess -= take
+            if excess < 0:
+                parts[0] -= excess
+            (
+                item.order_ready_hub_qty,
+                item.order_ready_structure_qty,
+                item.order_ready_unfilled_qty,
+            ) = parts
     return saving
 
 
@@ -4459,7 +5397,7 @@ def _invention_pass(
     return rows
 
 
-def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
+def invention_stockpile(conn, ref, snapshot: Snapshot, cycle_cut=None) -> dict:
     """The live Invention tab (v1.23): per invention-enabled pipeline, a
     TARGET-based BPC stockpile netted against current stock and in-flight
     lab jobs — never persisted, recomputed on every GET.
@@ -4484,7 +5422,30 @@ def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
 
     Datacores/decryptors/relics: gross = attempts-scaled, netted ONCE
     across all pipelines against on_hand + in_progress (the v1.22 rule);
-    buy rows carry venue RAW prices like every buy list."""
+    buy rows carry venue RAW prices like every buy list.
+
+    Special orders (user rulings 2026-12-17): an open order line whose
+    hull is invented adds its demand here and nowhere else — the run
+    planner assumes the copy is on hand when the hull job starts and
+    never schedules or waits on invention. The runs the line still owes
+    become copies (÷ runs per copy, rounded up, no overbuild: an order is
+    exact) on top of the target of the pipeline section that already
+    invents that hull, or — where no pipeline does — a section of the
+    line's own, at the line's own choice. They then net against stock
+    and feed the attempts, the copy jobs and the buy list like any
+    other demand. `orders` lists one demand line per order line (the
+    blueprint, the runs, the copies, the index the hull job starts in)
+    and flags one too close to invent in time: the hull is due in the
+    run being planned and the copies on hand do not cover it. Lab time
+    and lab slots are not modelled, so that is the whole test. With no
+    such line the result is what it always was, `orders` empty.
+
+    A line shares a pipeline's section only where it invents the hull
+    the same way (the same source and decryptor — _order_invention_demand);
+    otherwise it is a section of its own at the LINE's choice. The
+    pipelines' sections are worked first, so copies on hand go to a
+    pipeline before a line that stands alone (copies are not told apart
+    by their runs)."""
     configs = _invention_configs(conn, ref)
     settings = store.get_settings(conn)
     class_settings = store.get_class_settings(conn)
@@ -4495,20 +5456,47 @@ def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
     t1_owners: dict[int, list[str]] = {}
     sections: list[dict] = []
     demand: dict[int, int] = {}
-    for pipeline_id, (pipeline, source, decryptor) in sorted(
-        configs.items()
-    ):
+    order_lines, run_number = _order_invention_demand(
+        conn, ref, snapshot, cycle_cut
+    )
+    by_pipeline: dict[int, list] = {}
+    for entry in order_lines:
+        if entry["pipeline_id"] is not None:
+            by_pipeline.setdefault(entry["pipeline_id"], []).append(entry)
+    # The pipelines' sections, then one per order line no pipeline covers
+    # (keyed by a negative id so the two can never collide).
+    subjects = [
+        (pipeline_id, pipeline, source, decryptor, by_pipeline.get(pipeline_id, []))
+        for pipeline_id, (pipeline, source, decryptor) in sorted(configs.items())
+    ] + [
+        (-entry["line_id"], None, entry["source"], entry["decryptor"], [entry])
+        for entry in order_lines
+        if entry["pipeline_id"] is None
+    ]
+    order_rows: list[dict] = []
+    for pipeline_id, pipeline, source, decryptor, ordered in subjects:
         cost = costing.invention_cost(
             ref, settings, class_settings, source, decryptor,
             price_of=lambda t: _landed_price(ref, settings, snapshot, t),
             adjusted_of=snapshot.adjusted,
         )
-        final_id = pipeline["final_product_type_id"]
+        final_id = (
+            pipeline["final_product_type_id"]
+            if pipeline is not None else ordered[0]["type_id"]
+        )
         final_bp = ref.blueprint_for_product(final_id)
         portion = final_bp.portion_size if final_bp else 1
-        cycle_runs = math.ceil(pipeline["output_qty_per_run"] / portion)
+        cycle_runs = (
+            math.ceil(pipeline["output_qty_per_run"] / portion)
+            if pipeline is not None else 0
+        )
         cycle_copies = math.ceil(cycle_runs / cost.runs_per_copy)
-        target = _ceil(cycle_copies * settings.t2_bpc_overbuild)
+        order_copies = 0
+        for entry in ordered:
+            entry["copies"] = math.ceil(entry["runs"] / cost.runs_per_copy)
+            entry["runs_per_copy"] = cost.runs_per_copy
+            order_copies += entry["copies"]
+        target = _ceil(cycle_copies * settings.t2_bpc_overbuild) + order_copies
 
         bp_id = source.product_blueprint_id
         t2_pool.setdefault(bp_id, snapshot.on_hand.get(bp_id, 0))
@@ -4542,8 +5530,17 @@ def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
             # copies × licensed runs.
             t1_id = source.t1_blueprint_id
             max_runs = ref.max_runs(t1_id)
+            # (owner key, name): a pipeline by its id; an order's lines
+            # by their ORDER — two lines of one order are one owner to
+            # the reader, two owners that merely share a name are two.
             t1_owners.setdefault(t1_id, []).append(
-                (pipeline_id, pipeline["name"])
+                (
+                    pipeline_id,
+                    pipeline["name"] if pipeline is not None
+                    else ordered[0]["order_name"],
+                    ("pipeline", pipeline_id) if pipeline is not None
+                    else ("order", ordered[0]["order_id"]),
+                )
             )
             # Stack minus one: the BPO assumed among its copies.
             t1_pool.setdefault(
@@ -4607,18 +5604,42 @@ def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
                 "copy_fee": cost.copy_fee,
                 "cost_per_run": cost.cost_per_run,
                 "outlay": cost.attempt_cost * attempts,
+                # Special orders: the copies of the target that are an
+                # order's, and the lines behind them (empty without one).
+                "order_copies": order_copies,
+                "orders": ordered,
             }
         )
+        # The orders' copies come off the stock first: a line is covered
+        # when the copies on hand reach it, in the lines' priority order.
+        on_hand_left = from_stock
+        for entry in ordered:
+            entry["covered"] = on_hand_left >= entry["copies"]
+            on_hand_left = max(0, on_hand_left - entry["copies"])
+            entry["too_close"] = (
+                not entry["covered"] and entry["needed_by"] <= run_number
+            )
+            entry["blueprint_name"] = ref.type_info(source.product_blueprint_id).name
+            entry["cost_per_run"] = cost.cost_per_run
+            order_rows.append(entry)
     for section in sections:
         t1 = section["t1"]
         if t1 and len(t1_owners.get(t1["blueprint_id"], [])) > 1:
             # Keyed by pipeline_id, not name (a renamed SDE type would
             # list the section itself).
-            t1["shared"] = [
-                name
-                for owner_id, name in t1_owners[t1["blueprint_id"]]
-                if owner_id != section["pipeline_id"]
-            ]
+            # (each OWNER once — by its key, not its name: third check
+            # 2026-12-19, two pipelines of one name read as one)
+            # ... and never the section's own owner: another line of the
+            # same order is the same owner.
+            owners = t1_owners[t1["blueprint_id"]]
+            own = next(
+                (key for owner_id, _name, key in owners
+                 if owner_id == section["pipeline_id"]),
+                None,
+            )
+            t1["shared"] = list({
+                key: name for _owner_id, name, key in owners if key != own
+            }.values())
         elif t1:
             t1["shared"] = []
 
@@ -4701,7 +5722,104 @@ def invention_stockpile(conn, ref, snapshot: Snapshot) -> dict:
             if s["t1"] and s["t1"]["to_make"] > 0
         ],
         "total_outlay": sum(s["outlay"] for s in sections),
+        "orders": sorted(order_rows, key=lambda e: (e["needed_by"], e["line_id"])),
+        "run_number": run_number,
     }
+
+
+def _order_invention_demand(
+    conn, ref, snapshot: "Snapshot | None" = None, cycle_cut=None
+) -> tuple[list[dict], int]:
+    """(demand lines, the run being planned): one entry per open order
+    line that is invented, resolves and still has a hull job to START —
+    its order and hull, the choice it is invented at, the licensed runs
+    it still needs, the index its hull job is scheduled in (needed by)
+    and the invention pipeline that already makes the hull (pipeline_id,
+    None where the line stands alone). Empty with no such line.
+
+    A hull job already started has used its copy (review 2026-12-17: the
+    tab kept asking for copies, attempts and datacores for hulls sitting
+    in the build queue, and flagged them too close to invent). So a line
+    whose hull is due in the run being planned comes net of the jobs ESI
+    shows started — the early ones (_order_hull_settlement) and, with
+    `snapshot` and `cycle_cut` (the plan's own), this cycle's installs,
+    handed to the orders first in priority order as the plan hands them
+    (_order_wave)."""
+    run_number = planning_run_number(conn)
+    ctx = _order_context(conn, ref, run_number)
+    if ctx is None:
+        return [], run_number
+    configs = _invention_configs(conn, ref)
+    installed = dict(
+        _installed_this_cycle(snapshot.job_starts, cycle_cut)
+        if snapshot is not None else {}
+    )
+    out: list[dict] = []
+    for line in ctx.lines:
+        owed = ctx.outstanding[line["line_id"]]
+        if line["target_run_number"] <= run_number:
+            owed -= min(owed, ctx.early_lines.get(line["line_id"], 0))
+            take = min(owed, installed.get(line["type_id"], 0))
+            if take > 0:
+                installed[line["type_id"]] -= take
+                owed -= take
+        if owed <= 0:
+            continue
+        choice = order_invention_choice(conn, ref, line)
+        if choice is None:
+            continue
+        source, decryptor = choice
+        blueprint = ref.blueprint_for_product(line["type_id"])
+        portion = blueprint.portion_size if blueprint else 1
+        out.append(
+            {
+                "line_id": line["line_id"],
+                "order_id": line["order_id"],
+                "order_name": line["order_name"],
+                # the tag its work carries on the run lists: the order's
+                # nickname, or its name where it has none
+                "order_tag": line["order_tag"],
+                "type_id": line["type_id"],
+                "product_name": ref.type_info(line["type_id"]).name,
+                "source": source,
+                "decryptor": decryptor,
+                "runs": math.ceil(owed / portion),
+                "needed_by": max(int(line["target_run_number"]), run_number),
+                # ... one that invents it the SAME way: the line's
+                # copies are counted at the line's own choice (user
+                # ruling 2026-12-18 — every blueprint figure is the
+                # line's), so it joins a pipeline's section only where
+                # the two agree on the source and the decryptor. A line
+                # that invents differently stands alone (review
+                # 2026-12-18: folded into the pipeline's section, 40
+                # one-run copies were listed as 5 eight-run ones, made
+                # with the pipeline's decryptor).
+                "pipeline_id": next(
+                    (
+                        pipeline_id
+                        for pipeline_id, (pipeline, p_source, p_decryptor)
+                        in sorted(configs.items())
+                        if pipeline["final_product_type_id"] == line["type_id"]
+                        and _same_invention(
+                            (p_source, p_decryptor), (source, decryptor)
+                        )
+                    ),
+                    None,
+                ),
+            }
+        )
+    return out, run_number
+
+
+def _same_invention(first, second) -> bool:
+    """Two invention choices — (source, decryptor) — make the same copies."""
+    (source_a, decryptor_a), (source_b, decryptor_b) = first, second
+    return (
+        source_a.t1_blueprint_id == source_b.t1_blueprint_id
+        and source_a.product_blueprint_id == source_b.product_blueprint_id
+        and (decryptor_a.type_id if decryptor_a is not None else None)
+        == (decryptor_b.type_id if decryptor_b is not None else None)
+    )
 
 
 def _invention_price_ids(conn, ref) -> tuple[set[int], set[int]]:
@@ -4719,12 +5837,13 @@ def _invention_price_ids(conn, ref) -> tuple[set[int], set[int]]:
     wasted order-book requests per refresh)."""
     market: set[int] = set()
     adjusted: set[int] = set()
-    for pipeline in conn.execute(
-        "SELECT final_product_type_id FROM pipeline"
-    ):
-        sources = ref.invention_sources_for_product(
-            pipeline["final_product_type_id"]
-        )
+    # ... and every open special order's hull (2026-12-17): its line may
+    # carry an invention choice of its own.
+    for final_id in [
+        row["final_product_type_id"]
+        for row in conn.execute("SELECT final_product_type_id FROM pipeline")
+    ] + [row["type_id"] for row in order_plan_lines(conn)]:
+        sources = ref.invention_sources_for_product(final_id)
         if not sources:
             continue
         market.update(d.type_id for d in ref.decryptors())
@@ -4804,7 +5923,7 @@ def compressed_candidate_ids(conn, ref) -> set[int]:
     """The compressed sourcing candidates for the active pipelines'
     demand — the types whose hub sell LADDER the price refresh persists
     and the /run path reads (empty with the toggle off)."""
-    ids = set(_expand_and_merge(conn, ref))
+    ids = set(_expand_and_merge(conn, ref)) | order_type_ids(conn, ref)
     _add_alchemy_ids(conn, ref, ids)
     return _add_compressed_ids(conn, ref, ids)
 
@@ -4814,7 +5933,7 @@ def market_type_ids(conn, ref) -> set[int]:
     pipelines' demand (alchemy included) plus the invention market
     inputs and the compressed sourcing candidates — never the
     adjusted-only EIV bases."""
-    ids = set(_expand_and_merge(conn, ref))
+    ids = set(_expand_and_merge(conn, ref)) | order_type_ids(conn, ref)
     ids |= _invention_price_ids(conn, ref)[0]
     _add_alchemy_ids(conn, ref, ids)
     _add_compressed_ids(conn, ref, ids)
@@ -4826,7 +5945,7 @@ def demand_type_ids(conn, ref) -> set[int]:
     adjusted-only invention EIV bases: the cache-READ list for /run,
     Planning and the price refresh's adjusted-price store."""
     market, adjusted = _invention_price_ids(conn, ref)
-    ids = set(_expand_and_merge(conn, ref)) | market
+    ids = set(_expand_and_merge(conn, ref)) | order_type_ids(conn, ref) | market
     _add_alchemy_ids(conn, ref, ids)
     _add_compressed_ids(conn, ref, ids)
     return ids | adjusted
@@ -4877,7 +5996,9 @@ def price_inputs(snapshot: Snapshot, items: dict[int, PlanItem] | None = None) -
     }
 
 
-def with_price_inputs(snapshot: Snapshot, saved: dict) -> tuple[Snapshot, int]:
+def with_price_inputs(
+    snapshot: Snapshot, saved: dict, priced_at: str | None = None
+) -> tuple[Snapshot, int]:
     """(`snapshot` with its price side replaced by `saved`, the number of
     types today's prices had to stand in for) — the DECISION snapshot of
     ▶ Update stock (user ruling 2026-12-11): the stock, pools and job
@@ -4901,8 +6022,14 @@ def with_price_inputs(snapshot: Snapshot, saved: dict) -> tuple[Snapshot, int]:
     if not isinstance(saved, dict) or saved.get("v") != 1:
         raise ValueError("unknown price-set format")
     try:
-        return _with_price_inputs(snapshot, saved)
-    except (TypeError, AttributeError, KeyError) as exc:
+        decision, gaps = _with_price_inputs(snapshot, saved)
+        # (`priced_at`: when the set was saved — Snapshot.priced_at)
+        return replace(decision, priced_at=priced_at), gaps
+    except (TypeError, AttributeError, KeyError, ArithmeticError) as exc:
+        # (ArithmeticError: an infinity where a whole number belongs —
+        # fifth check 2026-12-20: it escaped as OverflowError, and the
+        # Special Orders page, which now reads the set on every load,
+        # answered 500 for a set no build of the app writes)
         raise ValueError(f"malformed price set ({exc})") from exc
 
 
@@ -5028,8 +6155,9 @@ def snapshot_from_state(
 def _installed_this_cycle(job_starts, cycle_cut) -> dict[int, int]:
     """{type_id: units} of the jobs STARTED inside the current buying
     cycle (v1.29 revision 7, user ruling 2026-09-29; contract amendment
-    6): the units of every Snapshot.job_starts pair whose start_date
-    falls strictly after `cycle_cut`.
+    6): the units of every Snapshot.job_starts entry — [start, units],
+    or [start, units, 1] for a job ESI shows delivered — whose
+    start_date falls strictly after `cycle_cut`.
 
     `cycle_cut` is the moment the cycle opened — web takes it from
     buying.buying_windows: the open run's BuyWindow.lo (the greatest
@@ -5041,7 +6169,7 @@ def _installed_this_cycle(job_starts, cycle_cut) -> dict[int, int]:
     '2026-09-25T09:30:00Z' although it is 30 minutes later. Strict `>`:
     a job started in the cut's own second belongs to the previous wave,
     as the windows' (lo, hi] do. A start that is missing or does not
-    parse, or a malformed pair, counts nothing.
+    parse, or a malformed entry, counts nothing.
 
     {} when there is no cut (a brand-new run with no executed
     predecessor, steady state) or no record (job_starts None): the plan
@@ -5060,6 +6188,28 @@ def _installed_this_cycle(job_starts, cycle_cut) -> dict[int, int]:
     count such hulls on both executed runs, review 2026-09-29) survives
     only as the fallback where the logged pulls do not cover the
     cycle."""
+    return {
+        type_id: sum(units)
+        for type_id, units in _jobs_this_cycle(job_starts, cycle_cut).items()
+    }
+
+
+def _jobs_this_cycle(job_starts, cycle_cut, in_flight: bool = False) -> dict[int, list[int]]:
+    """{type_id: [units of each job]} — the jobs _installed_this_cycle
+    counts, one by one (its rules on the cut, the strict `>` and what is
+    skipped are this function's). A job's units are its runs x the
+    portion, so the special orders' schedule can work out what each job
+    DREW at the game's once-per-job rounding (_order_plan: the hangar as
+    the cycle found it).
+
+    `in_flight`: leave out the jobs ESI shows DELIVERED (a third
+    element on the entry, esi.refresh_state). The wave rule counts a
+    delivered final all the same; the orders' schedule sets aside only
+    what is still in flight — a job started and delivered inside the
+    cycle is history: its output is in the hangar and what it drew is
+    gone (fourth round 2026-12-19: an item the user built ahead in the
+    open run's cycle — the build-ahead list's own advice — was taken
+    back out of the stock and stayed on the list and the Buy list)."""
     cut = costing._when(cycle_cut)
     if cut is None:
         if cycle_cut is not None:
@@ -5071,22 +6221,151 @@ def _installed_this_cycle(job_starts, cycle_cut) -> dict[int, int]:
         return {}
     if not job_starts:
         return {}
-    installed: dict[int, int] = {}
+    jobs: dict[int, list[int]] = {}
     for type_id, starts in job_starts.items():
-        total = 0
+        counted = []
         for pair in starts or ():
             try:
-                start, units = pair
-                units = int(units)
+                if not isinstance(pair, (list, tuple)) or len(pair) not in (2, 3):
+                    continue
+                start, units = pair[0], int(pair[1])
+                delivered = len(pair) == 3 and bool(pair[2])
             except (TypeError, ValueError):
                 continue
             when = costing._when(start)
             if when is None or when <= cut or units <= 0:
                 continue
-            total += units
-        if total > 0:
-            installed[int(type_id)] = total
-    return installed
+            if in_flight and delivered:
+                continue
+            counted.append(units)
+        if counted:
+            jobs[int(type_id)] = counted
+    return jobs
+
+
+def _last_executed_before(conn, run_number: int):
+    """The last Mark executed before run `run_number` — the completed_at
+    of the newest executed run with a lower number — or None."""
+    row = conn.execute(
+        "SELECT completed_at FROM index_run WHERE status = 'complete' "
+        "AND completed_at IS NOT NULL AND run_number < ? "
+        "ORDER BY run_number DESC LIMIT 1",
+        (run_number,),
+    ).fetchone()
+    return row["completed_at"] if row else None
+
+
+def _run_first_planned(conn, run_number: int):
+    """When run `run_number` was FIRST planned in the cycle that is open,
+    or None while no plan of it has been made.
+
+    The earlier of the open run's own opened_at and the opening kept for
+    the number (store.run_opening, which a Discard does not delete) —
+    the kept one only while it is not older than the last Mark executed
+    before the run: a number planned, discarded and planned again in a
+    LATER cycle (the run before it reopened and executed once more
+    meanwhile) starts afresh. (Not older, rather than later: both are
+    this PC's clock to the second, and a run is only ever planned after
+    the one before it was executed.)"""
+    after = costing._when(_last_executed_before(conn, run_number))
+    found = []
+    kept = store.run_opening(conn, run_number)
+    when = costing._when(kept)
+    if when is not None and (after is None or when >= after):
+        found.append((when, kept))
+    row = conn.execute(
+        "SELECT run_number, status, COALESCE(opened_at, planned_start) AS opened "
+        "FROM index_run ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    if row is not None and row["status"] != "complete" and int(row["run_number"]) == run_number:
+        when = costing._when(row["opened"])
+        if when is not None:
+            found.append((when, row["opened"]))
+    return min(found, key=lambda entry: entry[0])[1] if found else None
+
+
+def _keep_run_opening(conn, run_number: int) -> None:
+    """Keep the first plan of the run just written where a Discard
+    cannot reach it (store.run_opening). No commit: the plan's own
+    transaction."""
+    opened = _run_first_planned(conn, run_number)
+    if opened is not None:
+        store.keep_run_opening(conn, run_number, opened)
+
+
+def _order_cycle_cut(conn, run_number: int):
+    """When the cycle began FOR THE SPECIAL ORDERS' SCHEDULE — after
+    which a job still in flight is "this cycle's" (_order_plan): when
+    run `run_number` was FIRST planned (_run_first_planned), and never
+    before the last Mark executed. None while no plan of it has been
+    made and none is kept — the next run's number with no run open,
+    unless a run of that number was planned and discarded in this
+    cycle: no job is this cycle's.
+
+    Not the buying cycle's cut (the last Mark executed), which the wave
+    counts from. A run marked executed BEFORE its jobs went in has its
+    sitting after that cut: those jobs were running when the next run
+    was first planned, their output is stock that plan counted and,
+    where it is a stage the executed run built for a line, the line's
+    own (order_own_stock) — set aside as "this cycle's" as well, it
+    came off the stock twice (third check 2026-12-19: the next run
+    found its due lines' stock gone and force-bought 40B of components
+    that were inside their own jobs).
+
+    And not the run row's own opened_at alone (fourth check): a run
+    discarded and planned again after the sitting was first planned
+    after every job of that sitting, and the stages just installed were
+    scheduled and bought a second time. The first plan of the NUMBER is
+    kept apart from the row (store.run_opening), so a discard does not
+    move it — neither where the user would wish it did: a run planned
+    BEFORE the last run's late sitting keeps that first plan through a
+    Discard, and the late jobs stay "this cycle's" (PROJECT.md §11
+    Special orders (10): Reopen the executed run and mark it executed
+    again after the installs — a first plan older than that Mark
+    executed is forgotten). (Fifth check 2026-12-20: between the two, the fifth round
+    took the last Mark executed unless ESI showed no job inside the
+    executed run's own cycle — one stray, build-ahead or cancelled job
+    in those weeks switched the first case's handling off.)"""
+    opened = _run_first_planned(conn, run_number)
+    if opened is None:
+        return None
+    last = _last_executed_before(conn, run_number)
+    after, when = costing._when(last), costing._when(opened)
+    return last if after is not None and when is not None and when <= after else opened
+
+
+def _cycle_gross(pool: int, made: int, base_qty, yield_: float) -> int:
+    """What `made` of the `pool` unrefined units on hand and in flight
+    are credited as: the pool's credit, less that of the units that
+    were there before (one floor each, as _apply_unrefined_credits
+    floors the pool's)."""
+    return _floor(pool * base_qty * yield_) - _floor(max(0, pool - made) * base_qty * yield_)
+
+
+def _cycle_credit(pool: int, made: int, base_qty, yield_: float, credited: int, hidden: int) -> int:
+    """Of a composite row's alchemy credit, the part that an alchemy
+    formula STARTED THIS CYCLE accounts for and the row still counts:
+    what `made` of the `pool` unrefined units are credited as
+    (_cycle_gross) — never more than `credited`, the credit the row was
+    given before any hold — less `hidden`, the units the OPEN run's
+    for-sale hold hides of formulas STILL IN FLIGHT (this cycle's
+    for-sale formulas: off the row already, not to be taken off again).
+
+    A PILE — an older hold's, or the open run's own once its formula is
+    delivered — hides nothing of it, wherever _apply_targets took its
+    hide from. The hide comes out of the unrefined pool first, and once
+    the older pile is reprocessed — in the hangar as the composite —
+    that pool is this cycle's formulas alone: the hide lands on their
+    credit and the hangar keeps the pile's units in its place. The
+    row's total is right either way, and all of this cycle's credit is
+    in it (fifth check 2026-12-20: capped at what was left of the
+    credit, nothing was set aside and the orders read this cycle's
+    formula output as stock — 316,703 Promethium Mercurite on the
+    user's data; third check: with older unrefined units still
+    unreprocessed, their credit was taken off in the hidden units'
+    place)."""
+    gross = min(max(0, credited), _cycle_gross(pool, made, base_qty, yield_))
+    return max(0, gross - max(0, hidden))
 
 
 def _with_hangar_ore(conn, ref, snapshot: Snapshot) -> tuple[Snapshot, dict[int, int]]:
@@ -5264,6 +6543,8 @@ def _replace_run_row(
         "(SELECT index_run_item_id FROM index_run_item WHERE index_run_id = ?)",
         (index_run_id,),
     )
+    # Schema 16: the run's special-order shares reference its items too.
+    store.delete_run_order_rows(conn, index_run_id)
     conn.execute("DELETE FROM index_run_item WHERE index_run_id = ?", (index_run_id,))
     conn.execute(
         "DELETE FROM index_run_invention WHERE index_run_id = ?", (index_run_id,)
@@ -5289,6 +6570,7 @@ def plan_index_run(
     require_no_open_run: bool = False,
     fill_snapshot: Snapshot | None = None,
     save_price_set: dict | None = None,
+    special_orders: bool = True,
 ) -> Plan:
     """Run planning phases 2-7 (with the consumption feedback loop) and
     (optionally) persist the index run.
@@ -5367,7 +6649,48 @@ def plan_index_run(
     a NEW run is created only while the newest run is executed (or there
     is none), tested inside the INSERT — see _insert_run_row. Otherwise
     ValueError('a run was planned meanwhile') and nothing changes. No
-    effect with replace_index_run_id or persist=False."""
+    effect with replace_index_run_id or persist=False.
+
+    special_orders (user rulings 2026-12-17; PROJECT.md §7 "Special
+    orders"): True — every real plan — lets the open special orders into
+    it: the stages due in this run join the plan (OrderPlan; the order's
+    jobs take their slots first, the units they hold raise the rows'
+    targets, what an order's job leaves the stock short of is bought just
+    in time) and, on a persisted plan, the run's order shares and the
+    forward ledger are written in the same transaction. With no open
+    order line still owed a hull nothing of that runs and the plan is the
+    standard plan, field for field — but for the hulls of an order still
+    OPEN, which stay its ships until it is marked delivered
+    (_idle_order_ships). False is the steady-state path's seam: a
+    what-if line carries no one-off orders."""
+    order_ctx = idle_ships = None
+    if special_orders:
+        run_number = _order_run_number(conn, replace_index_run_id, persist)
+        order_ctx = _order_context(conn, ref, run_number)
+        if order_ctx is None:
+            idle_ships = _idle_order_ships(conn, ref, run_number)
+    # The order hulls due in this run count as finals for the length of
+    # the plan (_final_types); reset whatever happens.
+    token = _ORDER_HULLS.set(order_ctx.hulls if order_ctx else frozenset())
+    try:
+        return _plan_run(
+            conn, ref, snapshot, persist, output_qty, alchemy, sourcing,
+            backfill, replace_index_run_id, cycle_cut, require_no_open_run,
+            fill_snapshot, save_price_set, order_ctx, idle_ships,
+        )
+    finally:
+        _ORDER_HULLS.reset(token)
+
+
+def _plan_run(
+    conn, ref, snapshot, persist, output_qty, alchemy, sourcing, backfill,
+    replace_index_run_id, cycle_cut, require_no_open_run, fill_snapshot,
+    save_price_set, order_ctx, idle_ships=None,
+) -> Plan:
+    """plan_index_run's body — see there. `order_ctx`: the open order
+    lines this run plans for (_OrderContext), None for a standard plan;
+    `idle_ships`: then, the hulls of the orders still open
+    (_idle_order_ships)."""
     if replace_index_run_id is not None:
         if not persist:
             raise ValueError("replace_index_run_id needs persist=True")
@@ -5379,14 +6702,35 @@ def plan_index_run(
     # Revision 7: this cycle's installs per type, from the job starts
     # after the cut — computed once, stamped on every row.
     installed = _installed_this_cycle(snapshot.job_starts, cycle_cut)
+    if order_ctx is not None:
+        # ... plus the due order hulls' jobs that started in an earlier
+        # cycle (_order_hull_settlement): started all the same — the run
+        # must not list them, or buy their components, again.
+        for type_id, units in order_ctx.early.items():
+            installed[type_id] = installed.get(type_id, 0) + units
     merged = _expand_and_merge(conn, ref, output_qty)
+    # No order line is owed a hull any more, but an order is still open:
+    # its hulls are its ships on the rows all the same (no job may draw
+    # them, and no row is sized with them — _job_stock, _chain_stock,
+    # _final_wave), from the first pass on.
+    for type_id, units in (idle_ships or {}).items():
+        item = merged.get(type_id)
+        if item is not None:
+            item.order_ships_qty = units
     # Phase 3.5 (user ruling 2026-09-09): one cycle's consumption at the
     # jobs' own rounding — the target and deficit basis — and the shares
     # the feedback loop prorates by. It reads the requested wave only,
     # never installed_qty, so the cycle need stays the full wave.
     steady_shares = _cycle_need(conn, ref, merged)
+    # With an order open, the pass the orders are scheduled against is
+    # the pipelines' plan AS THE CYCLE FOUND THE HANGAR — nothing of this
+    # cycle installed yet (_order_plan adds back what the jobs drew and
+    # leaves their output out); the real installs are stamped once the
+    # orders are on the rows, below. Without one, the installs as ever.
     for item in merged.values():
-        item.installed_qty = installed.get(item.type_id, 0)
+        item.installed_qty = (
+            installed.get(item.type_id, 0) if order_ctx is None else 0
+        )
     # User rulings 2026-10-31: the live for-sale holds hide the sale pile
     # from the composites' stock (holds.bites, anchored to the jobs ESI
     # shows installed), the profit tail's capacity is net of the reaction
@@ -5408,10 +6752,34 @@ def plan_index_run(
             )
             for route in ref.alchemy_routes().values()
         }
-    _apply_targets(
-        conn, ref, merged, snapshot, alchemy,
-        holds=_holds.bites(conn, ref, settings_) if alchemy else None,
-    )
+    bites = _holds.bites(conn, ref, settings_) if alchemy else None
+    _apply_targets(conn, ref, merged, snapshot, alchemy, holds=bites)
+    # Special orders (user rulings 2026-12-17): with the standard targets
+    # known — what stock the pipelines need is what tells spare stock
+    # from working stock — schedule the open lines against this run,
+    # stamp what is due in it on the rows (adding the rows only an order
+    # needs) and take Phase 4 again with the orders' holds and hulls in
+    # it. _apply_targets re-reads the stock from the snapshot; the
+    # figures it accumulates are cleared first so nothing counts twice.
+    order_plan = None
+    if order_ctx is not None:
+        order_plan = _order_plan(
+            conn, ref, merged, snapshot, order_ctx, installed=installed,
+            cycle_jobs=_jobs_this_cycle(
+                snapshot.job_starts,
+                _order_cycle_cut(conn, order_ctx.run_number),
+                in_flight=True,
+            ),
+            holds=bites,
+        )
+        _apply_order_plan(merged, order_plan)
+        for item in merged.values():
+            item.installed_qty = installed.get(item.type_id, 0)
+            item.alchemy_credit_qty = 0
+            item.held_for_sale_qty = None
+            item.held_from_credit_qty = None
+        _trim_order_groups(merged)
+        _apply_targets(conn, ref, merged, snapshot, alchemy, holds=bites)
     _size_jobs(conn, ref, merged)
     _allocate_slots(conn, ref, merged, snapshot, backfill=backfill)
     sale_candidates: dict[int, dict] = {}
@@ -5472,6 +6840,8 @@ def plan_index_run(
     settings_ = store.get_settings(conn)
     class_settings_ = store.get_class_settings(conn)
     buffer_mult = 1.0 + settings_.stockpile_buffer
+    # (the pipelines' finals plus the order hulls due now — _order_bought)
+    order_finals = _final_types(conn)
     max_passes = 1 + max(
         (i.depth for i in merged.values() if i.buildable), default=0
     )
@@ -5491,8 +6861,22 @@ def plan_index_run(
                 # the deficit is Phase 4's rule over the realized draw —
                 # the wave not yet installed plus the component draw the
                 # free stock does not cover (_final_wave, revision 7).
+                # ... plus what the open orders need it to still hold
+                # after this run (0 without one), as in Phase 4.
+                # ... less what the build-ahead list brings for the
+                # orders' own draw of it (_order_bought: a final is
+                # never bought, the list's units are counted on) — as
+                # on a stage below. Check of 2026-12-20: counted on by
+                # the install check and re-made by the row all the same,
+                # the list path built the same units twice.
                 _credit, wave_left, free_stock = _final_wave(ref, item)
-                corrected = wave_left + max(0, draw - free_stock)
+                bought = min(
+                    _order_bought(item, snapshot, order_finals),
+                    max(0, draw - free_stock),
+                )
+                corrected = wave_left + max(
+                    0, draw + item.order_hold_qty - bought - free_stock
+                )
             else:
                 shares = steady_shares.get(item.type_id, {})
                 total_share = sum(shares.values())
@@ -5513,16 +6897,40 @@ def plan_index_run(
                 )
                 # Phase 4's own arithmetic at fraction 1, so a fully
                 # drawn stage keeps the exact target it was given.
+                # ... plus the units the open orders need the row to
+                # still hold after this run (2026-12-17; 0 without one).
                 item.target_stock_qty = _ceil(
                     _ceil(item.cycle_need_qty * buffer_mult) * fraction
-                ) + composite_extra.get(item.type_id, 0)
-                corrected = max(
-                    0,
-                    item.target_stock_qty
-                    + draw
-                    - item.on_hand_qty
-                    - item.in_progress_qty,
-                )
+                ) + composite_extra.get(item.type_id, 0) + item.order_hold_qty
+                # An order hull due on this row is this run's job, never
+                # netted against stock; its installed part is the
+                # order's, not chain stock (both 0 without one).
+                # (the credit clamped at the stock, and the open
+                # orders' ships out of it, as in Phase 4 — _chain_stock)
+                _credit, order_left = _order_wave(item)
+                stock = _chain_stock(item)
+                if item.order_std_bought:
+                    # The pipelines buy this type; only the order's
+                    # hulls are built here (_apply_order_plan).
+                    corrected = order_left
+                else:
+                    # The plain rule: the stage ends the cycle back at
+                    # target. What an order's job takes from the stock
+                    # is a draw like any other and is re-made — the
+                    # pipelines' jobs it leaves short meanwhile wait
+                    # (user ruling 2026-12-17: nothing is bought for
+                    # them; the line catches up as when it is spun up).
+                    # Only the units BOUGHT for the order's own job
+                    # (_order_bought) come off: they arrive and are
+                    # used at once, so the row has nothing to re-make
+                    # for them. 0 without an order.
+                    bought = min(
+                        _order_bought(item, snapshot, order_finals),
+                        max(0, draw - stock),
+                    )
+                    corrected = order_left + max(
+                        0, item.target_stock_qty + draw - bought - stock
+                    )
             if corrected != item.deficit_qty:
                 item.deficit_qty = corrected
                 revised = True
@@ -5536,7 +6944,13 @@ def plan_index_run(
             # its routes: they carry no BOM demand (every expanded item
             # accumulates merged_min > 0), and left behind they persist
             # as inert target-0 rows when the re-run drops a route.
-            or (not item.buildable and item.merged_min_qty == 0)
+            # (an order's own raw rows carry no BOM demand either, and
+            # stay: nothing re-derives them)
+            or (
+                not item.buildable
+                and item.merged_min_qty == 0
+                and not item.order_row
+            )
         ]:
             del merged[type_id]  # the alchemy pass re-derives its rows
         for item in merged.values():
@@ -5625,7 +7039,8 @@ def plan_index_run(
         # the Industry Jobs badge and the deficit dialog (only finals
         # carry a requested share; None elsewhere).
         item.wave_qty = (
-            _wave_units(ref, item) if item.requested_qty > 0 else None
+            _wave_units(ref, item)
+            if item.requested_qty > 0 or item.order_qty > 0 else None
         )
 
     if not persist:
@@ -5636,6 +7051,7 @@ def plan_index_run(
             invention=invention,
             compressed_saving_isk=compressed_saving,
             alchemy_sale_candidates=sale_candidates,
+            orders=order_plan,
         )
 
     # Contract C2 (2026-09-05): the plan-time courier rates ride the
@@ -5708,6 +7124,10 @@ def plan_index_run(
                 conn, replace_index_run_id, run_values,
                 stock_at=snapshot.fetched_at,
             )
+        # The run's first plan, where a Discard cannot reach it: the
+        # special orders' cycle begins there (_order_cycle_cut).
+        _keep_run_opening(conn, run_number)
+        item_ids: dict[int, int] = {}
         for item in merged.values():
             cur = conn.execute(
                 """
@@ -5737,10 +7157,15 @@ def plan_index_run(
                     compressed_tax_isk, direct_landed_isk,
                     on_hand_from_ore_qty, installed_qty, requested_qty,
                     wave_qty, alchemy_profit_jobs, alchemy_sale_net_unit,
-                    alchemy_route_unit_cost, held_for_sale_qty, held_from_credit_qty
+                    alchemy_route_unit_cost, held_for_sale_qty, held_from_credit_qty,
+                    order_hold_qty, order_qty, order_std_bought,
+                    order_ready_qty, order_ready_hub_qty,
+                    order_ready_structure_qty, order_ready_unfilled_qty,
+                    order_ships_qty
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
                           ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                          ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                          ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                          ?,?,?,?,?,?,?,?)
                 """,
                 (
                     index_run_id,
@@ -5830,9 +7255,23 @@ def plan_index_run(
                     item.alchemy_route_unit_cost,
                     item.held_for_sale_qty,
                     item.held_from_credit_qty,
+                    # Schema 16: NULL on every row no order touches.
+                    item.order_hold_qty or None,
+                    item.order_qty or None,
+                    1 if item.order_std_bought else None,
+                    # (user ruling 2026-12-20: what the orders'
+                    # build-ahead list brings, and its part of the fill)
+                    item.order_ready_qty or None,
+                    item.order_ready_hub_qty or None,
+                    item.order_ready_structure_qty or None,
+                    item.order_ready_unfilled_qty or None,
+                    # (second check 2026-12-20: the open orders' ships
+                    # standing in the row's stock)
+                    item.order_ships_qty or None,
                 ),
             )
             item_id = cur.lastrowid
+            item_ids[item.type_id] = item_id
             conn.executemany(
                 "INSERT INTO index_run_item_pipeline "
                 "(index_run_item_id, pipeline_id, qty_attributable, depth) "
@@ -5887,6 +7326,44 @@ def plan_index_run(
                 stamps=save_price_set.get("stamps"),
                 priced_at=save_price_set.get("priced_at"),
             )
+        if fill_snapshot is not None:
+            # ▶ Update stock: a row this plan split for the FIRST time —
+            # an order that came in since the run was decided put its
+            # units on the row, a deficit outgrew the book's cheap units
+            # — was decided now, at the run's saved prices, and that
+            # decision is kept like the others (third check 2026-12-19:
+            # with no split on record the saved book was walked from the
+            # top at every press, so each purchase that landed was found
+            # there again and took a unit off the BUILD instead of the
+            # buy — Capital Capacitor Battery, 233 to buy and 227 to
+            # build, still asked for 123 after 337 had been bought, and
+            # built none). A split on record is never replaced here.
+            fresh = {
+                t: split
+                for t, split in decided_splits(merged).items()
+                if int(t) not in snapshot.decided_splits
+            }
+            if fresh:
+                store.add_run_price_splits(conn, index_run_id, fresh)
+        # Special orders (2026-12-17): this run's order shares — the
+        # stages the schedule dates in it — and the forward ledger, in
+        # the plan's own transaction. A plan with no open order writes no
+        # share and leaves the ledger empty.
+        _persist_order_plan(conn, order_plan, item_ids)
+        # ... and with them the run's lists are in step with the orders
+        # again: an order deleted since the last plan is off them.
+        store.set_orders_removed(conn, index_run_id, False)
+        # From the first plan that carries an order's share on, what the
+        # run's purchase record shows bought counts toward the orders'
+        # purchases (_order_plan).
+        store.set_orders_since(
+            conn, index_run_id,
+            order_plan is not None and bool(
+                order_plan.stages_now()
+                or order_plan.schedule.claims_after(order_plan.run_number)
+            ),
+            order_plan.stock_track if order_plan is not None else None,
+        )
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -5898,6 +7375,7 @@ def plan_index_run(
         invention=invention,
         compressed_saving_isk=compressed_saving,
         alchemy_sale_candidates=sale_candidates,
+        orders=order_plan,
     )
 
 
@@ -5979,7 +7457,7 @@ def plan_steady_state(conn, ref, snapshot: Snapshot) -> Plan:
     )
     first = plan_index_run(
         conn, ref, base, persist=False, alchemy=False, sourcing=False,
-        backfill=False,
+        backfill=False, special_orders=False,
     )
     output_qty = None
     for _ in range(4):
@@ -5991,7 +7469,7 @@ def plan_steady_state(conn, ref, snapshot: Snapshot) -> Plan:
             conn, ref, base, persist=False, output_qty=output_qty,
             alchemy=False,
             sourcing=False,
-            backfill=False,
+            backfill=False, special_orders=False,
         )
 
     # Finals are seeded at ZERO stock: from empty their dual-role netting
@@ -6015,7 +7493,7 @@ def plan_steady_state(conn, ref, snapshot: Snapshot) -> Plan:
         output_qty=output_qty,
         alchemy=False,
         sourcing=False,
-        backfill=False,
+        backfill=False, special_orders=False,
     )
 
     consumption = _planned_consumption(conn, ref, draft.items)
@@ -6038,8 +7516,2379 @@ def plan_steady_state(conn, ref, snapshot: Snapshot) -> Plan:
         output_qty=output_qty,
         alchemy=False,
         sourcing=False,
-        backfill=False,
+        backfill=False, special_orders=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Special orders (schema 16, user rulings 2026-12-17; PROJECT.md §7)
+# ---------------------------------------------------------------------------
+#
+# orders.py schedules; this is its seam to the planner. Before a plan
+# expands anything, _order_context reads the open lines and what each is
+# still owed. Once the standard targets are known, _order_plan builds each
+# line's chain with the planner's own job math, hands the scheduler the
+# stock it may use, and _apply_order_plan stamps what is due in THIS run
+# on the plan rows. Everything after that is the standard phases reading
+# those stamps (the order_* fields of PlanItem).
+
+
+@dataclass
+class _OrderContext:
+    """The open order lines still owed a hull, read before the plan
+    expands anything: the run being planned, the lines in priority order,
+    what each is still owed, and the hull types whose final job is due in
+    this run — the set _final_types adds to the pipelines' finals."""
+
+    run_number: int
+    lines: list
+    outstanding: dict[int, int]
+    hulls: frozenset
+    # Hull jobs ESI shows started in an EARLIER buying cycle than the run
+    # that owes them, which no executed run has counted yet
+    # (_order_hull_settlement): {hull type_id: units} for the lines whose
+    # hull is due in this run — the plan counts them as installed — and
+    # {line_id: units} for every line that has some, due or not.
+    early: dict[int, int] = field(default_factory=dict)
+    early_lines: dict[int, int] = field(default_factory=dict)
+    # The open orders' own SHIPS: {hull type_id: units} of the hull jobs
+    # executed runs started for the lines of orders still open — built
+    # or in build, and not handed over yet. They stand in the hangar and
+    # in flight beside a pipeline's own hulls (ESI cannot tell them
+    # apart) and are no stock for another line (user ruling 2026-12-20;
+    # _order_plan).
+    ships: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class OrderPlan:
+    """What the open special orders ask of one index run: the schedule
+    (every stage of every line, this run and later), the lines by id and
+    what each is still owed, the hull types due in this run, each line's
+    expansion (the rows an order alone needs are made from it), the runs
+    one job of each line's hull may hold, and — for a line whose hull is
+    due in this run — the invention economics it was planned at."""
+
+    run_number: int
+    schedule: orders.Schedule
+    lines: dict
+    outstanding: dict[int, int]
+    hulls: frozenset
+    chains: dict[int, dict]
+    bpc_limits: dict[int, int | None]
+    invention: dict[int, dict] = field(default_factory=dict)
+    # {line_id: (ME, TE)} each line's hull jobs run at — the line's own
+    # figures (order_me_te), stamped on the row its hull lands on.
+    figures: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # What the orders together need on hand that the index runs cannot
+    # make in time, and what building it ahead takes (_order_prebuild).
+    prebuild: dict = field(default_factory=dict)
+    # {type_id: units} bought for the run being planned, since it first
+    # carried an order, that are in the hangar (_order_plan), and the
+    # {type_id: (highest stock, growth, inferred purchases)} that was
+    # read from — kept on the run for its next plan
+    # (index_run.orders_stock).
+    landed: dict[int, int] = field(default_factory=dict)
+    stock_track: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    # {line_id: the most runs one hull job of the line holds}
+    hull_job_runs: dict[int, int] = field(default_factory=dict)
+    # {hull type_id: units} of the open orders' own ships standing in the
+    # run's rows — what executed runs started for their lines and every
+    # hull credited to a due line this cycle: no job may draw them
+    # (user ruling 2026-12-20; PlanItem.order_ships_qty).
+    ships: dict[int, int] = field(default_factory=dict)
+    # {order_id: [{target, own, all, stock, stock_all}]} — what each open
+    # order's schedule would force at every index it could be moved to
+    # (_order_target_options; user ruling 2026-12-20).
+    target_options: dict[int, list] = field(default_factory=dict)
+    # {type_id: units} in flight from jobs started this cycle — out of
+    # the stock the schedule was worked out against, in the rows' stock
+    # (PlanItem.order_in_flight_qty).
+    in_flight: dict[int, int] = field(default_factory=dict)
+
+    def stages_now(self) -> list:
+        return self.schedule.stages_in(self.run_number)
+
+
+def planning_run_number(conn) -> int:
+    """The index run a plan made now is for: the open run's number (the
+    newest run, while it is not executed) or, with none open, the number
+    the next run will take."""
+    row = conn.execute(
+        "SELECT run_number, status FROM index_run "
+        "ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    if row is not None and row["status"] != "complete":
+        return int(row["run_number"])
+    return store.next_run_number(conn)
+
+
+def _order_run_number(conn, replace_index_run_id, persist: bool) -> int:
+    """The run number plan_index_run's orders are scheduled against: the
+    run it re-plans in place, the run it is about to create, or — on a
+    preview (persist=False) — the run a plan made now is for."""
+    if replace_index_run_id is not None:
+        row = conn.execute(
+            "SELECT run_number FROM index_run WHERE index_run_id = ?",
+            (replace_index_run_id,),
+        ).fetchone()
+        if row is not None:
+            return int(row["run_number"])
+    if persist:
+        return store.next_run_number(conn)
+    return planning_run_number(conn)
+
+
+def order_started(conn) -> dict[int, int]:
+    """{line_id: hull units whose jobs started in EXECUTED runs} — the
+    sum of order_hull_runs."""
+    started: dict[int, int] = {}
+    for entry in order_hull_runs(conn):
+        started[entry["line_id"]] = (
+            started.get(entry["line_id"], 0) + entry["started"]
+        )
+    return started
+
+
+def order_hull_runs(conn) -> list[dict]:
+    """One entry per executed run and order line whose hull job was due
+    in it: {line_id, index_run_id, run_number, due, started}.
+
+    A line's hull job is due in one run; that run's plan recorded the
+    units it owed (index_run_item_order, role 'hull'). What actually
+    started there is read like the Profit tab's Units (user ruling
+    2026-10-24): the final jobs ESI shows started inside the run's buying
+    window, where the logged pulls cover it (store.jobs_covered); else
+    the plan's own figure — the runs it listed to start plus the units
+    already installed when it was made. Installs go to the orders FIRST
+    (user ruling 3, 2026-12-17), in the lines' priority order, each up to
+    what its run owed; a pipeline sharing the hull gets what is left
+    (costing.hull_cost nets the same units out of the pipeline's count,
+    from the row's order_qty). A line short of its
+    quantity stays owed the rest, and the next plan schedules it in the
+    open run. Derived on every read, so a reopened or discarded run takes
+    its units back with it. `due` is what the run owed the line and
+    `started` what of it started: a run that started fewer leaves the
+    rest of what it drew for the hull job in the hangar — order_own_stock
+    keeps that share the line's own, and costing.order_line_cost costs
+    only the started share of that run's hull stage.
+
+    Hull jobs started EARLY count too (review 2026-12-17) — see
+    _order_hull_settlement: they are credited in the run that owes the
+    hull, before that run's own installs."""
+    return _order_hull_settlement(conn)[0]
+
+
+def _order_hull_settlement(conn):
+    """(order_hull_runs' entries, early) — the executed runs' hull jobs
+    handed to the order lines, and the taker for the jobs started early.
+
+    EARLY hull jobs (review 2026-12-17): a hull job the user started in a
+    buying cycle BEFORE the run that owes it is in no run's own window,
+    so the per-run rule never saw it — the run that owed the hull listed
+    it again, bought its components again, and the line stayed owed for
+    good. `early(line, before_run, want)` takes up to `want` units of the
+    line's hull from the jobs ESI shows started
+
+      * after the line was created (a job older than the order cannot be
+        its hull),
+      * inside the buying window of an executed run before `before_run`
+        whose logged pulls cover it,
+      * in a run whose plan held NO standard demand for that type (no
+        pipeline's chain built or bought it there — where one did, a job
+        of the type cannot be told from the pipeline's own, and the
+        per-run rule alone applies),
+
+    and that nothing has counted yet: every take, an early one or a
+    run's own, comes off one pool per (run, type), so a job is never
+    handed out twice. order_hull_runs credits them in the run that owes
+    the hull; _order_context hands what is left to the lines the open
+    run plans for.
+
+    The pool of a (run, type) is what was installed there LESS what that
+    run's plan built of the type as an order line's STAGE (its 'build'
+    shares — the Thanatos a Gaia is built from): those jobs are that
+    line's stage, never a hull job to credit. Third check 2026-12-20:
+    with no pipeline building the type, the ten Thanatos run 5 built for
+    an order's Gaias were handed to a later Thanatos line as its early
+    hulls — it counted them as its ships, the Gaias could not start, and
+    the line read ten hulls started that never were."""
+    from . import buying  # buying imports costing; resolved at call time
+
+    rows = conn.execute(
+        "SELECT a.line_id, a.qty, i.type_id, i.index_run_id, r.run_number, "
+        "i.install_runs, i.runs_allocated, i.installed_qty, i.portion_size, "
+        "l.created_at "
+        "FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "JOIN index_run r USING (index_run_id) "
+        "JOIN special_order_line l ON l.line_id = a.line_id "
+        "WHERE a.role = ? AND r.status = 'complete' "
+        "ORDER BY r.run_number, l.target_run_number, l.order_id, l.line_id",
+        (orders.ROLE_HULL,),
+    ).fetchall()
+    executed = conn.execute(
+        "SELECT index_run_id, run_number FROM index_run "
+        "WHERE status = 'complete' ORDER BY run_number, index_run_id"
+    ).fetchall()
+    # (run, type) with standard demand on the plan row: a pipeline's
+    # chain held the type in that run.
+    standard = {
+        (row["index_run_id"], row["type_id"])
+        for row in conn.execute(
+            "SELECT i.index_run_id, i.type_id FROM index_run_item i "
+            "JOIN index_run r USING (index_run_id) "
+            "WHERE r.status = 'complete' AND COALESCE(i.merged_min_qty, 0) > 0 "
+            "AND i.type_id IN (SELECT type_id FROM special_order_line)"
+        )
+    }
+    # (run, type): the units that run's row BUILT of the type as an
+    # order line's stage — off the pool before any hull job is credited.
+    # What the row built, not what the schedule dated
+    # (store.stage_built): a stage the row's free stock covered was
+    # never built, and taken off whole it cut a due hull line's credit —
+    # the line read short of hulls whose jobs had gone in, and the next
+    # plan built them again.
+    staged = store.order_stage_built(conn)
+    windows: dict[int, object] = {}
+    by_run: dict[int, object] = {}
+
+    def window(index_run_id: int):
+        """The run's buying window where the job record covers it."""
+        if index_run_id not in windows:
+            if not by_run:
+                by_run.update(
+                    (w.index_run_id, w) for w in buying.buying_windows(conn)
+                )
+            w = by_run.get(index_run_id)
+            windows[index_run_id] = (
+                w
+                if w is not None
+                and w.hi is not None
+                and store.jobs_covered(conn, w.lo, w.hi)
+                else None
+            )
+        return windows[index_run_id]
+
+    left: dict[tuple[int, int], int] = {}
+
+    def early(line, before_run: int, want: int) -> int:
+        created = costing._when(line["created_at"])
+        if want <= 0 or created is None:
+            return 0
+        type_id = line["type_id"]
+        taken = 0
+        for run in executed:
+            if taken >= want or run["run_number"] >= before_run:
+                break
+            key = (run["index_run_id"], type_id)
+            if key in standard:
+                continue
+            w = window(run["index_run_id"])
+            if w is None:
+                continue
+            lo, hi = costing._when(w.lo), costing._when(w.hi)
+            if hi is None or hi <= created:
+                continue
+            if key not in left:
+                left[key] = max(
+                    0,
+                    store.installed_units(conn, type_id, w.lo, w.hi)
+                    - staged.get(key, 0),
+                )
+            if left[key] <= 0:
+                continue
+            since = w.lo if lo is not None and lo >= created else line["created_at"]
+            take = min(
+                want - taken,
+                left[key],
+                store.installed_units(conn, type_id, since, w.hi),
+            )
+            if take > 0:
+                left[key] -= take
+                taken += take
+        return taken
+
+    out: list[dict] = []
+    for row in rows:
+        key = (row["index_run_id"], row["type_id"])
+        due = int(row["qty"])
+        take = early(row, row["run_number"], due)
+        if key not in left:
+            w = window(row["index_run_id"])
+            if w is not None:
+                left[key] = store.installed_units(
+                    conn, row["type_id"], w.lo, w.hi
+                )
+            else:
+                runs = (
+                    row["install_runs"]
+                    if row["install_runs"] is not None
+                    else row["runs_allocated"]
+                )
+                left[key] = int(runs or 0) * int(row["portion_size"] or 1) + int(
+                    row["installed_qty"] or 0
+                )
+            left[key] = max(0, left[key] - staged.get(key, 0))
+        more = min(due - take, left[key])
+        left[key] -= more
+        out.append(
+            {
+                "line_id": row["line_id"],
+                "index_run_id": row["index_run_id"],
+                "run_number": row["run_number"],
+                "due": due,
+                "started": take + more,
+                # ... of them, the units started in an EARLIER run's
+                # window (no pipeline's chain held the hull there).
+                "early": take,
+            }
+        )
+    return out, early
+
+
+def order_own_stock(conn) -> dict[int, dict[int, int]]:
+    """{line_id: {type_id: units}} built for each line in executed runs
+    and not yet used by it: the 'build' stages those runs recorded less
+    the 'own' stages (the line drawing its own units). The plan's record,
+    not a count of the hangar — ESI cannot tell the units apart; a stage
+    the user never installed shows as a shortfall on the row it was meant
+    to feed and is made up there (the hold keeps asking for it, and what
+    an order's job is short of is bought).
+
+    One draw IS settled against the record: the hull job's own. Where an
+    executed run started fewer hulls than it owed the line
+    (order_hull_runs), only that share of what the hull job was to draw
+    from the line's stock — the 'own' rows of its direct inputs in that
+    run — counts as used; the rest is still the line's, so the hulls
+    that slipped find their components in the next run."""
+    settled = {
+        (entry["line_id"], entry["index_run_id"]): (entry["started"], entry["due"])
+        for entry in order_hull_runs(conn)
+    }
+    out: dict[int, dict[int, int]] = {}
+    for row in conn.execute(
+        "SELECT a.line_id, a.role, a.qty, a.depth, i.type_id, i.index_run_id "
+        "FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "JOIN index_run r USING (index_run_id) "
+        "WHERE r.status = 'complete' AND a.role IN (?, ?)",
+        (orders.ROLE_BUILD, orders.ROLE_OWN),
+    ):
+        units = out.setdefault(row["line_id"], {})
+        qty = int(row["qty"])
+        if row["role"] == orders.ROLE_OWN:
+            started, due = settled.get(
+                (row["line_id"], row["index_run_id"]), (1, 1)
+            )
+            if row["depth"] == 1 and due:
+                qty = qty * started // due
+            qty = -qty
+        units[row["type_id"]] = units.get(row["type_id"], 0) + qty
+    return {
+        line: {t: q for t, q in units.items() if q > 0}
+        for line, units in out.items()
+    }
+
+
+def pipeline_chain_types(conn, ref) -> set[int]:
+    """Every type an active pipeline's chain holds — its final and every
+    stage under it, built or bought: the types whose rows carry standard
+    jobs, which read ONE blueprint figure (blueprint_setting, else the
+    intermediate defaults). An order line writes none (user ruling
+    2026-12-18: its ME / TE are its own columns), so a hull in this set
+    simply shares its row — the line's jobs at the line's figures, the
+    standard ones at the blueprint's (PlanItem.order_groups)."""
+    return set(_expand_and_merge(conn, ref))
+
+
+def order_hull_pipeline(conn, type_id: int):
+    """The active pipeline that makes this hull (the oldest, where two
+    do), or None. Read ONCE, when a hull is added to an order: the new
+    line starts from that pipeline's blueprint figures — the likeliest
+    blueprint for the same hull — and from then on every figure is the
+    line's own (user ruling 2026-12-18: an order's inputs are entered on
+    the Special Orders page and never pulled from the Pipelines page).
+    Nothing in a plan or a cost asks this."""
+    for pipeline in store.active_pipelines(conn):
+        if pipeline["final_product_type_id"] == type_id:
+            return pipeline
+    return None
+
+
+def order_blueprint_mode(ref, line) -> str:
+    """How the line's hull blueprint is come by: the user's choice where
+    the line carries one, else read from the game data
+    (orders.blueprint_mode — invented, an owned original, or a bought
+    copy)."""
+    if line["blueprint_mode"]:
+        return line["blueprint_mode"]
+    return orders.blueprint_mode(
+        bool(ref.invention_sources_for_product(line["type_id"])),
+        ref.blueprint_seeded(line["type_id"]),
+    )
+
+
+def order_invention_choice(conn, ref, line):
+    """(InventionSource, Decryptor | None) an invented line is planned
+    and costed at, or None — the line is not invented, or its choice does
+    not resolve (a multi-source hull with no source picked, a decryptor
+    the game data no longer holds). The LINE's own columns, whatever a
+    pipeline of the same hull is set to (user ruling 2026-12-18)."""
+    if order_blueprint_mode(ref, line) != orders.BLUEPRINT_INVENTED:
+        return None
+    source = ref.invention_source_for_product(
+        line["type_id"], line["invention_source_blueprint_id"]
+    )
+    if source is None:
+        return None
+    decryptor = None
+    if line["decryptor_type_id"]:
+        decryptor = ref.decryptor(line["decryptor_type_id"])
+        if decryptor is None:
+            return None
+    return source, decryptor
+
+
+def order_bpc_runs(conn, ref, line) -> int | None:
+    """The runs one job of the line's hull may hold on its blueprint: an
+    invented copy's runs, a bought copy's (the line's runs_per_bpc; 1
+    where none was entered — the usual faction copy), None for an owned
+    original (uncapped; its runs_per_bpc where one was entered). The
+    line's own figure, whatever a pipeline of the same hull runs on
+    (user ruling 2026-12-18)."""
+    mode = order_blueprint_mode(ref, line)
+    if mode == orders.BLUEPRINT_INVENTED:
+        choice = order_invention_choice(conn, ref, line)
+        if choice is None:
+            return None
+        source, decryptor = choice
+        return industry.invented_bpc(
+            source.runs,
+            decryptor.me_mod if decryptor else 0,
+            decryptor.te_mod if decryptor else 0,
+            decryptor.run_mod if decryptor else 0,
+        )[2]
+    if mode == orders.BLUEPRINT_BPC:
+        return int(line["runs_per_bpc"] or 1)
+    # An original: uncapped — unless Runs / BPC was entered all the same
+    # (the Pipelines page's rule: the figure caps the runs per job
+    # whatever the blueprint cost says).
+    return int(line["runs_per_bpc"]) if line["runs_per_bpc"] else None
+
+
+def order_default_me_te(conn, ref, line) -> tuple[int, int]:
+    """The ME / TE a line STARTS from: what the hull's blueprint has on
+    record (its blueprint_setting — the figure the Pipelines page and
+    Settings write); else 0 / 0 for a bought copy (faction copies come
+    unresearched); else, for a hull one of the pipelines' chains builds
+    as a stage, the figure that chain builds it at (the intermediate
+    defaults — one blueprint, one figure); else 0 / 0 (user ruling
+    2026-12-20: a ship nothing is known about starts as one pasted on
+    the Pipelines page does. Until then it started at the intermediate
+    defaults — ME 10 where the user keeps them there: for a blueprint
+    that is really ME 0 the plan bought a tenth too little and the hull
+    jobs could not all start, while 0 / 0 for a researched one only buys
+    too much). Read once, when the hull is added — the page writes it
+    onto the line — and after that only for a line of an earlier
+    development build that carries none."""
+    blueprint = ref.blueprint_for_product(line["type_id"])
+    if blueprint is None:
+        return 0, 0
+    row = conn.execute(
+        "SELECT me_level, te_level FROM blueprint_setting WHERE blueprint_id = ?",
+        (blueprint.blueprint_id,),
+    ).fetchone()
+    if row is not None:
+        return int(row["me_level"]), int(row["te_level"])
+    if order_blueprint_mode(ref, line) == orders.BLUEPRINT_BPC:
+        return 0, 0
+    if line["type_id"] in pipeline_chain_types(conn, ref):
+        me, te = store.me_te_resolver(conn)(
+            blueprint.blueprint_id, blueprint.activity_id
+        )
+        return int(me), int(te)
+    return 0, 0
+
+
+def order_me_te(conn, ref, line) -> tuple[int, int]:
+    """The ME / TE the line's hull jobs run at — the LINE's own (user
+    ruling 2026-12-18): an invented line's come from its invention
+    choice; otherwise the figures entered on its row, each falling back
+    to order_default_me_te while the line carries none."""
+    choice = order_invention_choice(conn, ref, line)
+    if choice is not None:
+        source, decryptor = choice
+        me, te, _runs = industry.invented_bpc(
+            source.runs,
+            decryptor.me_mod if decryptor else 0,
+            decryptor.te_mod if decryptor else 0,
+            decryptor.run_mod if decryptor else 0,
+        )
+        return me, te
+    me, te = line["me"], line["te"]
+    if me is None or te is None:
+        default = order_default_me_te(conn, ref, line)
+        me = default[0] if me is None else me
+        te = default[1] if te is None else te
+    return int(me), int(te)
+
+
+def order_claims(conn) -> dict[int, dict[int, int]]:
+    """{line_id: {type_id: units}} of spare stock the newest EXECUTED run
+    held for each line for a run still to come (its 'held' shares).
+
+    A line claims stock no standard line needs for the run it will use it
+    in, and every run until then holds it: the hold raises the row's
+    target, so the row stops rebuilding those units. The spare figure
+    (the excess over target + one cycle's draw) therefore stops showing
+    them one run later — the claim has to be remembered, or the next plan
+    builds the same units again and takes their inputs as working stock
+    (review 2026-12-17). The newest executed run is the record: a claim
+    it no longer holds was used or given up. A claim is made only within
+    its line's reach (orders.in_reach; user ruling 2026-12-20), and one the
+    line's walk leaves unused in the plan that reads it — its need has
+    moved out of reach, or is gone — lapses there (_order_plan)."""
+    newest = conn.execute(
+        "SELECT index_run_id FROM index_run WHERE status = 'complete' "
+        "ORDER BY run_number DESC, index_run_id DESC LIMIT 1"
+    ).fetchone()
+    out: dict[int, dict[int, int]] = {}
+    if newest is None:
+        return out
+    for row in conn.execute(
+        "SELECT a.line_id, a.qty, i.type_id FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "WHERE i.index_run_id = ? AND a.role = ?",
+        (newest["index_run_id"], orders.ROLE_HELD),
+    ):
+        units = out.setdefault(row["line_id"], {})
+        units[row["type_id"]] = units.get(row["type_id"], 0) + int(row["qty"])
+    return out
+
+
+def order_plan_lines(conn, run_number: int | None = None) -> list:
+    """The order lines a plan of run `run_number` (default: the run a
+    plan made now is for) works for, in priority order: every line of an
+    OPEN order, and the lines of a DELIVERED order that run already
+    carries shares of while it is still open.
+
+    The second part (review 2026-12-17): marking an order delivered while
+    the run that built it is still open must not cost the run its record
+    of the order — the next ▶ Update stock would rewrite the run's shares
+    without them, and with them went the line's cost in that run, the
+    hulls it started there, and the netting of those hulls out of a
+    pipeline's count. So that run keeps planning the line exactly as
+    before; from the next run on a delivered order commits nothing. A
+    cancelled order is released at once."""
+    if run_number is None:
+        run_number = planning_run_number(conn)
+    newest = conn.execute(
+        "SELECT index_run_id, run_number, status FROM index_run "
+        "ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    carried: set[int] = set()
+    if (
+        newest is not None
+        and newest["status"] != "complete"
+        and newest["run_number"] == run_number
+    ):
+        carried = {
+            row["line_id"]
+            for row in conn.execute(
+                "SELECT DISTINCT a.line_id FROM index_run_item_order a "
+                "JOIN index_run_item i USING (index_run_item_id) "
+                "WHERE i.index_run_id = ?",
+                (newest["index_run_id"],),
+            )
+        }
+    return [
+        line
+        for line in store.special_order_lines(conn)
+        if line["order_status"] == "open"
+        or (line["order_status"] == "delivered" and line["line_id"] in carried)
+    ]
+
+
+def _order_context(conn, ref, run_number: int) -> "_OrderContext | None":
+    lines = [
+        line
+        for line in order_plan_lines(conn, run_number)
+        if ref.blueprint_for_product(line["type_id"]) is not None
+    ]
+    if not lines:
+        return None
+    entries, early = _order_hull_settlement(conn)
+    started: dict[int, int] = {}
+    for entry in entries:
+        started[entry["line_id"]] = (
+            started.get(entry["line_id"], 0) + entry["started"]
+        )
+    outstanding = {
+        line["line_id"]: max(0, line["quantity"] - started.get(line["line_id"], 0))
+        for line in lines
+    }
+    # What the executed runs started for a line of an order still OPEN
+    # is that order's ship until it is handed over (a delivered order's
+    # are gone): never an input of another line (user ruling 2026-12-20).
+    ships: dict[int, int] = {}
+    for line in lines:
+        units = started.get(line["line_id"], 0)
+        if units > 0 and line["order_status"] == "open":
+            ships[line["type_id"]] = ships.get(line["type_id"], 0) + units
+    lines = [line for line in lines if outstanding[line["line_id"]] > 0]
+    if not lines:
+        return None
+    # Hull jobs started early (_order_hull_settlement): the lines whose
+    # hull is due in this run take first, in priority order — theirs
+    # count as installed in the plan; a line not yet due only says so.
+    due = [line for line in lines if line["target_run_number"] <= run_number]
+    ahead = [line for line in lines if line["target_run_number"] > run_number]
+    early_types: dict[int, int] = {}
+    early_lines: dict[int, int] = {}
+    for line in due + ahead:
+        units = early(line, run_number, outstanding[line["line_id"]])
+        if units <= 0:
+            continue
+        early_lines[line["line_id"]] = units
+        if line["target_run_number"] <= run_number:
+            early_types[line["type_id"]] = (
+                early_types.get(line["type_id"], 0) + units
+            )
+        elif line["order_status"] == "open":
+            # A line not yet due: the run cannot settle its early hulls
+            # (the line says so), but they are that order's ships all the
+            # same — off the pools and off what the jobs may draw, like
+            # the ones an executed run started (check of 2026-12-20:
+            # left in, a tight line of another order could take them as
+            # "finished hulls a pipeline built to sell"). A due line's
+            # are credited as installed (ctx.early) and reserved there.
+            ships[line["type_id"]] = ships.get(line["type_id"], 0) + units
+    return _OrderContext(
+        run_number=run_number,
+        lines=lines,
+        outstanding=outstanding,
+        # Due in this run: the target is this run, or has passed.
+        hulls=frozenset(line["type_id"] for line in due),
+        early=early_types,
+        early_lines=early_lines,
+        ships=ships,
+    )
+
+
+def _idle_order_ships(conn, ref, run_number: int) -> dict[int, int]:
+    """{hull type: units} — the ships of the orders still OPEN when no
+    line is owed a hull any more, so that there is no _OrderContext:
+    what the executed runs started for their lines, built or in build,
+    until the order is marked delivered (user ruling 2026-12-20: an
+    order's ships are never an input).
+
+    Second check 2026-12-20: the context — and the ships with it — ended
+    with the last hull job. From then on a pipeline whose chain consumes
+    that hull planned to draw the order's finished hulls and sized its
+    row with them, and the day they were handed over the row was short
+    by as many. Whether an order's hulls are set aside cannot depend on
+    another order still being in work. Empty with no open order, and on
+    every plan where the hulls are handed over and the order marked
+    delivered."""
+    lines = [
+        line
+        for line in order_plan_lines(conn, run_number)
+        if line["order_status"] == "open"
+        and ref.blueprint_for_product(line["type_id"]) is not None
+    ]
+    ships: dict[int, int] = {}
+    if not lines:
+        return ships
+    entries, _early = _order_hull_settlement(conn)
+    started: dict[int, int] = {}
+    for entry in entries:
+        started[entry["line_id"]] = (
+            started.get(entry["line_id"], 0) + entry["started"]
+        )
+    for line in lines:
+        units = started.get(line["line_id"], 0)
+        if units > 0:
+            ships[line["type_id"]] = ships.get(line["type_id"], 0) + units
+    return ships
+
+
+def _order_blacklist(conn, ref, hulls=frozenset()):
+    """The production blacklist as an order's expansion reads it: the
+    pipelines' finals and the order hulls due now stay buildable, as in
+    Phase 2 (bom.expand itself never blacklists the product)."""
+    blacklist = _blacklist_checker(conn, ref)
+    if blacklist is None:
+        return None
+    exempt = {
+        p["final_product_type_id"] for p in store.active_pipelines(conn)
+    } | set(hulls)
+    return lambda t: t not in exempt and blacklist(t)
+
+
+def order_type_ids(conn, ref) -> set[int]:
+    """Every type the planned special orders' chains hold, hulls
+    included — what the price refresh and a plan must price for them
+    (order_plan_lines: the open orders, and a delivered one the open run
+    still carries). Empty with none, so the standard price sets are
+    unchanged."""
+    lines = order_plan_lines(conn)
+    if not lines:
+        return set()
+    class_settings = store.get_class_settings(conn)
+    me_te = store.me_te_resolver(conn)
+    blacklist = _order_blacklist(conn, ref)
+    ids: set[int] = set()
+    for hull_id in {line["type_id"] for line in lines}:
+        if ref.blueprint_for_product(hull_id) is None:
+            continue
+        ids |= set(
+            bom.expand(
+                ref, hull_id, 1, build_settings=class_settings, me_te=me_te,
+                blacklist=blacklist,
+            )
+        )
+    return ids
+
+
+def _order_invention_vintage(conn, ref, snapshot: Snapshot, line) -> dict | None:
+    """The invention economics of an invented line at this plan's prices
+    — the index_run_invention figures, kept on the line when its hull's
+    run is planned so its realized cost never follows today's prices."""
+    choice = order_invention_choice(conn, ref, line)
+    if choice is None:
+        return None
+    source, decryptor = choice
+    settings = store.get_settings(conn)
+    cost = costing.invention_cost(
+        ref, settings, store.get_class_settings(conn), source, decryptor,
+        price_of=lambda t: _landed_price(ref, settings, snapshot, t),
+        adjusted_of=snapshot.adjusted,
+    )
+    return {
+        "t1_blueprint_id": source.t1_blueprint_id,
+        "decryptor_type_id": decryptor.type_id if decryptor else None,
+        "probability": cost.probability,
+        "invented_me": cost.me,
+        "invented_te": cost.te,
+        "runs_per_copy": cost.runs_per_copy,
+        "datacores": [[t, q, price] for t, q, price in cost.datacores],
+        "decryptor_unit_price": cost.decryptor_price,
+        "invention_fee_per_attempt": cost.invention_fee,
+        "copy_fee_per_attempt": cost.copy_fee,
+        "cost_per_run": cost.cost_per_run,
+    }
+
+
+def _standard_draw(
+    conn, ref, merged: dict[int, PlanItem], window, stock_of=None, ships=None
+) -> dict[int, int]:
+    """What the STANDARD jobs of the run being planned are set to draw of
+    each type — worked out before any slot is allocated, for telling
+    spare stock from stock the pipelines are about to use.
+
+    `merged` is the standard plan after Phase 4. One pass down the
+    chain (a consumer always sits shallower than what it draws): each
+    row builds its deficit — a final its wave, a stage whatever brings
+    it back to target after the draw found for it here, where that is
+    more than Phase 4's one cycle — at the row's own rounding, and draws
+    its inputs for those runs. It assumes every deficit is built (no
+    slot contention, nothing bought instead), so it errs toward MORE
+    draw, never less: stock is only called spare when it is.
+
+    `stock_of(type_id, units)` turns a row's on hand + in flight into
+    the stock the orders' schedule is worked out against (_order_plan:
+    the hangar as the cycle found it — before this cycle's purchases
+    and before any of its jobs), so the estimate — and what is spare —
+    moves neither as purchases land nor as the sitting's jobs go in.
+    With it every deficit is measured against that stock (third check
+    2026-12-19: Phase 4's own deficit, which reads the hangar as it
+    stands, was kept as a floor — after the sitting it read the inputs
+    the jobs had drawn as missing and their output as stock, and what
+    was spare moved with it).
+
+    `ships`: {hull type: the open orders' own ships standing in that
+    stock} (_order_plan). They are no chain stock (_chain_stock): a
+    stage or a dual-role final a pipeline's chain draws is sized without
+    them here too (second check 2026-12-20: counted in, the row's
+    estimate was low by the ships and its inputs read spare by that
+    much — while the plan itself now re-makes what they stand in
+    for)."""
+    draw_of = _draw_calculator(conn, ref)
+    finals = {p["final_product_type_id"] for p in store.active_pipelines(conn)}
+    draw: dict[int, int] = {}
+    for item in sorted(merged.values(), key=lambda i: (i.depth, i.type_id)):
+        if not item.buildable or not _type_known(ref, item.type_id):
+            continue
+        deficit = item.deficit_qty
+        stock = item.on_hand_qty + item.in_progress_qty
+        if stock_of is not None:
+            stock = stock_of(item.type_id, stock)
+        if ships:
+            stock = max(0, stock - ships.get(item.type_id, 0))
+        if item.type_id not in finals:
+            if stock_of is None:
+                deficit = max(
+                    deficit,
+                    item.target_stock_qty + draw.get(item.type_id, 0) - stock,
+                )
+            else:
+                deficit = (
+                    item.target_stock_qty
+                    + max(item.cycle_need_qty, draw.get(item.type_id, 0))
+                    - stock
+                )
+        elif stock_of is not None:
+            # Phase 4's rule for a final (the wave, plus the component
+            # share the free stock does not cover) over that stock.
+            _credit, wave_left, _free = _final_wave(ref, item)
+            deficit = wave_left + max(
+                0, item.cycle_need_qty - item.requested_qty - stock
+            )
+        if deficit <= 0:
+            continue
+        runs = math.ceil(deficit / max(1, item.portion_size))
+        _time_per_run, max_runs = window(item)
+        jobs = math.ceil(runs / max_runs)
+        if _saturating_reaction(ref, item):
+            runs = jobs * max_runs
+        for material_id, qty in draw_of(item, runs, jobs).items():
+            draw[material_id] = draw.get(material_id, 0) + qty
+    return draw
+
+
+def _order_started(ctx: "_OrderContext", installed) -> dict[int, int]:
+    """{line_id: hull units} of each DUE line already in build this
+    cycle. Installs count to the orders first, the earliest line's
+    first (user ruling 3, 2026-12-17 — _order_wave)."""
+    left = {t: units for t, units in (installed or {}).items() if units > 0}
+    started: dict[int, int] = {}
+    for row in ctx.lines:
+        if row["target_run_number"] > ctx.run_number:
+            continue
+        credit = min(ctx.outstanding[row["line_id"]], left.get(row["type_id"], 0))
+        if credit > 0:
+            left[row["type_id"]] -= credit
+            started[row["line_id"]] = credit
+    return started
+
+
+def _open_run(conn, run_number: int) -> tuple[int | None, str | None, dict]:
+    """(index_run_id, orders_since, orders_stock) of the run a plan of
+    `run_number` re-plans in place — the newest run, while it is not
+    executed and carries that number — or (None, None, {}): a new run,
+    with nothing recorded against it yet. orders_since: the moment the
+    run first carried an order's share (None until a plan has);
+    orders_stock: {type_id: (highest stock, growth, inferred purchases)}
+    as its last plan left it."""
+    row = conn.execute(
+        "SELECT index_run_id, run_number, status, orders_since, orders_stock "
+        "FROM index_run ORDER BY index_run_id DESC LIMIT 1"
+    ).fetchone()
+    if row is None or row["status"] == "complete" or int(row["run_number"]) != run_number:
+        return None, None, {}
+    stock: dict[int, tuple[int, int, int]] = {}
+    if row["orders_since"] and row["orders_stock"]:
+        try:
+            stock = {
+                # (the highest the stock stood, how far it has grown,
+                # the purchases inferred from hull jobs in build — 0
+                # where the last plan kept none)
+                int(t): (int(v[0]), int(v[1]), int(v[2]) if len(v) > 2 else 0)
+                for t, v in json.loads(row["orders_stock"]).items()
+            }
+        except (ValueError, TypeError, IndexError):
+            stock = {}
+    return int(row["index_run_id"]), row["orders_since"], stock
+
+
+def _order_run_record(conn, index_run_id: int | None) -> dict[int, dict[int, dict[str, int]]]:
+    """{line_id: {type_id: {role: units}}} — how the run's own record has
+    each line come by what it takes in that run: its own stock, spare
+    stock (the claims it holds for later runs: 'held'), working stock,
+    and what was bought for it. Empty before the run's first plan is
+    persisted."""
+    record: dict[int, dict[int, dict[str, int]]] = {}
+    if index_run_id is None:
+        return record
+    kept = orders.DRAW_ROLES | {orders.ROLE_HELD}
+    for row in store.order_run_rows(conn, index_run_id=index_run_id):
+        if row["role"] in kept:
+            roles = record.setdefault(row["line_id"], {}).setdefault(row["type_id"], {})
+            roles[row["role"]] = roles.get(row["role"], 0) + int(row["qty"])
+    return record
+
+
+def _order_plan(
+    conn, ref, merged: dict[int, PlanItem], snapshot: Snapshot, ctx: _OrderContext,
+    installed: dict[int, int] | None = None,
+    cycle_jobs: dict[int, list[int]] | None = None,
+    holds: dict | None = None,
+) -> OrderPlan:
+    """Schedule the open lines against ctx.run_number. `merged` is the
+    STANDARD plan after Phase 4, worked out with nothing of this cycle
+    installed (its rows' stock and targets say what the pipelines need);
+    nothing in it is changed here. `installed` is this cycle's installs
+    per type (_installed_this_cycle, the due orders' early jobs
+    included); `cycle_jobs` the jobs of the ORDERS' cycle one by one
+    (_jobs_this_cycle after _order_cycle_cut); `holds` the live for-sale
+    holds' bites `merged` was netted with (holds.bites — the same ones,
+    so the two cannot disagree).
+
+    The stock the lines are scheduled against is the hangar AS THE CYCLE
+    FOUND IT (second and third check of the review's fixes, 2026-12-19)
+    — what is on hand and in flight,
+
+    * plus what THIS CYCLE'S JOBS DREW — every job still IN FLIGHT that
+      started since the orders' cycle began (`cycle_jobs`:
+      _jobs_this_cycle(…, in_flight=True) after _order_cycle_cut), the
+      pipelines' as much as the orders', each at its own once-per-job
+      rounding (the hull jobs of due lines as orders.Line.started packs
+      them, at the line's ME): those units were in the hangar when the
+      sitting began. A job already DELIVERED is history: its output is
+      in the hangar and what it drew is gone;
+    * less what those jobs MAKE: it is delivered at the next sitting,
+      so it is no stock of the run being planned (a stage the schedule
+      builds in this run for a later one IS that output) — the units an
+      alchemy formula started this cycle is credited as included;
+    * EXCEPT what a job is bringing of an item the date forces and that
+      is still to be had (the build-ahead list's units: before the
+      sitting, an outside job building the item ahead). Those units
+      count against the list (`in_flight`, _order_prebuild), so what
+      they DREW is gone like a delivered job's — not added back. Second
+      check 2026-12-20: added back, an outside job's inputs read as
+      still in the hangar while its output already counted; where they
+      are list items themselves (Genetic Safeguard Filter is built from
+      three of them) they dropped off the list, their rows set out to
+      build the orders' share in-cycle, and the Buy list stood 30B
+      higher until the job was delivered. Which units those are is the
+      schedule's own answer, so it is worked out again without their
+      draw until the answer stands still (it can only grow, and no
+      type counts for more than is in flight of it; one pass on every
+      plan with nothing built ahead in flight);
+    * less the purchases that have LANDED: what the run's purchase
+      record holds of the type, bought since the run first carried an
+      order (store.run_purchased_units, index_run.orders_since — what
+      was bought before that was stock when the orders' record was
+      first made), as far as the stock itself has grown since, plan
+      over plan (index_run.orders_stock: the highest it has stood, so
+      units that leave and come back are not a purchase arriving). A
+      purchase in the hangar is not the pipelines' stock, and not
+      spare; one still on its way is not in the hangar at all, and
+      changes nothing yet.
+
+    So the schedule — each line's record, and its cost — is the same
+    before the purchases land, after them, and after the sitting: the
+    lines are scheduled WHOLE each time, against the same hangar, and
+    the rows work out from the real one what is still to buy and to
+    install. Derived from the hangar as it stands instead, a line's
+    record of what it BOUGHT turned into "taken from stock" the moment
+    the purchase landed (116B of 981B on the user's three orders after
+    buying the Buy list); and after the sitting the stages installed for
+    a later run were scheduled, and their inputs bought, a second time —
+    their output read as stock an earlier line could take, the inputs
+    they drew as missing (third check: the Buy list of the user's three
+    orders went from 4.3B to 54.7B, 509 shares moved and the build-ahead
+    list came back for the index just installed). Stock that arrives any
+    other way — built ahead, moved in — is in no purchase record and
+    counts as stock, as before."""
+    settings = store.get_settings(conn)
+    class_settings = store.get_class_settings(conn)
+    me_te = store.me_te_resolver(conn)
+    blacklist = _order_blacklist(conn, ref, ctx.hulls)
+    pipeline_finals = {
+        p["final_product_type_id"] for p in store.active_pipelines(conn)
+    }
+    window = _job_windower(conn, ref)
+    draw_of = _draw_calculator(conn, ref)
+    window_seconds = settings.max_run_duration_hours * 3600.0
+    chain, buy_cost = _chain_coster(conn, ref, snapshot)
+
+    chains: dict[int, dict] = {}
+    limits: dict[int, int | None] = {}
+    figures: dict[int, tuple[int, int]] = {}
+    hull_job_runs: dict[int, int] = {}
+    invention: dict[int, dict] = {}
+    lines: list[orders.Line] = []
+    started = _order_started(ctx, installed)
+    in_build: dict[int, int] = {}
+    in_build_of: dict[int, dict[int, int]] = {}
+    # Every line's own blueprint figures first.
+    for row in ctx.lines:
+        limits[row["line_id"]] = order_bpc_runs(conn, ref, row)
+        figures[row["line_id"]] = order_me_te(conn, ref, row)
+    for row in ctx.lines:
+        line_id, hull_id = row["line_id"], row["type_id"]
+        # The hull's ME / TE are the LINE's own (user ruling 2026-12-18)
+        # — for this line's expansion and its hull job only: the same
+        # blueprint under another line, or in a standard chain, keeps the
+        # figure it is built at there.
+        own = figures[line_id]
+        hull_blueprint = ref.blueprint_for_product(hull_id).blueprint_id
+
+        def line_me_te(blueprint_id, activity_id, _hull=hull_blueprint, _own=own):
+            if blueprint_id == _hull:
+                return _own
+            return me_te(blueprint_id, activity_id)
+
+        items = bom.expand(
+            ref, hull_id, ctx.outstanding[line_id],
+            build_settings=class_settings, me_te=line_me_te, blacklist=blacklist,
+        )
+        chains[line_id] = items
+        hull_probe = None
+        nodes: dict[int, orders.Node] = {}
+        for type_id, bom_item in items.items():
+            if not bom_item.buildable:
+                nodes[type_id] = orders.Node(type_id, bom_item.name, bom_item.depth)
+                continue
+            # The planner's own job math: a throwaway plan row gives the
+            # window (runs per job at this item's time), the draw (the
+            # game's once-per-job rounding at its ME and facility) and
+            # the rounding class.
+            probe = PlanItem(
+                type_id=type_id, name=bom_item.name,
+                item_class=bom_item.item_class, depth=bom_item.depth,
+                blueprint_id=bom_item.blueprint_id,
+                activity_id=bom_item.activity_id,
+                portion_size=bom_item.portion_size,
+            )
+            is_hull = type_id == hull_id
+            if is_hull:
+                probe.bpc_runs_limit = limits[line_id]
+                # Every run of this probe is the line's: its draw at the
+                # line's ME, its job time at the line's TE.
+                probe.order_groups = ((_ALL_RUNS, 0, own[0]),)
+                probe.te_override = own[1]
+                hull_probe = probe
+            elif (
+                type_id in merged
+                and merged[type_id].bpc_runs_limit is not None
+            ):
+                # A stage the PIPELINES also make is installed on their
+                # row, in jobs of that row's Runs / BPC — a hull that is
+                # the input of another hull (the Archons under an order's
+                # Salvations), on its pipeline's copies. Sized at the time
+                # window alone the schedule packed 18 of them into 3 jobs
+                # where the row installs 18: with the game's once-per-job
+                # rounding those jobs draw a few components more than the
+                # schedule had built for them, and an order's own hull
+                # started a run late for want of them (second check
+                # 2026-12-20: one Nidhoggur of 60 and one Zirnitra of 100
+                # on the user's orders).
+                probe.bpc_runs_limit = merged[type_id].bpc_runs_limit
+            # (Where NO pipeline builds the type and it is the hull of a
+            # line due in the stage's run, the row is the orders' alone
+            # and takes that line's Runs / BPC — while this probe packs
+            # the stage by the window: PROJECT.md §11 limit (44). A rule
+            # that gave the stage that line's copies was built and backed
+            # out the same day, 2026-12-20: the check of it found it
+            # rounding a one-unit stage up to a whole copy, flipping
+            # between two plans, and overriding a due line's own figure.)
+            time_per_run, max_runs = window(probe)
+            if is_hull:
+                hull_job_runs[line_id] = max_runs
+            nodes[type_id] = orders.Node(
+                type_id, bom_item.name, bom_item.depth, True,
+                bom_item.activity_id, bom_item.portion_size,
+                # One index run of lead; more only where a single run of
+                # the job outlasts the window.
+                lead=max(1, _ceil(time_per_run / window_seconds)),
+                max_runs_per_job=max_runs,
+                # A reaction the PIPELINES also run fills its slots'
+                # windows in the plan; the line asks for its own runs
+                # and that rounding is the row's (orders.job_sizing). A
+                # reaction only the order needs runs no full window.
+                saturating=(
+                    not is_hull
+                    and type_id in merged
+                    and _saturating_reaction(ref, probe)
+                ),
+                exact=is_hull or _exact_total(ref, pipeline_finals, probe),
+                draw=lambda runs, jobs, probe=probe: draw_of(probe, runs, jobs),
+            )
+        # Hulls of a DUE line already started this cycle — installs count
+        # to the orders first, the earliest line's first (_order_wave):
+        # what those jobs drew from the level below is inside them, out
+        # of the hangar (in_build).
+        credit = started.get(line_id, 0) if hull_probe is not None else 0
+        if credit:
+            runs, jobs = orders.job_sizing(nodes[hull_id], credit)
+            if runs > 0:
+                inside = in_build_of[line_id] = {
+                    material_id: qty
+                    for material_id, qty in draw_of(hull_probe, runs, jobs).items()
+                    if material_id != hull_id
+                }
+                for material_id, qty in inside.items():
+                    in_build[material_id] = in_build.get(material_id, 0) + qty
+        lines.append(
+            orders.Line(
+                line_id, hull_id, ctx.outstanding[line_id],
+                int(row["target_run_number"]), nodes, started=credit,
+            )
+        )
+        if row["target_run_number"] <= ctx.run_number:
+            vintage = _order_invention_vintage(conn, ref, snapshot, row)
+            if vintage is not None:
+                invention[line_id] = vintage
+
+    # The stock the lines may use. Per buildable type: what no order
+    # owns (on hand + in flight, less the units executed runs built for
+    # the lines), and of that the part no standard line needs — all of
+    # it for a type outside every standard chain, the excess over target
+    # plus one cycle's draw inside one, nothing of a pipeline's own
+    # finished hulls (they are bound for sale).
+    # Only the lines being planned own anything (review 2026-12-17): a
+    # cancelled order's built stock, and what a finished line built and
+    # never used, are released — counted for ever, they kept the next
+    # order from stock that was sitting in the hangar. A claim (spare
+    # stock an executed run held for a line — order_claims) is that
+    # line's alone too: out of `free` and `spare`, handed to it first.
+    planned = {row["line_id"] for row in ctx.lines}
+    own = {
+        line_id: units
+        for line_id, units in order_own_stock(conn).items()
+        if line_id in planned
+    }
+    claims = {
+        line_id: units
+        for line_id, units in order_claims(conn).items()
+        if line_id in planned
+    }
+    # The buildable types outside every standard chain: no pipeline row
+    # re-makes one, so a line may claim it at any distance. Every other
+    # type is claimed — and a claim taken — only within its line's reach
+    # (orders.in_reach; user ruling 2026-12-20, review question H).
+    off_chain = {
+        type_id
+        for items in chains.values()
+        for type_id, bom_item in items.items()
+        if bom_item.buildable and type_id not in merged
+    }
+
+    def set_aside(standing) -> dict[int, int]:
+        """Units of each type some line owns: built for it by an
+        executed run, or claimed for it (`standing`)."""
+        owned: dict[int, int] = {}
+        for record in (own, standing):
+            for units in record.values():
+                for type_id, qty in units.items():
+                    owned[type_id] = owned.get(type_id, 0) + qty
+        return owned
+
+    # This cycle's jobs, one by one (see the docstring): what each made
+    # and what it drew. The hulls credited to due lines are in in_build
+    # already — the due orders' early jobs first, which no job of this
+    # cycle stands for.
+    cycle_out: dict[int, int] = {
+        type_id: sum(job_units) for type_id, job_units in (cycle_jobs or {}).items()
+    }
+    credited: dict[int, int] = {}
+    for row in ctx.lines:
+        credit = started.get(row["line_id"], 0)
+        if credit:
+            credited[row["type_id"]] = credited.get(row["type_id"], 0) + credit
+    formulas = {
+        route.unrefined_id: route.formula
+        for route in ref.alchemy_routes().values()
+    }
+    # The jobs that drew something the schedule may ask about, each with
+    # the row its draw is worked out on: [(type, probe, units of each
+    # job the hull credit leaves)].
+    drawing: list[tuple[int, PlanItem, list[int]]] = []
+    for type_id, job_units in (cycle_jobs or {}).items():
+        source = merged.get(type_id)
+        if source is None or not source.buildable:
+            source = next(
+                (
+                    items[type_id]
+                    for items in chains.values()
+                    if type_id in items and items[type_id].buildable
+                ),
+                None,
+            )
+        if not _type_known(ref, type_id):
+            continue
+        if source is not None:
+            probe = PlanItem(
+                type_id=type_id, name=source.name, item_class=source.item_class,
+                depth=source.depth, blueprint_id=source.blueprint_id,
+                activity_id=source.activity_id, portion_size=source.portion_size,
+            )
+        elif type_id in formulas:
+            # An alchemy formula the plan itself proposed: its row is
+            # added after Phase 4 (_alchemy_pass), so neither the
+            # pre-pass nor a chain holds it — and what its jobs drew
+            # (fuel blocks, moon materials) was in the hangar when the
+            # sitting began like every other job's (fifth check
+            # 2026-12-20: left out, the orders read the fuel blocks low
+            # by the formulas' draw after every sitting).
+            formula = formulas[type_id]
+            probe = PlanItem(
+                type_id=type_id, name=ref.type_info(type_id).name,
+                item_class="reactions", depth=0,
+                blueprint_id=formula.blueprint_id,
+                activity_id=config.ACTIVITY_REACTION,
+                portion_size=formula.portion_size,
+            )
+        else:
+            continue
+        portion = max(1, probe.portion_size)
+        # The credited hulls come out of the WAVE's count (`installed`:
+        # the buying cycle's cut, delivered jobs included) — a wider set
+        # than the jobs listed here (in flight, since the orders' cut).
+        # The credit is taken first from the jobs this list leaves out,
+        # so only what is left of it skips a job that is in it (fourth
+        # check 2026-12-19: skipped by the whole credit, the pipelines'
+        # in-flight jobs of a hull whose order jobs were delivered, or
+        # started before the run was first planned, lost their draw).
+        early = ctx.early.get(type_id, 0)
+        outside = max(
+            0, (installed or {}).get(type_id, 0) - early - sum(job_units)
+        )
+        skip = max(0, credited.get(type_id, 0) - early - outside)
+        left = []
+        for units in job_units:
+            if skip >= units:
+                skip -= units
+                continue
+            left.append(units - skip)
+            skip = 0
+        if left:
+            drawing.append((type_id, probe, left))
+
+    def drew(ahead: dict[int, int]) -> dict[int, int]:
+        """What this cycle's jobs in flight drew, per material — less
+        the draw of the units `ahead` ({type: units}: what a job is
+        bringing for the build-ahead list, see the docstring), taken
+        from the type's jobs in the order ESI lists them. A job only
+        partly ahead keeps the rest of ITS draw: the whole job's, less
+        what a job of the ahead runs alone would have drawn."""
+        cycle_in: dict[int, int] = {}
+        for type_id, probe, jobs in drawing:
+            portion = max(1, probe.portion_size)
+            gone = ahead.get(type_id, 0)
+            for units in jobs:
+                runs = units // portion
+                draw = draw_of(probe, runs, 1)
+                if gone > 0:
+                    taken = min(units, gone)
+                    gone -= taken
+                    ahead_runs = min(runs, _ceil(taken / portion))
+                    if ahead_runs >= runs:
+                        continue
+                    part = draw_of(probe, ahead_runs, 1)
+                    draw = {
+                        material_id: qty - part.get(material_id, 0)
+                        for material_id, qty in draw.items()
+                    }
+                for material_id, qty in draw.items():
+                    if material_id != type_id and qty > 0:
+                        cycle_in[material_id] = cycle_in.get(material_id, 0) + qty
+        return cycle_in
+    # Another order's ships are never an input (user ruling 2026-12-20).
+    # A hull can be an input of another hull (a Salvation is built from
+    # an Archon), and where the date forces that level the line takes
+    # working stock: a PIPELINE's finished hulls may serve — the line
+    # says so (WARN_HULLS, below) — but the hulls started for the open
+    # orders' own lines are those orders' ships, in the hangar or in
+    # build until they are handed over. Counted as stock, a Salvation
+    # line due now took the Archons of the order beside it (review
+    # 2026-12-18). Off the pools: the executed runs' (ctx.ships), and
+    # of the hulls credited to the due lines this cycle the part that
+    # stands in the stock read here — the early ones and the wave's
+    # jobs the list above leaves out (delivered, or started before the
+    # run was first planned); the rest is in `cycle_out` already.
+    ships = dict(ctx.ships)
+    hulls_in_flight: dict[int, int] = {}
+    for type_id, credit in credited.items():
+        early = ctx.early.get(type_id, 0)
+        listed = sum((cycle_jobs or {}).get(type_id, ()))
+        outside = max(0, (installed or {}).get(type_id, 0) - early - listed)
+        standing = min(credit, early + outside)
+        if standing > 0:
+            ships[type_id] = ships.get(type_id, 0) + standing
+        # (the rest of the credit is in `cycle_out`: the due lines' hull
+        # jobs in flight — the orders' ships as well, and never what an
+        # outside job is building ahead for the list: `in_flight`, below)
+        hulls_in_flight[type_id] = credit - standing
+    # ... and what an alchemy formula started this cycle is credited as
+    # (_apply_unrefined_credits counts the unrefined units in flight as
+    # their reprocess outputs): that part of a row's credit is this
+    # cycle's output too.
+    yield_ = settings.alchemy_reprocess_yield
+    if settings.alchemy_enabled and yield_ > 0:
+        # (what is left of each row's credit and of the open run's hidden
+        # units, where several formulas credit one row)
+        credit_left: dict[int, int] = {}
+        hidden_left: dict[int, int] = {}
+        for route in ref.alchemy_routes().values():
+            made = cycle_out.get(route.unrefined_id, 0)
+            if made <= 0:
+                continue
+            pool = snapshot.on_hand.get(
+                route.unrefined_id, 0
+            ) + snapshot.in_progress.get(route.unrefined_id, 0)
+            for out_id, base_qty in (
+                (route.composite_id, route.composite_qty), *route.recovered
+            ):
+                row = merged.get(out_id)
+                if row is None:
+                    continue
+                if out_id not in credit_left:
+                    # The credit the row was given before any hold bit
+                    # (_apply_unrefined_credits; 0 where the plan runs
+                    # with alchemy off and credits nothing) ...
+                    held = row.held_from_credit_qty or 0
+                    credit_left[out_id] = row.alchemy_credit_qty + held
+                    # ... and, of what a live hold took off it, the part
+                    # that is THIS cycle's for-sale formulas still in
+                    # flight: the open run's hold, less what is delivered
+                    # of it (holds.Bite.open_in_flight). A pile — an
+                    # older hold's, or the open run's own once delivered
+                    # — is no formula of this cycle (_cycle_credit).
+                    bite = (holds or {}).get(out_id)
+                    hidden_left[out_id] = min(
+                        held, bite.open_in_flight if bite else 0
+                    )
+                if credit_left[out_id] <= 0:
+                    continue
+                credit = _cycle_credit(
+                    pool, made, base_qty, yield_,
+                    credit_left[out_id], hidden_left[out_id],
+                )
+                gross = min(
+                    credit_left[out_id], _cycle_gross(pool, made, base_qty, yield_)
+                )
+                credit_left[out_id] -= gross
+                hidden_left[out_id] = max(0, hidden_left[out_id] - gross)
+                if credit > 0:
+                    cycle_out[out_id] = cycle_out.get(out_id, 0) + credit
+    open_id, since, tracked = _open_run(conn, ctx.run_number)
+    purchased = store.run_purchased_units(conn, open_id, since)
+    recorded = dict(purchased)  # the purchase record alone (off_book, below)
+    # A unit inside a hull job in build was in the hangar when the job
+    # started. Where the run's record has the line BUY it — beyond what
+    # the record took for it from stock — it was bought, whether or not
+    # ESI's wallet shows the purchase (an owner whose buys are not
+    # counted, a trade outside the market): the record stands, and the
+    # line's cost with it.
+    record = _order_run_record(conn, open_id)
+    inferred: dict[int, int] = {}
+    for line_id, inside in in_build_of.items():
+        for type_id, units in inside.items():
+            roles = record.get(line_id, {}).get(type_id, {})
+            taken = sum(
+                roles.get(role, 0)
+                for role in (orders.ROLE_OWN, orders.ROLE_SPARE, orders.ROLE_STOCK)
+            )
+            inferred[type_id] = inferred.get(type_id, 0) + max(
+                0, min(roles.get(orders.ROLE_BUY, 0), units - taken)
+            )
+    # ... and stays so: what an earlier plan of the run inferred for a
+    # type is kept (index_run.orders_stock) while hull jobs that drew it
+    # are in build. Read afresh from the record each time, the figure
+    # fed the next record and shrank with it — with purchases ESI does
+    # not show, a line's record and cost crept over four to six presses
+    # with nothing changing (third check 2026-12-19).
+    for type_id in inferred:
+        kept = tracked.get(type_id)
+        if kept is not None and kept[2] > inferred[type_id]:
+            inferred[type_id] = kept[2]
+    for type_id, units in inferred.items():
+        if units > purchased.get(type_id, 0):
+            purchased[type_id] = units
+    # What "the market beats building it" is worth in UNITS (review
+    # 2026-12-18): per buildable type with a book on record, the units
+    # its sell ladders hold at or below the chain cost — the fill-aware
+    # rule the standard plan splits a row by (_market_split, v1.26). A
+    # type with no book is judged on its quote alone, as before.
+    ladders = _LadderLookup(snapshot, settings, ref)
+    cheap: dict[int, int] = {}
+    for items in chains.values():
+        for type_id, bom_item in items.items():
+            if (
+                not bom_item.buildable
+                or type_id in cheap
+                or not ladders.has_ladder(type_id)
+            ):
+                continue
+            built = chain(type_id)[0]
+            cheap[type_id] = sum(
+                take
+                for landed, _price, take, _venue in ladders.rungs_taken(
+                    type_id, _SYNTHETIC_HUB_DEPTH
+                )
+                if landed <= built
+            )
+    def fill_cost(type_id: int, units: int, behind: int = 0):
+        """(landed ISK, units beyond the books) of buying `units` — the
+        order books walked for the whole quantity, starting `behind`
+        units down them (what is bought of the type ahead of these: the
+        book's cheap units go to the market-beaten part first, and what
+        is already bought took its rungs — second check 2026-12-19:
+        walked from the top, date-forced units behind 411 cheap ones
+        read 4.1B to buy where the book charges 6.8B); None with no
+        book."""
+        if not ladders.has_ladder(type_id):
+            return None
+        fill = ladders.direct_fill(type_id, behind + units)
+        if fill.raw_average is None:
+            return None
+        cost = fill.landed_cost
+        beyond = fill.unfilled if fill.remainder_venue is None else 0
+        if behind > 0:
+            ahead = ladders.direct_fill(type_id, behind)
+            if ahead.raw_average is not None:
+                cost -= ahead.landed_cost
+                beyond -= ahead.unfilled if ahead.remainder_venue is None else 0
+        return cost, max(0, min(beyond, units))
+
+    # What jobs started this cycle are bringing of each type — out of the
+    # stock the schedule is worked out against, in the rows' stock — the
+    # due lines' own hull jobs apart (their ships: never an input).
+    # Before the sitting that is an outside job building a list item
+    # ahead: it counts against the date-forced units, on the list and on
+    # the row (check of 2026-12-20).
+    in_flight = {
+        type_id: units - hulls_in_flight.get(type_id, 0)
+        for type_id, units in cycle_out.items()
+        if units - hulls_in_flight.get(type_id, 0) > 0
+    }
+    # The schedule — worked out again while what the jobs in flight are
+    # bringing FOR THE LIST changes (the docstring's exception: those
+    # units' draw is gone, not added back), and while a remembered claim
+    # is left unused by its line's walk (user ruling 2026-12-20: it lapses —
+    # back into the stock every line shares; set aside for a line that
+    # does not take it, it was in nobody's pool while the run was open,
+    # and another line's tight date bought what sat in the hangar).
+    # Nothing in flight for the list and every claim taken, as on almost
+    # every plan: one pass.
+    ahead: dict[int, int] = {}
+    standing = claims
+    for attempt in range(_AHEAD_PASSES):
+        cycle_in = drew(ahead)
+        stock_track: dict[int, tuple[int, int, int]] = {}
+        landed: dict[int, int] = {}
+
+        def stock_of(
+            type_id: int, units: int, cycle_in=cycle_in,
+            stock_track=stock_track, landed=landed,
+        ) -> int:
+            """`units` on hand and in flight as the cycle found them
+            (see the docstring): with what this cycle's jobs drew and
+            without what they make, less the purchases that have landed
+            — what the record shows bought, as far as this stock has
+            GROWN past the highest it stood at since the run first
+            carried an order."""
+            units = max(
+                0,
+                units
+                + in_build.get(type_id, 0)
+                + cycle_in.get(type_id, 0)
+                - cycle_out.get(type_id, 0),
+            )
+            last = tracked.get(type_id)
+            high, growth = units, 0
+            if last is not None:
+                high = max(last[0], units)
+                growth = last[1] + high - last[0]
+            stock_track[type_id] = (high, growth, inferred.get(type_id, 0))
+            arrived = min(purchased.get(type_id, 0), growth)
+            if arrived > 0:
+                landed[type_id] = arrived
+            return max(0, units - arrived)
+
+        standard_draw = _standard_draw(conn, ref, merged, window, stock_of, ships)
+        # Every buildable type of the chains, as the cycle found it (asked
+        # once a pass: stock_of keeps the marks of what has landed).
+        found: dict[int, int] = {}
+        for items in chains.values():
+            for type_id, bom_item in items.items():
+                if not bom_item.buildable or type_id in found:
+                    continue
+                row = merged.get(type_id)
+                found[type_id] = stock_of(
+                    type_id,
+                    row.on_hand_qty + row.in_progress_qty
+                    if row is not None
+                    else snapshot.on_hand.get(type_id, 0)
+                    + snapshot.in_progress.get(type_id, 0),
+                )
+
+        def pools_with(standing, found=found, standard_draw=standard_draw):
+            """The pools the lines share, with the claims `standing`
+            ({line_id: {type_id: units}}) set aside for their lines and
+            everything else in the stock every line may take — this
+            pass's stock, worked out afresh for each set of claims (the
+            schedule consumes its pools; the what-if asks for a set per
+            index)."""
+            owned = set_aside(standing)
+            free: dict[int, int] = {}
+            spare: dict[int, int] = {}
+            for type_id, units in found.items():
+                row = merged.get(type_id)
+                unowned = max(
+                    0, units - owned.get(type_id, 0) - ships.get(type_id, 0)
+                )
+                if row is None:
+                    unneeded = unowned
+                else:
+                    # ... over the target and what this run's standard
+                    # jobs are set to draw: one cycle's draw, or more
+                    # where the rows above are catching up
+                    # (_standard_draw; review 2026-12-18 — measured
+                    # against one cycle's draw alone, units the pipelines
+                    # were about to use counted as spare, and a claim on
+                    # them, held for an order runs away, made the row
+                    # rebuild them at once and buy the inputs).
+                    unneeded = (
+                        0
+                        if type_id in pipeline_finals or not row.buildable
+                        else max(
+                            0,
+                            unowned
+                            - row.target_stock_qty
+                            - max(row.cycle_need_qty, standard_draw.get(type_id, 0)),
+                        )
+                    )
+                free[type_id] = unowned
+                spare[type_id] = unneeded
+            return orders.Pools(
+                free=free,
+                spare=spare,
+                own={line.line_id: dict(own.get(line.line_id, {})) for line in lines},
+                slots=dict(snapshot.slots_available),
+                claimed={
+                    line.line_id: dict(standing.get(line.line_id, {}))
+                    for line in lines
+                },
+                outside=off_chain,
+                cheap=cheap,
+            )
+
+        pools = pools_with(standing)
+        schedule = orders.schedule(
+            lines, ctx.run_number, pools, buy_cost, lambda t: chain(t)[0]
+        )
+        off_book = _order_off_book(conn, snapshot, open_id, since, recorded, landed)
+        prebuild = _order_prebuild(
+            ref, schedule, ctx.run_number, chains, window, draw_of,
+            lambda t: chain(t)[0], buy_cost, fill_cost, landed, off_book,
+            in_flight=in_flight,
+        )
+        bringing = {row["type_id"]: row["qty"] for row in prebuild["in_build"]}
+        # Settled once nothing more counts as built ahead. It only grows
+        # — taking a job's draw away can force more of its inputs, never
+        # fewer — and no type can count for more than is in flight of
+        # it, so this ends; a figure that falls back is kept.
+        grown = {
+            type_id: max(ahead.get(type_id, 0), bringing.get(type_id, 0))
+            for type_id in set(ahead) | set(bringing)
+        }
+        # What the walks left of the remembered claims (schedule() took
+        # the rest out of pools.claimed): no line takes it in this plan.
+        lapsed = _claims_left(pools)
+        if grown == ahead and not lapsed:
+            break
+        ahead = grown
+        standing = _claims_less(standing, lapsed)
+    else:
+        log.warning(
+            "special orders: what the jobs in flight are building ahead, or "
+            "the claims still standing, did not settle in %d workings of "
+            "the schedule — the last one stands",
+            _AHEAD_PASSES,
+        )
+    # A pipeline's finished hulls taken as an input (user ruling
+    # 2026-12-20: allowed where the date leaves no time to build one —
+    # "takes pipeline stock" alone did not say that the stock was hulls
+    # built to sell).
+    for row in ctx.lines:
+        result = schedule.lines.get(row["line_id"])
+        if result is None:
+            continue
+        hulls_taken: dict[int, int] = {}
+        for stage in result.stages:
+            if stage.role == orders.ROLE_STOCK and stage.type_id in pipeline_finals:
+                hulls_taken[stage.type_id] = (
+                    hulls_taken.get(stage.type_id, 0) + stage.qty
+                )
+        if hulls_taken:
+            names = ", ".join(
+                f"{qty:,} {name}"
+                for name, qty in sorted(
+                    (ref.type_info(t).name, qty) for t, qty in hulls_taken.items()
+                )
+            )
+            result.warn(
+                orders.WARN_HULLS,
+                f"takes finished hulls a pipeline built to sell: {names} — "
+                "the date leaves no time to build them for this line; they "
+                "are no longer there to sell, and nothing is bought in "
+                "their place",
+            )
+    # A line not yet due whose hull jobs ESI shows already started: the
+    # plan cannot settle them before the run that owes the hull, and
+    # until then it keeps building for it. Say so.
+    for row in ctx.lines:
+        units = ctx.early_lines.get(row["line_id"], 0)
+        result = schedule.lines.get(row["line_id"])
+        if units and result is not None and row["target_run_number"] > ctx.run_number:
+            result.warn(
+                orders.WARN_EARLY,
+                f"ESI shows {units} {ref.type_info(row['type_id']).name} "
+                f"job{'s' if units != 1 else ''} already started for this line "
+                f"— set the order's target index to {ctx.run_number} to count "
+                f"{'them' if units != 1 else 'it'} now; until then the plan "
+                f"keeps building for index {row['target_run_number']}",
+            )
+    # A type no line asks about in this plan keeps the mark the last
+    # plan left: it may be asked about again.
+    for type_id, mark in tracked.items():
+        stock_track.setdefault(type_id, mark)
+    return OrderPlan(
+        run_number=ctx.run_number,
+        schedule=schedule,
+        lines={row["line_id"]: row for row in ctx.lines},
+        outstanding=dict(ctx.outstanding),
+        hulls=ctx.hulls,
+        chains=chains,
+        bpc_limits=limits,
+        invention=invention,
+        figures=figures,
+        prebuild=prebuild,
+        in_flight=in_flight,
+        landed=landed,
+        stock_track=stock_track,
+        hull_job_runs=hull_job_runs,
+        # (the rows hold this cycle's in-flight hulls too, which the
+        # schedule's stock has set aside already: every credited hull)
+        ships={
+            type_id: ctx.ships.get(type_id, 0) + credited.get(type_id, 0)
+            for type_id in set(ctx.ships) | set(credited)
+        },
+        target_options=_order_target_options(
+            ctx, lines, pools_with, claims, buy_cost, lambda t: chain(t)[0]
+        ),
+    )
+
+
+def _order_off_book(conn, snapshot: Snapshot, open_id, since, recorded, landed) -> dict:
+    """Of the purchases that have landed, the units whose rungs the book
+    this schedule is decided on NO LONGER holds: on today's book, all
+    of them; on a run's saved set (Snapshot.priced_at), those bought
+    before it was saved. The build-ahead list walks its cost to buy
+    behind the others only (third check 2026-12-19: after a Re-Plan
+    @ Today's $$$ it skipped the bought units a second time, down a
+    book they had already left).
+
+    What has landed is taken to be the EARLIEST purchases (the ones
+    from before the set was saved came first): counted the other way
+    round, a later purchase still on its way pushed the landed ones
+    back onto a book they had left."""
+    if snapshot.priced_at is None or since is None:
+        return dict(landed)
+    later = max(
+        store.utc_text(since) or "", store.utc_text(snapshot.priced_at) or ""
+    )
+    after_set = store.run_purchased_units(conn, open_id, later or since)
+    return {
+        type_id: min(
+            units,
+            max(0, recorded.get(type_id, 0) - after_set.get(type_id, 0)),
+        )
+        for type_id, units in landed.items()
+    }
+
+
+# How often the orders' schedule is worked out at most while what the
+# jobs in flight are bringing for the build-ahead list still grows
+# (_order_plan): once for the item itself, once more for each level of
+# its inputs that is being built ahead at the same time — the loop ends
+# when nothing more is added, which it must (the figure only grows and
+# is bounded by what is in flight). A backstop, far above anything the
+# user's data needs (their own sitting without the list: 4), that logs.
+# The same loop lets a remembered claim lapse that its line's walk
+# leaves unused (user ruling 2026-12-20) — each working can only take claims
+# away, so that ends too; a claim still unused at the backstop stays
+# set aside for the plan, as every unused claim did before the rule.
+_AHEAD_PASSES = 12
+
+
+def _claims_left(pools) -> dict[int, dict[int, int]]:
+    """{line_id: {type_id: units}} still in `pools.claimed` once the
+    lines are scheduled: the part of each remembered claim no walk took."""
+    left: dict[int, dict[int, int]] = {}
+    for line_id, units in pools.claimed.items():
+        rest = {type_id: qty for type_id, qty in units.items() if qty > 0}
+        if rest:
+            left[line_id] = rest
+    return left
+
+
+def _claims_less(standing, lapsed) -> dict[int, dict[int, int]]:
+    """The claims `standing` without the units `lapsed`."""
+    out: dict[int, dict[int, int]] = {}
+    for line_id, units in standing.items():
+        gone = lapsed.get(line_id, {})
+        kept = {
+            type_id: qty - gone.get(type_id, 0)
+            for type_id, qty in units.items()
+            if qty - gone.get(type_id, 0) > 0
+        }
+        if kept:
+            out[line_id] = kept
+    return out
+
+# The most indexes one order's what-if covers (its current target is
+# always among them).
+_TARGET_OPTIONS = 9
+
+
+def _order_target_options(
+    ctx, lines, pools_with, claims, buy_cost, chain_cost,
+) -> dict[int, list]:
+    """{order_id: [{target, own, all, stock, stock_all}, …]} — for each
+    OPEN order, what the schedule would force with that order's hulls at
+    each index from the run being planned to one past its longest chain
+    (and at its own target): the ISK its date-forced purchases cost over
+    building — its own lines' (`own`) and over every open order (`all`)
+    — and the pipelines' working stock taken, at chain cost (`stock`,
+    `stock_all`).
+
+    User ruling 2026-12-20 (question D). The scheduling rule stays —
+    build late, stock only at the level the date forces — although a
+    later target can then force MORE than an earlier one (§11 limit
+    (24)); what the page lacked was the figure to choose a target by.
+    Each row is the whole schedule worked out again (orders.premiums)
+    with the one order moved, the lines in the priority order the move
+    gives them: an order that moves takes stock and cheap units another
+    order was counting on, which a line's own "earliest without buying"
+    probe cannot see. `pools_with(claims)` hands out the stock the real
+    schedule started from with those remembered claims set aside
+    (_order_plan); each row settles the claims as the real plan does — a
+    claim its moved line leaves unused lapses, and the row is worked out
+    again with it in the stock every line shares (user ruling 2026-12-20:
+    kept aside, an index at which the order's claim lapses read dearer
+    for the other orders than the move would be)."""
+    rows = {row["line_id"]: row for row in ctx.lines}
+    members: dict[int, list[int]] = {}
+    for row in ctx.lines:
+        if row["order_status"] == "open":  # (a delivered order cannot move)
+            members.setdefault(row["order_id"], []).append(row["line_id"])
+    depth = {
+        line.line_id: orders._depth_below(line.chain).get(line.type_id, 0)
+        for line in lines
+    }
+    made: dict[tuple, orders.Pools] = {}
+
+    def fresh(standing) -> orders.Pools:
+        """A copy of the pools for the claims `standing` (worked out
+        once per set of claims: every row starts from the same one)."""
+        key = tuple(
+            sorted(
+                (line_id, tuple(sorted(units.items())))
+                for line_id, units in standing.items() if units
+            )
+        )
+        if key not in made:
+            made[key] = pools_with(standing)
+        return made[key].copy()
+
+    out: dict[int, list] = {}
+    for order_id, mine in members.items():
+        inside = set(mine)
+        scheduled = [line for line in lines if line.line_id in inside]
+        if not scheduled:
+            continue
+        current = max(ctx.run_number, max(line.target_run for line in scheduled))
+        reach = max(depth.get(line.line_id, 0) for line in scheduled)
+        targets = list(range(ctx.run_number, ctx.run_number + reach + 2))
+        targets = sorted(set(targets[: _TARGET_OPTIONS - 1]) | {current})
+        options = []
+        for target in targets:
+            moved = sorted(
+                (
+                    # At its own index the order stays as it stands: a
+                    # line whose target has PASSED is scheduled in the
+                    # run being planned but keeps its place ahead of
+                    # that run's lines (check of 2026-12-20: re-targeted
+                    # to the open run it queued behind an older order
+                    # there, and the row marked "now" was not the
+                    # schedule on the page — 29B off on one order).
+                    replace(line, target_run=target)
+                    if line.line_id in inside and target != current
+                    else line
+                    for line in lines
+                ),
+                key=lambda line: (
+                    line.target_run, rows[line.line_id]["order_id"], line.line_id
+                ),
+            )
+            standing = claims
+            for _attempt in range(_AHEAD_PASSES):
+                pools = fresh(standing)
+                totals = orders.premiums(
+                    moved, ctx.run_number, pools, buy_cost, chain_cost
+                )
+                lapsed = _claims_left(pools)
+                if not lapsed:
+                    break
+                standing = _claims_less(standing, lapsed)
+            options.append(
+                {
+                    "target": target,
+                    "own": sum(totals[l][0] for l in mine if l in totals),
+                    "all": sum(premium for premium, _stock in totals.values()),
+                    "stock": sum(totals[l][1] for l in mine if l in totals),
+                    "stock_all": sum(stock for _premium, stock in totals.values()),
+                }
+            )
+        out[order_id] = options
+    return out
+
+
+def _order_prebuild(
+    ref, schedule, run_number: int, chains, window, draw_of, chain_cost, buy_cost,
+    fill_cost=None, purchased=None, off_book=None, in_flight=None,
+) -> dict:
+    """What the open orders — all of them together — need ON HAND that
+    the index runs cannot make in time, and what building it ahead takes
+    (user rulings 2026-12-18: "when I get large orders, I may decide to
+    build the items from scratch outside of the index. I want a way to
+    see what needs to be built initially that will allow the hulls to be
+    completed on time" — one list "for all the orders back traced to the
+    next index").
+
+    `short`: the scheduler's date-forced purchases (orders.Stage's
+    forced_qty) summed over every line by the index they are needed in
+    and item — each already net of the stock its line takes — with what
+    buying the quantity costs and what building it from raws costs (the
+    chain cost), and the share each line needs. The cost to buy is the
+    order books walked for the WHOLE quantity (`fill_cost`, landed;
+    review 2026-12-18 — at the best quote a thin item read far cheaper
+    to buy than it is, and building it saved less than it does);
+    `beyond_book` is the units no order on the books covers, priced at
+    the last one walked. With no book on record, the landed quote.
+
+    `jobs`: every job that builds those items from raw materials, one row
+    an item for ALL of them together (a batch of an input serves every
+    item and order that needs it). Demand runs down the chain in level
+    order, each item sized once it has all of it: exact runs for the
+    units wanted — a build outside the index cycle makes what is short,
+    never a reaction's full window — in the jobs the planner's own
+    window packs them into. `step` counts from the bottom: step 1 has no
+    built input and can start at once, a later step waits for the steps
+    under it; `ready_hours` is the job time end to end, each step
+    starting when the last of its inputs is done.
+
+    `buys`: what those jobs draw that is not built — raw inputs
+    (`raw`), an input the market sells at or below what building it
+    costs (`market`, bought on every run by the standing rule) and one
+    the plan never builds (`bought`: the production blacklist, a
+    reaction cycle) — at the landed price.
+
+    `in_build`: of the short items, the units a job STARTED THIS CYCLE
+    is already bringing (`in_flight`: _order_plan's cycle_out — before
+    the sitting, an outside job building the item ahead). They are off
+    `short` — the schedule itself still has them forced until the job is
+    delivered, for it is worked out against the hangar as the cycle
+    found it — and named, so an item that leaves the list while it is
+    being built is not a riddle (check of 2026-12-20: the list went on
+    asking for units already in build, and the run counted them twice).
+
+    Stock is not counted below the short items: what is on hand of an
+    input belongs to the pipelines' next cycle. The figures are at the
+    prices of the plan that made the schedule."""
+    short: dict[tuple[int, int], dict] = {}
+    bought_units: dict[tuple[int, int], int] = {}
+    for stage in schedule.stages():
+        if stage.role != orders.ROLE_BUY:
+            continue
+        key = (stage.run, stage.type_id)
+        bought_units[key] = bought_units.get(key, 0) + stage.qty
+        # Only the part the date forced (one 'buy' stage may also hold
+        # units the market sells at or below the build cost), and of it
+        # only what is not already inside a hull job in build.
+        forced = min(stage.forced_qty, stage.qty - stage.started_qty)
+        if forced <= 0:
+            continue
+        entry = short.setdefault(key, {"qty": 0, "lines": {}})
+        entry["qty"] += forced
+        entry["lines"][stage.line_id] = entry["lines"].get(stage.line_id, 0) + forced
+    # What was bought and has landed (`purchased`: _order_plan's landed
+    # units) is on hand — it is no longer to be had ready (second check
+    # 2026-12-19). Of a type's
+    # purchases in the run being planned the market's units come first
+    # and the date-forced ones last, the lines in priority order.
+    # `behind`: the units of the type bought ahead of what is left — its
+    # place in the order book: less the landed ones the book this
+    # schedule is decided on no longer holds (`off_book`, _order_plan).
+    behind: dict[tuple[int, int], int] = {}
+    in_build: dict[int, int] = {}
+    for key in list(short):
+        entry = short[key]
+        total = bought_units[key]
+        left = total
+        if key[0] == run_number:
+            left -= (purchased or {}).get(key[1], 0)
+        keep = max(0, min(entry["qty"], left))
+        # ... and what a job started this cycle is bringing of it: built
+        # for these units, never bought — it takes no place in the book.
+        built = 0
+        if key[0] == run_number:
+            built = min(keep, max(0, (in_flight or {}).get(key[1], 0)))
+            keep -= built
+            if built:
+                in_build[key[1]] = in_build.get(key[1], 0) + built
+        done = entry["qty"] - keep
+        for line_id in list(entry["lines"]):
+            take = min(entry["lines"][line_id], done)
+            done -= take
+            entry["lines"][line_id] -= take
+            if entry["lines"][line_id] <= 0:
+                del entry["lines"][line_id]
+        entry["qty"] = keep
+        if keep <= 0:
+            del short[key]
+        else:
+            gone = (off_book or {}).get(key[1], 0) if key[0] == run_number else 0
+            behind[key] = max(0, total - keep - gone - built)
+    out = {
+        "run_number": run_number, "short": [], "jobs": [], "buys": [],
+        "hours": 0.0, "steps": 0, "buy_isk": 0.0, "build_isk": 0.0, "unpriced": 0,
+        "in_build": [
+            {"type_id": type_id, "qty": qty} for type_id, qty in sorted(in_build.items())
+        ],
+    }
+    if not short:
+        return out
+
+    meta: dict = {}
+    for items in chains.values():
+        for type_id, bom_item in items.items():
+            meta.setdefault(type_id, bom_item)
+    roots = {type_id for _run, type_id in short}
+
+    def beaten(type_id: int) -> bool:
+        bought, built = buy_cost(type_id), chain_cost(type_id)
+        return bought is not None and built is not None and bought <= built
+
+    kinds: dict[int, str] = {}
+
+    def kind(type_id: int) -> str:
+        if type_id not in kinds:
+            item = meta.get(type_id)
+            if item is None or not item.buildable:
+                kinds[type_id] = (
+                    "raw" if ref.blueprint_for_product(type_id) is None else "bought"
+                )
+            elif type_id not in roots and beaten(type_id):
+                kinds[type_id] = "market"
+            else:
+                kinds[type_id] = "build"
+        return kinds[type_id]
+
+    # The build graph under the short items, and each item's level — its
+    # longest distance from one of them: every consumer of an item sits
+    # at a lower level, so one pass in level order has an item's whole
+    # demand before it sizes the item's jobs.
+    inputs: dict[int, list[int]] = {}
+
+    def explore(type_id: int) -> None:
+        if type_id in inputs or kind(type_id) != "build":
+            return
+        item = meta[type_id]
+        inputs[type_id] = [
+            material_id
+            for material_id, _qty in ref.materials(item.blueprint_id, item.activity_id)
+            if material_id != type_id
+        ]
+        for material_id in inputs[type_id]:
+            explore(material_id)
+
+    level: dict[int, int] = {}
+
+    def sink(type_id: int, at: int) -> None:
+        if level.get(type_id, -1) >= at:
+            return
+        level[type_id] = at
+        for material_id in inputs[type_id]:
+            if material_id in inputs:
+                sink(material_id, at + 1)
+
+    for root in sorted(roots):
+        explore(root)
+    for root in sorted(roots):
+        sink(root, 0)
+
+    demand: dict[int, int] = {}
+    for (_run, type_id), entry in short.items():
+        demand[type_id] = demand.get(type_id, 0) + entry["qty"]
+    jobs: dict[int, dict] = {}
+    bought: dict[int, int] = {}
+    for type_id in sorted(level, key=lambda t: (level[t], t)):
+        units = demand.get(type_id, 0)
+        if units <= 0:
+            continue
+        item = meta[type_id]
+        probe = PlanItem(
+            type_id=type_id, name=item.name, item_class=item.item_class,
+            depth=item.depth, blueprint_id=item.blueprint_id,
+            activity_id=item.activity_id, portion_size=item.portion_size,
+        )
+        time_per_run, max_runs = window(probe)
+        portion = max(1, item.portion_size)
+        runs = math.ceil(units / portion)
+        job_count = math.ceil(runs / max(1, max_runs))
+        per_job = math.ceil(runs / job_count)
+        jobs[type_id] = {
+            "type_id": type_id, "activity_id": item.activity_id,
+            "units": units, "runs": runs, "jobs": job_count,
+            "runs_per_job": per_job, "made": runs * portion,
+            "hours_per_run": time_per_run / 3600.0,
+            "job_hours": per_job * time_per_run / 3600.0,
+        }
+        for material_id, qty in draw_of(probe, runs, job_count).items():
+            if material_id == type_id or qty <= 0:
+                continue
+            if material_id in level:
+                demand[material_id] = demand.get(material_id, 0) + qty
+            else:
+                bought[material_id] = bought.get(material_id, 0) + qty
+    # Bottom up: a job's step is one past the deepest step under it, and
+    # it is ready its own job time after the last of its built inputs.
+    for type_id in sorted(jobs, key=lambda t: -level[t]):
+        under = [jobs[m] for m in inputs[type_id] if m in jobs]
+        jobs[type_id]["step"] = 1 + max((j["step"] for j in under), default=0)
+        jobs[type_id]["ready_hours"] = jobs[type_id]["job_hours"] + max(
+            (j["ready_hours"] for j in under), default=0.0
+        )
+
+    for (run, type_id), entry in sorted(short.items()):
+        price, built = buy_cost(type_id), chain_cost(type_id)
+        buy_isk = price * entry["qty"] if price is not None else None
+        beyond = 0
+        walked = (
+            fill_cost(type_id, entry["qty"], behind.get((run, type_id), 0))
+            if fill_cost is not None else None
+        )
+        if walked is not None:
+            buy_isk, beyond = walked
+        out["short"].append(
+            {
+                "type_id": type_id, "need_run": run, "qty": entry["qty"],
+                "lines": {str(line_id): qty for line_id, qty in sorted(entry["lines"].items())},
+                "buy_isk": buy_isk,
+                "build_isk": built * entry["qty"] if built is not None else None,
+                "ready_hours": jobs[type_id]["ready_hours"],
+                "beyond_book": beyond,
+            }
+        )
+    out["jobs"] = sorted(
+        jobs.values(), key=lambda j: (j["step"], -j["job_hours"], j["type_id"])
+    )
+    for type_id, qty in sorted(bought.items()):
+        price = buy_cost(type_id)
+        out["buys"].append(
+            {
+                "type_id": type_id, "qty": qty, "kind": kind(type_id),
+                "isk": price * qty if price is not None else None,
+            }
+        )
+    out["hours"] = max(jobs[t]["ready_hours"] for t in roots)
+    out["steps"] = max(j["step"] for j in jobs.values())
+    out["buy_isk"] = sum(row["buy_isk"] or 0.0 for row in out["short"])
+    out["build_isk"] = sum(row["build_isk"] or 0.0 for row in out["short"])
+    out["unpriced"] = sum(1 for row in out["short"] if row["buy_isk"] is None)
+    return out
+
+
+# "Every run" of a scheduler probe (PlanItem.order_groups): more runs
+# than any job set holds.
+_ALL_RUNS = 10**12
+
+
+def _apply_order_plan(merged: dict[int, PlanItem], plan: OrderPlan) -> None:
+    """Stamp what the orders ask of THIS run on the plan rows: the hull
+    units and the runs to start, the buildables their jobs draw, and the
+    units to keep on hand for a later run.
+
+    A line joins the plan once a stage of it has come due — a stage dated
+    in this run, or units held through it — and from then on its WHOLE
+    chain has rows here, added where no pipeline already put one: every
+    stage then has a price and an install fee on record in each run the
+    line is live in (what its cost is read from), and a row the plan
+    decides to make more of than the schedule asked — a held stage that
+    never arrived, a job's rounding — finds its inputs in the plan
+    rather than outside it. A line whose first stage is still ahead adds
+    nothing: an order reaches a run's lists only when it comes due.
+
+    A hull the production blacklist has the pipelines BUY (review
+    2026-12-17): the standard expansion left its row a purchase, with
+    nothing under it in the pipelines' chains. An order hull due in this
+    run is built all the same — the row takes the blueprint from the
+    order's chain and is flagged order_std_bought: the order's units are
+    built on it and what the standard jobs draw is still bought, just in
+    time, as on every other run. (Exempting the hull in the standard
+    expansion instead made the row build the pipelines' units too — this
+    cycle, so the jobs that draw them found none to install from: a Hulk
+    line with T1 hulls blacklisted installed 0 of 8 the run a Covetor
+    order came due — and put the hull's own inputs on standard targets.)
+
+    A line's hull jobs run at the LINE's blueprint figures (user ruling
+    2026-12-18): each hull stage dated in this run puts its runs, the
+    jobs the line's schedule packed them in and the line's ME on the row
+    (order_groups) — the order's own jobs, beside the standard runs,
+    which keep the blueprint's figures and the row's own Runs / BPC. A
+    row ONLY an order builds takes the line's Runs / BPC and TE for its
+    window as well."""
+    n = plan.run_number
+    holds = plan.schedule.holds_after(n)
+
+    def row(type_id: int, line_id: int) -> PlanItem:
+        item = merged.get(type_id)
+        bom_item = plan.chains[line_id][type_id]
+        if item is None:
+            item = merged[type_id] = PlanItem(
+                type_id=type_id,
+                name=bom_item.name,
+                item_class=bom_item.item_class,
+                depth=bom_item.depth,
+                blueprint_id=bom_item.blueprint_id,
+                activity_id=bom_item.activity_id,
+                portion_size=bom_item.portion_size,
+                order_row=True,
+            )
+        elif not item.buildable and bom_item.buildable and type_id in plan.hulls:
+            item.item_class = bom_item.item_class
+            item.blueprint_id = bom_item.blueprint_id
+            item.activity_id = bom_item.activity_id
+            item.portion_size = bom_item.portion_size
+            item.order_std_bought = True
+        return item
+
+    for line_id in sorted(plan.schedule.live_lines(n)):
+        for type_id in plan.chains[line_id]:
+            row(type_id, line_id)
+
+    for stage in plan.schedule.stages():
+        if stage.run == n:
+            item = row(stage.type_id, stage.line_id)
+            if stage.role == orders.ROLE_HULL:
+                item.order_qty += stage.qty
+                item.order_runs += stage.runs
+                me, te = plan.figures[stage.line_id]
+                item.order_groups += ((stage.runs, stage.jobs, me),)
+                item.order_group_limits += (
+                    plan.hull_job_runs.get(stage.line_id, 0),
+                )
+                item.order_group_runs += stage.runs
+                if item.order_row or item.order_std_bought:
+                    # The row is the orders' alone: its window is the
+                    # line's (the first line's TE and the tightest Runs /
+                    # BPC, where two lines of one hull differ).
+                    if item.te_override is None:
+                        item.te_override = te
+                    limit = plan.bpc_limits.get(stage.line_id)
+                    if limit:
+                        item.bpc_runs_limit = (
+                            limit if item.bpc_runs_limit is None
+                            else min(item.bpc_runs_limit, limit)
+                        )
+            elif stage.role == orders.ROLE_BUILD:
+                item.order_runs += stage.runs
+            elif stage.role in orders.DRAW_ROLES and item.buildable:
+                if stage.role == orders.ROLE_BUY:
+                    # The whole purchase, and of it the market's cheap
+                    # units: both stand whatever has landed or gone
+                    # into a job since (the row's own split walks the
+                    # book behind the order's cheap units either way).
+                    item.order_buy_total_qty += stage.qty
+                    item.order_market_qty += stage.qty - stage.forced_qty
+                # (less what is already inside hull jobs that started
+                # this cycle: that part of the stage is a record only)
+                live = stage.qty - stage.started_qty
+                if live <= 0:
+                    continue
+                item.order_drawn = True
+                if stage.role == orders.ROLE_BUY:
+                    item.order_buy_qty += live
+                    # ... and of it what the date forces: the units on
+                    # the build-ahead list (as _order_prebuild counts
+                    # them), which the run's Buy list leaves out.
+                    item.order_forced_qty += max(0, min(stage.forced_qty, live))
+    for type_id, units in holds.items():
+        merged[type_id].order_hold_qty = units
+    for type_id, units in plan.ships.items():
+        item = merged.get(type_id)
+        if item is not None:
+            item.order_ships_qty = units
+    for type_id, units in plan.in_flight.items():
+        item = merged.get(type_id)
+        if item is not None:
+            item.order_in_flight_qty = units
+    for type_id, units in plan.landed.items():
+        item = merged.get(type_id)
+        if item is not None and item.order_buy_total_qty > 0:
+            item.order_landed_qty = units
+
+
+def _trim_order_groups(merged: dict[int, PlanItem]) -> None:
+    """Hull jobs of an order that already started this cycle have drawn
+    their materials: the groups keep the runs still to start, the
+    earliest line's started ones first — as installs are credited
+    (_order_wave). Run once installed_qty is stamped on EVERY row — the
+    rows _apply_order_plan adds for an order alone included (review
+    2026-12-18: trimmed inside _apply_order_plan, such a row still read
+    0 installed and kept every job and slot of the full order)."""
+    for item in merged.values():
+        if not item.order_groups:
+            continue
+        credit, _left = _order_wave(item)
+        started = credit // max(1, item.portion_size)
+        groups, limits = [], []
+        for index, (runs, jobs, me) in enumerate(item.order_groups):
+            used = min(runs, started)
+            started -= used
+            if runs > used:
+                # ... in jobs of the most runs one of the line's hull
+                # jobs holds — what the scheduler sizes the rest of the
+                # line at (orders._LinePlanner.run: job_sizing of what
+                # is not in build). Third check 2026-12-19: packed at
+                # the WHOLE line's runs per job, 6 hulls left of a line
+                # of 10 on 6-run copies kept two jobs where the schedule
+                # placed one — a slot more, and a unit more of every
+                # input than the order's share held.
+                left = runs - used
+                limit = (
+                    item.order_group_limits[index]
+                    if index < len(item.order_group_limits) else 0
+                )
+                per_job = limit or (math.ceil(runs / jobs) if jobs > 0 else left)
+                groups.append((left, math.ceil(left / max(1, per_job)), me))
+                limits.append(limit)
+        item.order_groups = tuple(groups)
+        item.order_group_limits = tuple(limits)
+
+
+def _persist_order_plan(conn, plan: "OrderPlan | None", item_ids: dict[int, int]) -> None:
+    """Write a persisted run's order shares (the stages dated in it, one
+    row each against the plan row of their type), the forward ledger and
+    the lines' summaries; the invention economics of the lines whose hull
+    is due in this run. `plan` None — no open order line is owed a hull —
+    empties the ledger and writes nothing else. The caller's transaction."""
+    if plan is None:
+        store.write_order_schedule(conn, [], {})
+        store.write_order_prebuild(conn, None)
+        return
+    conn.executemany(
+        "INSERT INTO index_run_item_order (index_run_item_id, line_id, role, "
+        "need_run, qty, cost_qty, runs, jobs, depth, forced, started_qty) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            (
+                item_ids[stage.type_id], stage.line_id, stage.role,
+                stage.need_run, stage.qty, stage.cost_qty, stage.runs,
+                stage.jobs, stage.depth, 1 if stage.forced else 0,
+                stage.started_qty,
+            )
+            for stage in plan.stages_now()
+        ]
+        # Spare stock claimed for a later run and held through this one:
+        # the record the next plan reads the claim back from
+        # (order_claims).
+        + [
+            (
+                item_ids[stage.type_id], stage.line_id, orders.ROLE_HELD,
+                stage.run, stage.qty, stage.cost_qty, 0, 0, stage.depth, 0, 0,
+            )
+            for stage in plan.schedule.claims_after(plan.run_number)
+        ],
+    )
+    write_order_ledger(conn, plan)
+    for line_id, vintage in plan.invention.items():
+        conn.execute(
+            "UPDATE special_order_line SET invention_vintage = ? WHERE line_id = ?",
+            (json.dumps(vintage), line_id),
+        )
+
+
+def write_order_ledger(conn, plan: "OrderPlan | None") -> None:
+    """Replace the forward ledger and the lines' scheduler-written
+    columns with `plan`'s (None empties the ledger). No commit."""
+    if plan is None:
+        store.write_order_schedule(conn, [], {})
+        store.write_order_prebuild(conn, None)
+        return
+    store.write_order_schedule(
+        conn,
+        [stage.as_row() for stage in plan.schedule.stages()],
+        {
+            line_id: line.summary()
+            for line_id, line in plan.schedule.lines.items()
+        },
+    )
+    store.write_order_prebuild(conn, plan.prebuild)
+    store.write_order_target_options(conn, plan.target_options)
+
+
+def order_schedule(conn, ref, snapshot: Snapshot, cycle_cut=None) -> "OrderPlan | None":
+    """The open orders' schedule against the run a plan made now would be
+    for — exactly what plan_index_run works out, without planning the
+    run: the same prelude (the hangar ore credit, the standard expansion,
+    cycle need, this cycle's installs, Phase 4's stock and targets) and
+    the same _order_plan. Reads only. None when no open line is owed a
+    hull. The Special Orders tab's Recalculate and every order save go
+    through refresh_order_schedule, which writes the result."""
+    ctx = _order_context(conn, ref, planning_run_number(conn))
+    if ctx is None:
+        return None
+    from . import holds as _holds
+
+    token = _ORDER_HULLS.set(ctx.hulls)
+    try:
+        snapshot, _ore_credit = _with_hangar_ore(conn, ref, snapshot)
+        installed = _installed_this_cycle(snapshot.job_starts, cycle_cut)
+        # ... plus the due lines' hull jobs started in an earlier cycle,
+        # as _plan_run counts them (review 2026-12-18: left out here, the
+        # schedule this function writes differed from the plan's).
+        for type_id, units in ctx.early.items():
+            installed[type_id] = installed.get(type_id, 0) + units
+        merged = _expand_and_merge(conn, ref)
+        _cycle_need(conn, ref, merged)
+        # (installed_qty stays 0 on every row: the pipelines' plan as the
+        # cycle found the hangar — _plan_run's pre-pass)
+        bites = _holds.bites(conn, ref, store.get_settings(conn))
+        _apply_targets(conn, ref, merged, snapshot, True, holds=bites)
+        return _order_plan(
+            conn, ref, merged, snapshot, ctx, installed=installed,
+            cycle_jobs=_jobs_this_cycle(
+                snapshot.job_starts,
+                _order_cycle_cut(conn, ctx.run_number),
+                in_flight=True,
+            ),
+            holds=bites,
+        )
+    finally:
+        _ORDER_HULLS.reset(token)
+
+
+def refresh_order_schedule(conn, ref, snapshot: Snapshot, cycle_cut=None) -> "OrderPlan | None":
+    """Work the open orders' schedule out again and write it: the forward
+    ledger and each line's earliest index, scheduled index and warnings.
+    The open run's own lists are NOT touched — only ▶ Update stock and
+    Re-Plan @ Today's $$$ re-plan a run (user ruling 2026-12-04)."""
+    plan = order_schedule(conn, ref, snapshot, cycle_cut=cycle_cut)
+    try:
+        write_order_ledger(conn, plan)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return plan
 
 
 # ---------------------------------------------------------------------------

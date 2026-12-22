@@ -266,7 +266,9 @@ styles — the incumbent, accepted practice for spacing-only tweaks.
 Breakpoints: below 1100px, `.tablewrap` becomes an overflow-x scroll container
 and table headers give up stickiness; below 900px the settings grid collapses
 and the side-nav hides. Table headers otherwise stick at `top: 44px`, directly
-under the nav.
+under the nav. Below 1540px the nav sheds the wordmark's subtitle and the SDE
+readout and closes up its status strip, so its ten tabs stay on one line in
+the app's default 1380px window (2026-12-18).
 
 ### Named Rules
 **The Sticky Context Rule.** At desktop widths a `.tablewrap` must never be an
@@ -392,6 +394,79 @@ and hover with the teal Hover Wash.
   the market holds still fall short of the deficit. A price cell whose
   tooltip says "its best order, any quantity" was priced under the Min
   Sell / Max Buy basis, not walked.
+- **Special orders (schema 16, 2026-12-17):** the accent `order: <nickname>`
+  badge (the order's name where it has no nickname; the full name in the
+  tooltip) marks a run row a special order has a share of — its hull job or a
+  stage built for it on the Industry Jobs tables, what it buys or takes
+  from stock on the Buy tab, every share on the Stockpile tab; the tooltip
+  says what the order does on that row. One badge per order line, never a
+  row of its own: the run's lists stay the one list. On the Special Orders
+  tab a line's warnings are badges too — `tight date`, `BPC cost`,
+  `invention`, `started early`, `takes pipeline stock`, `slots`, `unpriced`, `thin market` (warn), `late`, `no market`, `takes finished hulls` (bad) — beside `estimate`
+  (neutral) while any stage is still priced ahead of its run. They sit on
+  a slim borderless line under the hull's row — never in a column of
+  their own: stacked four deep they made a row four lines tall and the
+  table wider than the page (2026-12-18). A line's
+  status badge says `hull jobs in build` (good) or `N of M in build`
+  (accent) once the open run has been updated (▶ Update stock) after
+  ESI shows its hull jobs installed, and the run's tags say what is
+  already inside those jobs. On the Industry Jobs tables a row that
+  carries an order's hull jobs reads `mixed` in Runs / job — and `—` in
+  Time / job — where its jobs are of different lengths (the install
+  check says so itself), rather than a breakdown that is not true.
+  Beside the build-ahead list a badge names the prices the schedule was
+  worked out at while a run is open (`index N's prices`, neutral; warn
+  once the price cache has been refreshed since — the cost estimates
+  above are at today's). Under an open order's hulls a folded table,
+  Other target indexes, shows what each index would force — the order's
+  own index marked `now` (accent), the change over all open orders in
+  the good or bad tone (2026-12-20). What a tight date forces an order
+  to get is on the build-ahead list alone, never on a run's Buy list:
+  the Buy tab carries ONE muted line for it, led by the accent
+  `to have ready` badge (how many items, a link to the list), and
+  `+N to have ready` (accent) on every row of the tab the list brings
+  units on; the run page a `To have ready` tile beside the Buy total
+  (warn, the count a link). On an executed run the line, the badge and
+  the tile are a record — past tense, plain tone, no link: the list has
+  moved on to the next index (so are the short-on-stock panel's words
+  about the list and the `built` badge's). Under the list one muted
+  line, led by a neutral `in build` badge, names what a job started
+  this cycle is already bringing (`#prebuild-in-build`); with nothing
+  left to get the heading says that — never that the index runs can
+  make everything in time. A row's tag says where a date-forced share
+  stands on the open run — `N in build for it`, `N to have ready for
+  it`, `N bought for it from the To have ready list (landed)`, or, once
+  an order save or ↻ Recalculate has moved the schedule on, `N it was
+  to have ready when this run was last planned … ▶ Update stock` —
+  and is a record on a run that is no longer open (`N it had to have
+  ready`, no pointer). An open order whose started hulls the last ESI
+  update no longer shows carries a bad `N hulls not in the hangar —
+  delivered?` badge in its header (per hull type, the least that can
+  have left, worded as a floor: `at least S hulls …` unless every hull
+  the order has out of its jobs is gone; two open orders of one hull
+  both show it — a warn `at least N hulls missing from the hangar —
+  this order’s or X’s?` where none must be this order's own), and
+  `mark delivered` asks first while jobs of the sitting that started
+  its hulls are still in build, and `reopen` where runs have started
+  hulls for the order (both through `dialog#confirm`, on the button). A
+  cancelled order's heading reads `spent X` in place of cost, profit
+  and margin (`nothing on record` where no executed run recorded
+  anything for it), and its lines show `—` for the line profit. The list has its own folded Multibuy,
+  Buying them, above the jobs. On the Buy tab a row an order buys part of
+  keeps its `built` badge; the tooltip says its purchases are costed — and, on a row the pipelines buy while an order builds its own hulls there, that what was paid prices the pipelines' units. Every hull's row carries the
+  same inputs (user ruling 2026-12-18: nothing is read from a pipeline);
+  the hull's name is the cell that wraps, and the table scrolls sideways
+  in place only in a window narrower than the app's own. Nothing opens
+  per hull or per order. One section for ALL open orders — "To have
+  ready by index N" (`#prebuild`, user rulings 2026-12-18), with a warn
+  stat tile in the totals strip that links to it — lists what the index
+  runs cannot make in time: a sortable table (each order's share as
+  accent badges; Cost to buy, Cost to build, and Build saves in ISK and
+  in percent — headings that say what the figure is), then two folded
+  parts (`details.prebuildpart`): every job that
+  builds those items from raws, in steps, and the materials those jobs
+  buy, with ONE Multibuy textarea as on the Buy tab. With nothing short
+  the section says so in a sentence instead of showing empty tables.
 - **Compressed sourcing (v1.25):** the accent `compressed` badge marks a
   compressed ore / moon ore / gas bought to be reprocessed (Buy list, Chain,
   the Profit breakdown's blended-cost lines); a covered raw carries an accent
@@ -564,9 +639,10 @@ gets a single re-login line and its per-feed rows are folded into it.
   center pill links (Slate Dim → Frost on hover, Signal Teal fill when
   active); right-aligned mono status readouts (ESI / PX / SDE / CORP ages,
   amber when stale).
-- **Tab order:** Dashboard · Pipelines · Planning · Invention · Index Runs ·
-  Ledger · ESI · Settings — define, plan, run, sell, then the configuration
-  pair (Ledger added v1.27.0).
+- **Tab order:** Dashboard · Pipelines · Planning · Invention · Special
+  Orders · Index Runs · Ledger · Net Worth · ESI · Settings — define, plan,
+  run, sell, then the configuration pair (Ledger added v1.27.0, Net Worth
+  v1.32.0, Special Orders with schema 16).
 - **Subnav:** folder-tab bar under the pagehead — 6px top radii, transparent
   until active (Void Panel fill + hairline sides), for views within a page.
   The Ledger's **window subnav** (7 days · 30 days · 90 days · All) is the
@@ -597,7 +673,9 @@ click.
 `dialog#confirm` (2026-09-01): every destructive or irreversible submit —
 Mark executed, Reopen run, Discard run, Delete pipeline, Clear all
 pipelines, Remove character — declares `data-confirm="…question…"` on its
-form and is guarded by one shared native `<dialog>` in base.html, styled
+form (or, on a form with several submit buttons, on the one button that
+needs it: the Special Orders order form's `mark delivered` and `reopen`)
+and is guarded by one shared native `<dialog>` in base.html, styled
 like the breakdown dialogs. The confirm button borrows the submitting
 button's label and tone (danger stays danger, primary stays primary);
 Cancel takes focus first, Escape cancels, focus returns to the button on

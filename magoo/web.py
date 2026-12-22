@@ -44,6 +44,7 @@ from . import (
     engine,
     esi,
     holds,
+    industry,
     ledger,
     market,
     networth,
@@ -259,6 +260,19 @@ def _unmet_qty(i) -> int:
     return max(0, (i["deficit_qty"] or 0) - covered)
 
 
+def _ready_qty(i, key: str = "order_ready_qty") -> int:
+    """Units of a plan row that the special orders' build-ahead list
+    brings ("To have ready by index N" — user ruling 2026-12-20: they are
+    off the run's Buy list, and the plan counts on them all the same) or,
+    under another `key`, their part of the row's fill. 0 on a row that
+    does not carry the column: a steady-state row, a hand-built one, a
+    run planned before the ruling."""
+    try:
+        return int(i[key] or 0) if key in i.keys() else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def _run_pool(run, column: str, fallback: int) -> int:
     """The slot pool a persisted run was planned against (v1.27.1,
     schema 11), or the settings' pool for a run planned before it was
@@ -329,8 +343,15 @@ def _install_context(ref, settings_, items) -> dict:
             continue
         # Units no stored sell order held are not bought (the unsourced
         # badge) — the engine leaves them out of availability.
-        unsourced = col(i, "unfilled_qty") or 0
+        # (unfilled_qty is the fill of everything arriving on the row:
+        # the Buy list's units and what the orders' build-ahead list
+        # brings. Only the Buy list's own part comes off: the list is to
+        # be bought OR built ahead, so the plan counts on all of it —
+        # _final_availability)
+        ready_unsourced = _ready_qty(i, "order_ready_unfilled_qty")
+        unsourced = max(0, (col(i, "unfilled_qty") or 0) - ready_unsourced)
         bought = (i["recommended_buy_qty"] or 0) - unsourced
+        ready = _ready_qty(i)
         covered = col(i, "compressed_covered_qty") or 0
         short.append(
             {
@@ -341,10 +362,12 @@ def _install_context(ref, settings_, items) -> dict:
                 "in_jobs": i["in_progress_qty"] or 0,
                 "bought": bought,
                 "unsourced": unsourced,
+                "ready": ready,
                 "covered": covered,
                 "available": (i["on_hand_qty"] or 0)
                 + (i["in_progress_qty"] or 0)
                 + bought
+                + ready
                 + covered,
                 "short": units,
                 "limits": limits.get(i["type_id"], []),
@@ -593,7 +616,18 @@ def _buy_context(rows, ref=None) -> dict:
     # its whole quantity on its buy_venue. One Multibuy block per venue.
     def venue_split(i) -> tuple[int, int]:
         if "hub_buy_qty" in i.keys() and i["hub_buy_qty"] is not None:
-            return int(i["hub_buy_qty"] or 0), int(i["structure_buy_qty"] or 0)
+            # ... less what the special orders' build-ahead list brings
+            # of this fill (user ruling 2026-12-20): those units are off
+            # the Buy list and its Multibuy — the row's own figures stay
+            # the fill of both, which the order's cost reads.
+            return (
+                max(0, int(i["hub_buy_qty"] or 0) - _ready_qty(i, "order_ready_hub_qty")),
+                max(
+                    0,
+                    int(i["structure_buy_qty"] or 0)
+                    - _ready_qty(i, "order_ready_structure_qty"),
+                ),
+            )
         qty = int(i["recommended_buy_qty"] or 0)
         if i["buy_venue"] == store.BUY_VENUE_STRUCTURE:
             # v1.26.1: a single-quote structure row whose ladder held
@@ -616,7 +650,10 @@ def _buy_context(rows, ref=None) -> dict:
     # engine folds a remainder into the Jita quantity only when Jita's
     # stored book was truncated at HUB_LADDER_MAX_RUNGS, so its real book
     # continues) — invariant hub_buy_qty + structure_buy_qty +
-    # unfilled_qty == recommended_buy_qty. The single-quote case (a
+    # unfilled_qty == recommended_buy_qty + order_ready_qty (the units
+    # the orders' build-ahead list brings are priced in the same fill;
+    # their part of each figure is order_ready_hub_qty / _structure_qty
+    # / _unfilled_qty, taken off here). The single-quote case (a
     # structure row whose ladder held fewer units beating Jita than the
     # plan buys) is no badge at all: venue_split above sends the rest to
     # Jita, so the venue cell and Multibuy show it as a split.
@@ -625,7 +662,7 @@ def _buy_context(rows, ref=None) -> dict:
         for i in buys
         if "hub_buy_qty" in i.keys()
         and i["hub_buy_qty"] is not None
-        and (i["unfilled_qty"] or 0) > 0
+        and (i["unfilled_qty"] or 0) - _ready_qty(i, "order_ready_unfilled_qty") > 0
     }
     # v1.25 compressed sourcing: the compressed buy rows (what each is
     # for, decoded), the raws they part-cover, and compressed rows whose
@@ -672,6 +709,10 @@ def _buy_context(rows, ref=None) -> dict:
         split_buys=split_buys,
         venue_qty=venue_qty,
         unsourced=unsourced,
+        # User ruling 2026-12-20: the rows this plan counts on from the
+        # special orders' build-ahead list — on no Buy list, in no total
+        # above.
+        order_ready=[i for i in rows if _ready_qty(i) > 0],
         # Plan-time provenance of price_snapshot: which bought inputs were
         # priced from a region-wide fallback.
         region_wide={i["type_id"] for i in buys if i["price_region_wide"]},
@@ -1738,6 +1779,1244 @@ def _records_from_lines(purchases, names, ref, in_plan, structure_label) -> list
 _DECIDED_ACTIONS = ("build", "buy", "both")
 
 
+# -- special orders (schema 16, user rulings 2026-12-17) ---------------------
+
+_ORDER_ROLE_WORDS = {
+    "hull": "the hull job — {qty} unit{s}, {jobs} job{js}",
+    "build": "{qty} built for it — {jobs} job{js}, used in index {need}",
+    "own": "{qty} it had built in an earlier run, used now",
+    "spare": "{qty} taken from stock no standard line needs",
+    "stock": "{qty} taken from working stock — the date forces it; the pipelines' jobs that run short wait and the stock is rebuilt",
+    "buy": "{qty} bought for it",
+    # (user ruling 2026-12-20: what the date forces is on the Special
+    # Orders tab's build-ahead list, not on the run's Buy list)
+    "ready": "{qty} to have ready for it — on the Special Orders tab's list "
+             "(buy {them} or build {them} ahead), not on this run's Buy list",
+    # (second check 2026-12-20: of a date-forced share, the units a job
+    # started this cycle is already bringing — off that list)
+    "building": "{qty} in build for it — a job started since this index was "
+                "first planned is bringing {them}, so {they} off the Special "
+                "Orders tab's list",
+    # (third check 2026-12-20: ... the units bought from that list and
+    # landed — the tag went on sending the user to buy them — and, on a
+    # run that is no longer open, the record of the whole share)
+    "landed": "{qty} bought for it from the To have ready list (landed)",
+    # (fourth check 2026-12-20: an order saved or ↻ Recalculate since
+    # the run was planned — the share is no longer what the schedule
+    # asks, and nothing of it can be read off the list)
+    "stale": "{qty} it was to have ready when this run was last planned — "
+             "the orders' schedule has been worked out again since: "
+             "▶ Update stock",
+    "counted": "{qty} it had to have ready — from the Special Orders tab's "
+               "list for that index, not from this run's Buy list",
+    "raw": "{qty} of this purchase",
+    "held": "{qty} of the spare stock kept for it until index {need}",
+}
+
+
+def _order_role_words(role: str, qty, jobs, need_run, started=0, forced=False,
+                      split=None) -> str:
+    """What a line does on a row, in words. A date-forced share ('buy',
+    `forced`) is on the build-ahead list, not the Buy list — and `split`
+    says where its units stand on the OPEN run: (in build, still to have
+    ready) of the units not yet inside the line's hull jobs; the rest
+    was bought from the list and has landed. None on a run that is no
+    longer open: the share is a record of what its plan counted on.
+    "stale": the schedule has been worked out again since the run was
+    planned and no longer carries this share."""
+    def said(key: str, units: int) -> str:
+        return _ORDER_ROLE_WORDS[key].format(
+            qty=f"{units:,}", them="them" if units != 1 else "it",
+            they="they are" if units != 1 else "it is",
+        )
+
+    if role == "buy" and forced:
+        live = max(0, int(qty) - int(started or 0))
+        if split is None:
+            words = said("counted", int(qty))
+        elif split == "stale":
+            words = said("stale", int(qty))
+        else:
+            building = max(0, min(int(split[0] or 0), live))
+            ready = max(0, min(int(split[1] or 0), live - building))
+            parts = [
+                said(key, units)
+                for key, units in (
+                    ("building", building), ("ready", ready),
+                    ("landed", live - building - ready),
+                )
+                if units > 0
+            ]
+            # (everything inside the hull jobs already: the share itself)
+            words = "; ".join(parts) or said("landed", int(qty))
+    else:
+        words = _ORDER_ROLE_WORDS.get(role, role).format(
+            qty=f"{int(qty):,}", s="" if qty == 1 else "s",
+            jobs=jobs, js="" if jobs == 1 else "s", need=need_run,
+        )
+    # Hull jobs of the line already in build this cycle (second check
+    # 2026-12-19: the tag went on saying "bought for it" and "the hull
+    # job — 40 units" for hulls ESI shows installed).
+    started = int(started or 0)
+    if started > 0 and role == "hull":
+        words += (
+            " — all already in build" if started >= int(qty)
+            else f" — {started:,} already in build"
+        )
+    elif started > 0:
+        words += (
+            " (all inside its hull jobs already in build)" if started >= int(qty)
+            else f" ({started:,} inside its hull jobs already in build)"
+        )
+    return words
+
+
+def _order_tags(conn, index_run_id: int) -> dict[int, list[dict]]:
+    """{type_id: [{order, tag, line_id, words, jobs, buys, draws: bool}]}
+    — the special orders with a share of each of a run's plan rows, one
+    entry per order line, for the tag on the Industry Jobs, Buy and
+    Stockpile rows. `tag` is the badge's text — the order's nickname, or
+    its name where it has none (user ruling 2026-12-17) — `order` the
+    full name for the tooltip, and `words` what the line does on that
+    row."""
+    tags: dict[int, dict[int, dict]] = {}
+    # Where the units of a date-forced share stand, on the OPEN run: the
+    # build-ahead list as last stored says what is still to have ready
+    # (its `short`, line by line) and what a job started this cycle is
+    # already bringing (its `in_build`, handed to the lines in priority
+    # order, as the list nets them); the rest of the share was bought
+    # from the list and has landed. Second and third check 2026-12-20:
+    # the tag went on sending the user to the list for units in build,
+    # and for units already bought. A run that is no longer open — or a
+    # list stored for another index — says nothing of where they stand:
+    # its shares are a record.
+    run = conn.execute(
+        "SELECT r.run_number, r.status, "
+        "(SELECT MAX(index_run_id) FROM index_run) AS newest "
+        "FROM index_run r WHERE r.index_run_id = ?",
+        (index_run_id,),
+    ).fetchone()
+    live = (
+        run is not None and run["status"] != "complete"
+        and run["newest"] == index_run_id
+    )
+    split: dict[tuple, object] = {}
+    stored = store.order_prebuild(conn) if live else None
+    if stored is not None and stored.get("run_number") != run["run_number"]:
+        live = False  # (a list for another index says nothing of this run)
+    if live:
+        # (no list at all: nothing is short and nothing in build — the
+        # shares' units have all landed)
+        stored = stored or {}
+        building = {
+            int(row["type_id"]): int(row["qty"]) for row in stored.get("in_build") or ()
+        }
+        ready = {
+            (int(line_id), int(row["type_id"]), int(row["need_run"])): int(units)
+            for row in stored.get("short") or ()
+            for line_id, units in (row.get("lines") or {}).items()
+        }
+        # What the orders' schedule asks of this run NOW (the forward
+        # ledger): a share it no longer carries was planned before an
+        # order save or a ↻ Recalculate, and the stored list — worked
+        # out with the newer schedule — says nothing about it.
+        asked = {
+            (row["line_id"], row["type_id"], row["need_run"], int(row["qty"]))
+            for row in store.order_commitments(conn)
+            if row["role"] == "buy" and row["run_number"] == run["run_number"]
+        }
+        for row in conn.execute(
+            "SELECT a.line_id, a.need_run, a.qty, a.started_qty, i.type_id "
+            "FROM index_run_item_order a "
+            "JOIN index_run_item i USING (index_run_item_id) "
+            "JOIN special_order_line l ON l.line_id = a.line_id "
+            "WHERE i.index_run_id = ? AND a.role = 'buy' AND a.forced = 1 "
+            "ORDER BY l.target_run_number, l.order_id, a.line_id",
+            (index_run_id,),
+        ):
+            key = (row["line_id"], row["type_id"], row["need_run"])
+            if (*key, int(row["qty"])) not in asked:
+                split[key] = "stale"
+                continue
+            units = int(row["qty"]) - int(row["started_qty"] or 0)
+            coming = max(0, min(units, building.get(row["type_id"], 0)))
+            if coming:
+                building[row["type_id"]] -= coming
+            split[key] = (coming, max(0, min(units - coming, ready.get(key, 0))))
+    for row in conn.execute(
+        "SELECT a.line_id, a.role, a.need_run, a.qty, a.jobs, a.started_qty, "
+        "a.forced, "
+        f"i.type_id, o.name AS order_name, {store.ORDER_TAG_SQL} AS order_tag "
+        "FROM index_run_item_order a "
+        "JOIN index_run_item i USING (index_run_item_id) "
+        "JOIN special_order_line l ON l.line_id = a.line_id "
+        "JOIN special_order o ON o.order_id = l.order_id "
+        "WHERE i.index_run_id = ? ORDER BY o.order_id, a.line_id, a.role",
+        (index_run_id,),
+    ):
+        tag = tags.setdefault(row["type_id"], {}).setdefault(
+            row["line_id"],
+            {"order": row["order_name"], "tag": row["order_tag"],
+             "line_id": row["line_id"],
+             "words": [], "jobs": False, "buys": False, "draws": False},
+        )
+        tag["words"].append(
+            _order_role_words(
+                row["role"], row["qty"], row["jobs"], row["need_run"],
+                row["started_qty"], bool(row["forced"]),
+                split.get((row["line_id"], row["type_id"], row["need_run"]), (0, 0))
+                if live else None,
+            )
+        )
+        tag["jobs"] = tag["jobs"] or row["role"] in ("hull", "build")
+        tag["buys"] = tag["buys"] or row["role"] in ("buy", "raw", "stock")
+        # (a job of the line DRAWS the row's item in this run — the
+        # deficit dialog names whose draw a final builds beyond its wave)
+        tag["draws"] = tag["draws"] or row["role"] in ("own", "spare", "stock", "buy")
+    return {
+        type_id: [
+            {**tag, "words": "; ".join(tag["words"])} for tag in by_line.values()
+        ]
+        for type_id, by_line in tags.items()
+    }
+
+
+def _order_line_view(conn, ref, settings_, line, run_number, started, shares,
+                     ledger, runs, today, quote, invention) -> dict:
+    """One order line as the Special Orders tab shows it. Every blueprint
+    figure on it is the line's own (user ruling 2026-12-18): nothing is
+    read from a pipeline that makes the same hull."""
+    type_id = line["type_id"]
+    info = ref.type_info(type_id)
+    quantity = int(line["quantity"])
+    done = min(quantity, started.get(line["line_id"], 0))
+    is_open = line["order_status"] == "open"
+    cost = costing.order_line_cost(conn, ref, settings_, line, today)
+    sale = line["sale_price_isk"] if line["sale_price_isk"] is not None else quote
+    profit = sale - cost.total if sale is not None else None
+    mode = engine.order_blueprint_mode(ref, line)
+    choice = engine.order_invention_choice(conn, ref, line)
+    # (a hull the game data no longer builds keeps its row: 0 / 0)
+    me, te = engine.order_me_te(conn, ref, line)
+
+    # The stages, run by run: what each planned run recorded, then the
+    # forward ledger for the runs still ahead.
+    by_run: dict[int, dict] = {}
+
+    def stage(row, state) -> None:
+        entry = by_run.setdefault(
+            row["run_number"],
+            {"run": row["run_number"], "state": state, "roles": {}, "jobs": {}},
+        )
+        role = entry["roles"].setdefault(row["role"], [])
+        role.append((ref.type_info(row["type_id"]).name, int(row["qty"])))
+        if row["role"] in ("hull", "build") and row["jobs"]:
+            activity = (
+                ref.blueprint_for_product(row["type_id"]).activity_id
+                if ref.blueprint_for_product(row["type_id"]) else None
+            )
+            entry["jobs"][activity] = entry["jobs"].get(activity, 0) + int(row["jobs"])
+
+    for row in shares:
+        if row["role"] == "held":
+            continue  # a claim kept for a later index: listed there
+        run = runs.get(row["run_number"])
+        if run is not None:
+            stage(row, "executed" if row["run_status"] == "complete" else "open")
+    # A run the ledger dates stages in but whose plan holds none of the
+    # line's yet: a run still ahead, or the open run before its next
+    # ▶ Update stock ("pending" — saving an order never re-plans a run).
+    planned_runs = set(by_run)
+    for row in ledger:
+        if row["run_number"] not in planned_runs:
+            run = runs.get(row["run_number"])
+            stage(
+                row,
+                "pending" if run is not None and run["status"] != "complete"
+                else "ahead",
+            )
+    stages = [by_run[number] for number in sorted(by_run)]
+    for entry in stages:
+        entry["mfg_jobs"] = entry["jobs"].get(config.ACTIVITY_MANUFACTURING, 0)
+        entry["reaction_jobs"] = entry["jobs"].get(config.ACTIVITY_REACTION, 0)
+
+    warnings = [
+        tuple(w) for w in json.loads(line["warnings"] or "[]")
+    ] if is_open and done < quantity else []
+    if cost.bpc_missing:
+        warnings.append(
+            ("bpc", "no BPC cost entered — the profit excludes the blueprint copy")
+        )
+    if cost.invention_unresolved:
+        warnings.append(
+            ("bpc", "this hull has more than one invention source — pick one; "
+                    "until then the profit excludes the blueprint")
+        )
+    if cost.missing_prices:
+        warnings.append(
+            ("prices", f"{cost.missing_prices} cost line"
+                       f"{'s have' if cost.missing_prices != 1 else ' has'} no price "
+                       "on record (counted as 0) — refresh prices")
+        )
+    if cost.thin:
+        names = sorted(ref.type_info(type_id).name for type_id in cost.thin)
+        shown = ", ".join(names[:4]) + (
+            f" and {len(names) - 4} more" if len(names) > 4 else ""
+        )
+        warnings.append(
+            # (no unit count: the shortfall is the whole plan's — the
+            # orders' units and the pipelines' — and read as this
+            # line's own; third check 2026-12-19)
+            ("depth", f"the order books hold fewer units than the plans "
+                      f"have to buy of {shown} (the orders' units and the "
+                      "pipelines' own) — the units past the books are "
+                      "priced at the last order on them, so this cost is "
+                      "a floor")
+        )
+    demand = invention.get(line["line_id"])
+    if demand is not None and demand["too_close"]:
+        warnings.append(
+            ("invention", f"needs {demand['copies']} invented cop"
+                          f"{'ies' if demand['copies'] != 1 else 'y'} by index "
+                          f"{demand['needed_by']} and none is on hand — too close "
+                          "to invent in time")
+        )
+
+    scheduled = line["scheduled_run_number"]
+    first = stages[0]["run"] if stages else None
+    # Hull jobs of the line ESI shows installed in the cycle still open:
+    # what the open run's record marks as in build (executed runs' are
+    # in `started`).
+    in_build = sum(
+        int(row["started_qty"] or 0) for row in shares
+        if row["role"] == "hull" and row["run_status"] != "complete"
+    )
+    if line["order_status"] != "open":
+        status = (line["order_status"], "good" if line["order_status"] == "delivered" else "")
+    elif done >= quantity:
+        status = ("hull jobs started", "good")
+    elif line["scheduled_at"] is None:
+        status = ("not scheduled", "warn")
+    elif scheduled is not None and scheduled <= run_number and in_build >= quantity - done:
+        status = ("hull jobs in build", "good")
+    elif scheduled is not None and scheduled <= run_number and in_build:
+        status = (f"{in_build} of {quantity - done} in build", "accent")
+    elif scheduled is not None and scheduled <= run_number:
+        status = ("hull due this index", "accent")
+    elif any(e["run"] <= run_number for e in stages):
+        status = ("in production", "accent")
+    else:
+        status = ("scheduled", "")
+    return {
+        "line": line,
+        "name": info.name,
+        "quantity": quantity,
+        "started": done,
+        "in_build": in_build,
+        "outstanding": quantity - done,
+        "is_open": is_open,
+        "status": status,
+        "first_run": first,
+        "stages": stages,
+        "warnings": warnings,
+        "cost": cost,
+        "sale": sale,
+        "sale_is_quote": line["sale_price_isk"] is None,
+        "quote": quote,
+        "profit": profit,
+        "margin_pct": (
+            profit / cost.total * 100 if profit is not None and cost.total else None
+        ),
+        "line_cost": cost.total * quantity,
+        "line_sale": sale * quantity if sale is not None else None,
+        "line_profit": profit * quantity if profit is not None else None,
+        "mode": mode,
+        "mode_auto": not line["blueprint_mode"],
+        "bpc_runs": engine.order_bpc_runs(conn, ref, line),
+        "invention": demand,
+        "choice": choice,
+        "sources": (
+            ref.invention_sources_for_product(type_id) if mode == "invented" else ()
+        ),
+        "me": me,
+        "te": te,
+        # The Invention cell, as on the Pipelines page (user ruling
+        # 2026-12-17): None for a hull with no invention source.
+        "inv": _order_invention_cell(ref, line, mode, choice),
+        "invented": mode == "invented",
+        # 'excl. BPC' on the row only where no warning badge beside it
+        # already says the blueprint cost is missing.
+        "flag_excl": cost.excludes_blueprint
+        and not any(code == "bpc" for code, _text in warnings),
+    }
+
+
+def _order_invention_cell(ref, line, mode, choice) -> dict | None:
+    """What a hull line's Invention cell shows — the Pipelines page's
+    two selects: the decryptor ('off', 'none' = no decryptor, or a
+    decryptor's type id) and, for a hull with more than one source, the
+    relic or blueprint it is invented from. The shown source is the
+    stored choice, else the first (highest-chance) one, so a plain
+    decryptor change always posts a source that resolves."""
+    sources = ref.invention_sources_for_product(line["type_id"])
+    if not sources:
+        return None
+    shown = (
+        choice[0] if choice is not None
+        else ref.invention_source_for_product(
+            line["type_id"], line["invention_source_blueprint_id"]
+        )
+    ) or sources[0]
+    return {
+        "sources": (
+            [
+                {
+                    "value": str(s.t1_blueprint_id),
+                    "label": ref.type_info(s.t1_blueprint_id).name,
+                }
+                for s in sources
+            ]
+            if len(sources) > 1 else []
+        ),
+        "current_source": str(shown.t1_blueprint_id),
+        "current": (
+            "off" if mode != "invented"
+            else (str(line["decryptor_type_id"]) if line["decryptor_type_id"] else "none")
+        ),
+        "t1_name": ref.type_info(shown.t1_blueprint_id).name,
+    }
+
+
+_PREBUILD_BUY_WORDS = {
+    "raw": "raw material",
+    "market": "cheaper to buy than to build",
+    "bought": "never built by the plan",
+}
+
+
+def _margin_pct(profit, cost) -> float | None:
+    """Profit ÷ cost, percent — the margin every profit view of the app
+    shows (costing / ledger `margin_pct`); None where there is no cost."""
+    return profit / cost * 100 if cost else None
+
+
+def _build_saving_pct(buy, build) -> float | None:
+    """How much less building costs than buying, as a percent of the BUY
+    cost: (buy − build) ÷ buy. Negative where building costs more; None
+    where either figure is missing or nothing is bought."""
+    if buy is None or build is None or buy <= 0:
+        return None
+    return (buy - build) / buy * 100
+
+
+def _target_options_view(order) -> list[dict]:
+    """An open order's target what-if as its section shows it: the rows
+    engine._order_target_options stored, the order's own index marked,
+    and each row's change over ALL open orders against it. Empty for a
+    closed order and where no schedule has been worked out for it."""
+    raw = _row_value(order, "target_options")
+    if order["status"] != "open" or not raw:
+        return []
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        return []
+    if not rows:
+        return []
+    # (an order whose target has passed is scheduled in the run being
+    # planned — the first row)
+    target = max(int(order["target_run_number"] or 0), int(rows[0]["target"]))
+    now = next((row for row in rows if row["target"] == target), None)
+    return [
+        {
+            **row,
+            "current": row is now,
+            "change": row["all"] - now["all"] if now is not None else None,
+        }
+        for row in rows
+    ]
+
+
+def _order_in_build_view(conn, ref) -> list[dict]:
+    """What the stored build-ahead list left out because a job started
+    this cycle is already bringing it (engine._order_prebuild's
+    `in_build`): [{name, qty}] — named under the list, so an item that
+    leaves it while it is being built ahead is not a riddle."""
+    plan = store.order_prebuild(conn)
+    if plan is None:
+        return []
+    return sorted(
+        (
+            {"name": ref.type_info(row["type_id"]).name, "qty": row["qty"]}
+            for row in plan.get("in_build") or ()
+        ),
+        key=lambda row: row["name"],
+    )
+
+
+def _order_prebuild_view(conn, ref, lines) -> dict | None:
+    """The build-ahead list as the Special Orders page shows it — read
+    from what the last schedule stored (engine._order_prebuild), nothing
+    computed here but names and each item's split by ORDER. `lines`:
+    {line_id: special_order_line row}. None where the open orders are
+    short of nothing (a list kept only for what is in build —
+    _order_in_build_view — is short of nothing)."""
+    plan = store.order_prebuild(conn)
+    if plan is None or not plan.get("short"):
+        return None
+
+    def name(type_id: int) -> str:
+        return ref.type_info(type_id).name
+
+    short = []
+    for row in plan["short"]:
+        by_order: dict[str, int] = {}
+        for line_id, qty in row["lines"].items():
+            line = lines.get(int(line_id))
+            tag = line["order_tag"] if line is not None else "a closed order"
+            by_order[tag] = by_order.get(tag, 0) + qty
+        buy, build = row["buy_isk"], row["build_isk"]
+        short.append(
+            {
+                **row,
+                "name": name(row["type_id"]),
+                "orders": sorted(by_order.items(), key=lambda kv: (-kv[1], kv[0])),
+                "saving": buy - build if buy is not None and build is not None else None,
+                "saving_pct": _build_saving_pct(buy, build),
+            }
+        )
+    short.sort(key=lambda r: (r["need_run"], -(r["buy_isk"] or 0.0), r["name"]))
+    jobs = [
+        {
+            **job,
+            "name": name(job["type_id"]),
+            "activity": (
+                "reaction" if job["activity_id"] == config.ACTIVITY_REACTION
+                else "manufacturing"
+            ),
+            "short": job["type_id"] in {row["type_id"] for row in plan["short"]},
+        }
+        for job in plan["jobs"]
+    ]
+    buys = sorted(
+        (
+            {**buy, "name": name(buy["type_id"]), "why": _PREBUILD_BUY_WORDS[buy["kind"]]}
+            for buy in plan["buys"]
+        ),
+        key=lambda b: (-(b["isk"] or 0.0), b["name"]),
+    )
+    return {
+        "run_number": plan["run_number"],
+        "need_runs": sorted({row["need_run"] for row in short}),
+        "computed_at": plan["computed_at"],
+        "short": short,
+        # User ruling 2026-12-20: these items are on no run's Buy list —
+        # one paste block of the ones the market sells, for buying them
+        # rather than building them ahead.
+        "short_multibuy": "\n".join(
+            f"{row['name']} {row['qty']}" for row in short if row["buy_isk"] is not None
+        ),
+        "short_buyable": sum(1 for row in short if row["buy_isk"] is not None),
+        "jobs": jobs,
+        "buys": buys,
+        "steps": plan["steps"],
+        "hours": plan["hours"],
+        # Job time summed over every job: the slot time the builds take,
+        # however many slots it is spread over.
+        "slot_hours": sum(job["runs"] * job["hours_per_run"] for job in plan["jobs"]),
+        "job_count": sum(job["jobs"] for job in plan["jobs"]),
+        "buy_isk": plan["buy_isk"],
+        "build_isk": plan["build_isk"],
+        # Over the items that have both figures, so a no-market item (it
+        # can only be built) does not read as a saving of nothing.
+        "saving_isk": sum(r["saving"] for r in short if r["saving"] is not None),
+        "saving_pct": _build_saving_pct(
+            sum(r["buy_isk"] for r in short if r["saving"] is not None),
+            sum(r["build_isk"] for r in short if r["saving"] is not None),
+        ),
+        "unpriced": plan["unpriced"],
+        "buys_isk": sum(buy["isk"] or 0.0 for buy in buys),
+        "buys_unpriced": sum(1 for buy in buys if buy["isk"] is None),
+        # ONE paste block: every input is bought before the first step.
+        "multibuy": "\n".join(f"{buy['name']} {buy['qty']}" for buy in buys),
+    }
+
+
+def _update_saw_sitting(conn, index_run_id: int) -> bool:
+    """Does the newest ESI update show a job started inside the buying
+    cycle of `index_run_id` (an executed run)? Then the hangar it read
+    is the one the sitting left — at least in part: jobs installed
+    after that update are not in it, and nothing here can know."""
+    window = next(
+        (w for w in buying.buying_windows(conn) if w.index_run_id == index_run_id),
+        None,
+    )
+    state = store.latest_esi_snapshot(conn)
+    if window is None or state is None or window.hi is None:
+        return False
+    for starts in (state.get("job_starts") or {}).values():
+        for pair in starts or ():
+            try:
+                when = costing._when(pair[0])
+            except (TypeError, IndexError):
+                continue
+            if when is not None and window.lo < when <= window.hi:
+                return True
+    return False
+
+
+def _schedule_prices(conn, open_run) -> dict | None:
+    """The prices the orders' schedule is worked out at while a run is
+    open: that run's saved price set (the decisions ▶ Update stock
+    keeps) — {'run_number', 'priced_at', 'moved'} — or None where a
+    schedule is worked out at today's prices (no run open, or a run
+    with no readable set). `moved`: the price cache has been refreshed
+    since the set was saved, so the page's ESTIMATES (today's prices)
+    and the schedule (the run's) are on two price sets (third check
+    2026-12-19: nothing on the page said so)."""
+    if open_run is None:
+        return None
+    saved = store.run_price_set(conn, open_run["index_run_id"])
+    if saved is None:
+        return None
+    # A set engine.with_price_inputs refuses — another format, or a
+    # malformed document — is not used either: the schedule is then
+    # worked out at today's prices (_at_run_prices), and nothing here
+    # may say otherwise.
+    try:
+        engine.with_price_inputs(
+            engine.Snapshot(on_hand={}, in_progress={}, slots_available={}, prices={}),
+            saved["payload"],
+        )
+    except ValueError:
+        return None
+    settings = store.get_settings(conn)
+    _n, latest = market.price_cache_state(
+        conn, settings.price_region_id, settings.price_source
+    )
+    priced = store.utc_text(saved["priced_at"])
+    cached = store.utc_text(latest) if latest else None
+    return {
+        "run_number": open_run["run_number"],
+        "priced_at": saved["priced_at"],
+        "moved": bool(priced and cached and cached > priced),
+    }
+
+
+def _order_hull_state(conn, ref, lines) -> dict[int, dict]:
+    """{order_id: {"gone": [(hull name, units, sure, [other orders])],
+    "in_build": [(hull name, units)], "finished": units}} — what the last ESI update shows
+    of the hulls the plan sets aside for each OPEN order: the ones
+    executed runs started for its lines (ruling E: its ships until it
+    is marked delivered). `lines`: {order_id: its special_order_line
+    rows}.
+
+    Second check 2026-12-20: handed over and not marked delivered, an
+    order goes on reserving its hulls — no job may draw that many of the
+    type, another order's line built from that hull waits, and the row
+    makes them again — and no page said so. `gone` is the badge on the
+    order, `in_build` the question "mark delivered" asks first.
+
+    * `in_build`, line by line, from the jobs of the run that started
+      the line's hulls: at most the line's started units, and at most
+      what the jobs of ITS run's buying window still have running —
+      less that run's stage jobs of the type (the job record, where the
+      logged pulls cover the window). Two ORDERS whose hulls started
+      in one run are each given all of it (an order's own lines of the
+      hull share it); it may be a pipeline's job of the same sitting —
+      the question is only asked, never answered for the user. With no
+      job record for the run, what is in build of the type at all, once
+      the hangar and the other lines' jobs are counted.
+    * `gone`, per hull TYPE: of the hulls the open orders have out of
+      their jobs, how many the hangar does not hold. It is the least
+      that can have left (a pipeline's own finished hulls of the type,
+      or another line's stage hulls, stand in for missing ones). WHOSE
+      they are cannot be known — the hulls of two orders are the same
+      item — so every open order with finished hulls of the type shows
+      the shortfall, up to its own number (`units`), with what of it
+      must be its own whoever the hangar's hulls belong to (`sure`: its
+      finished hulls less ALL the hangar holds of the type) and the
+      other orders the rest may belong to. Every count is a FLOOR —
+      the badge says "at least" unless every hull the order has out of
+      its jobs (`finished`) is surely gone (sixth check 2026-12-20: "S
+      to N" and "up to N" read N as the most that can have left).
+      Fifth check 2026-12-20: three rules in a row for
+      crediting it to one order (oldest first, the latest sitting's
+      first, …) each told some order that its hulls had left while they
+      stood in the hangar.
+
+    Nothing is read from an ESI update older than the last Mark
+    executed: it shows the hangar from before those hulls were started
+    (a run marked executed ahead of its ESI update would read every hull
+    as gone)."""
+    from . import buying
+
+    state = store.latest_esi_snapshot(conn)
+    executed = costing._when(
+        conn.execute(
+            "SELECT MAX(completed_at) AS at FROM index_run WHERE status = 'complete'"
+        ).fetchone()["at"]
+    )
+    seen = costing._when(state["fetched_at"]) if state else None
+    if seen is None or (executed is not None and seen <= executed):
+        return {}
+    hangar = dict(state["on_hand"])
+    flying = dict(state["in_progress"])
+    # (run, type): what that run's row BUILT of the type as an order
+    # line's STAGE — jobs of the sitting, but no line's hulls
+    # (engine._order_hull_settlement takes the same figure off).
+    staged = store.order_stage_built(conn)
+    windows: dict[int, object] = {}
+    running: dict[tuple[int, int], int | None] = {}
+
+    def still_running(index_run_id: int, type_id: int) -> int | None:
+        """Units of the type the hull jobs started in that run's buying
+        window still have in build — None where the job record does not
+        cover the window."""
+        key = (index_run_id, type_id)
+        if key not in running:
+            if not windows:
+                windows.update(
+                    (w.index_run_id, w) for w in buying.buying_windows(conn)
+                )
+            w = windows.get(index_run_id)
+            if w is None or w.hi is None or not store.jobs_covered(conn, w.lo, w.hi):
+                running[key] = None
+            else:
+                running[key] = max(
+                    0,
+                    sum(
+                        int(job["units"])
+                        for job in store.jobs_in_window(conn, type_id, w.lo, w.hi)
+                        if job["status"] in store.JOB_STATUSES_RUNNING
+                    )
+                    - staged.get(key, 0),
+                )
+        return running[key]
+
+    by_line: dict[int, list] = {}
+    for entry in engine.order_hull_runs(conn):
+        if entry["started"] > 0:
+            by_line.setdefault(entry["line_id"], []).append(entry)
+    by_priority = sorted(
+        (o for o in store.special_orders(conn) if o["status"] == "open"),
+        key=lambda o: (o["target_run_number"] or 0, o["order_id"]),
+    )
+    # One entry per line and run that started hulls of it.
+    entries = [
+        {
+            "order": order["order_id"], "type": line["type_id"],
+            "run_id": entry["index_run_id"], "units": int(entry["started"]),
+            "building": 0, "record": True,
+        }
+        for order in by_priority
+        for line in lines.get(order["order_id"], [])
+        for entry in by_line.get(line["line_id"], ())
+    ]
+    # In build, where the job record speaks for the line's run: at most
+    # what that run's hull jobs of the type still have running. Two
+    # ORDERS whose hulls started in ONE run may each be the one in build
+    # — the record cannot say — so each is given the benefit: once, over
+    # its own lines of the hull (an order may hold two, and each LINE
+    # given all of it read finished hulls as still in build).
+    totals: dict[int, dict[str, int]] = {}
+    running_for: dict[tuple[int, int, int], int] = {}
+    counted: set[tuple[int, int]] = set()
+    for entry in entries:
+        total = totals.setdefault(
+            entry["type"], {"done": 0, "running": 0, "unrecorded": 0}
+        )
+        left = still_running(entry["run_id"], entry["type"])
+        if left is None:
+            entry["record"] = False
+            total["unrecorded"] += entry["units"]
+            continue
+        left = min(left, max(0, flying.get(entry["type"], 0)))
+        if (entry["run_id"], entry["type"]) not in counted:
+            # What the record has running of the type, once per run —
+            # not the orders' credits, which give each of two orders of
+            # one run all of it (sixth check 2026-12-20: netted off what
+            # is in build, the credits left a line of a run with NO job
+            # record nothing in build, and its hulls in build read as
+            # surely gone).
+            counted.add((entry["run_id"], entry["type"]))
+            total["running"] += left
+        key = (entry["order"], entry["run_id"], entry["type"])
+        left = running_for.setdefault(key, left)
+        entry["building"] = min(entry["units"], left)
+        running_for[key] = left - entry["building"]
+        total["done"] += entry["units"] - entry["building"]
+    # Per hull type: what of the orders' hulls is out of its jobs and
+    # not in the hangar. Lines with NO job record for their run: all
+    # that is known is what is in build of the type at all — counted
+    # after the hangar (hulls standing there are not said to be in
+    # build) and after what the record has running in its own runs.
+    short: dict[int, int] = {}
+    for type_id, total in totals.items():
+        held = max(0, hangar.get(type_id, 0))
+        total["unrecorded_building"] = min(
+            max(0, total["unrecorded"] - max(0, held - total["done"])),
+            max(0, flying.get(type_id, 0) - total["running"]),
+        )
+        short[type_id] = max(
+            0,
+            total["done"] + total["unrecorded"]
+            - total["unrecorded_building"] - held,
+        )
+    spare_for: dict[tuple[int, int], int] = {}
+    for entry in entries:
+        if not entry["record"]:
+            key = (entry["order"], entry["type"])
+            spare = spare_for.setdefault(
+                key, totals[entry["type"]]["unrecorded_building"]
+            )
+            entry["building"] = min(entry["units"], spare)
+            spare_for[key] = spare - entry["building"]
+    # What each order has out of its jobs, per type.
+    done: dict[int, dict[int, int]] = {}
+    for entry in entries:
+        mine = done.setdefault(entry["order"], {})
+        mine[entry["type"]] = (
+            mine.get(entry["type"], 0) + entry["units"] - entry["building"]
+        )
+    names = {order["order_id"]: order["name"] for order in by_priority}
+    name = lambda t: ref.type_info(t).name  # noqa: E731
+    out: dict[int, dict] = {}
+    for order in by_priority:
+        in_build: dict[int, int] = {}
+        for entry in entries:
+            if entry["order"] == order["order_id"] and entry["building"]:
+                in_build[entry["type"]] = (
+                    in_build.get(entry["type"], 0) + entry["building"]
+                )
+        gone = []
+        for type_id, units in done.get(order["order_id"], {}).items():
+            missing = min(units, short.get(type_id, 0))
+            if missing <= 0:
+                continue
+            others = sorted(
+                names[other]
+                for other, theirs in done.items()
+                if other != order["order_id"] and theirs.get(type_id, 0) > 0
+            )
+            # What of it must be THIS order's: what it would still miss
+            # if every hull of the type in the hangar were its own.
+            sure = min(missing, max(0, units - max(0, hangar.get(type_id, 0))))
+            gone.append(
+                (name(type_id), missing, sure, others if sure < missing else [])
+            )
+        out[order["order_id"]] = {
+            "gone": sorted(gone),
+            "in_build": sorted((name(t), q) for t, q in in_build.items()),
+            # Every hull the order has out of its jobs, whatever its
+            # type: a count below it is a floor.
+            "finished": sum(done.get(order["order_id"], {}).values()),
+        }
+    return out
+
+
+def _order_hull_books(conn) -> dict[int, tuple[int, int, bool]]:
+    """{line_id: (taken, plain, shared)} — of the hulls executed runs
+    started for each order line (engine.order_hull_runs), the units a
+    pipeline's count takes once the order is cancelled (or deleted), the
+    units no pipeline's does, and whether the taken ones are shared out.
+
+    A pipeline counts a run's hulls only where it has the hull on its
+    books for that run (costing.hull_cost reads its attribution on the
+    run's row — the Profit tab's card and the Index Runs list's figure
+    are that); a hull no pipeline makes, or one whose pipeline was
+    paused or did not exist yet when the run was planned — or has been
+    deleted since — is plain hangar stock (second check 2026-12-21:
+    asked of the pipeline table, a pipeline added after the run made
+    the page promise a count no card shows). Hull jobs started in an
+    EARLIER run are plain too (third check): the settlement credits
+    them in the run that owed the hull, and only where no pipeline's
+    chain held the hull in the run whose window they started in — asked
+    of the due run, they read as the hulls of a pipeline that never
+    counted them.
+
+    `shared`: another pipeline is attributed on the hull's row as well
+    (a second pipeline of the same hull, or one whose chain draws it) —
+    hull_cost then gives each pipeline that MAKES the hull its share of
+    the row's installs, rounded up, and a pipeline whose chain only
+    draws it none: the cards move by a hull more than `taken` (two
+    pipelines of the hull) or by far fewer (a chain's share of the row
+    is on no card).
+
+    While its order is open a line's early hulls still come off the due
+    run's count (costing.hull_cost nets the row's whole order_qty — §11
+    Special orders (9)); at the cancel or the delete the pipeline's own
+    hulls they had kept off come back, a move none of these counts
+    names."""
+    counted = {
+        (row["index_run_id"], row["type_id"]): int(row["drawers"])
+        for row in conn.execute(
+            "SELECT i.index_run_id, i.type_id, "
+            "  (SELECT COUNT(*) FROM index_run_item_pipeline b "
+            "   WHERE b.index_run_item_id = i.index_run_item_id "
+            "   AND COALESCE(b.qty_attributable, 0) > 0) AS drawers "
+            "FROM index_run_item i "
+            "JOIN index_run_item_pipeline a USING (index_run_item_id) "
+            "JOIN pipeline p ON p.pipeline_id = a.pipeline_id "
+            "  AND p.final_product_type_id = i.type_id "
+            "JOIN index_run r ON r.index_run_id = i.index_run_id "
+            "WHERE r.status = 'complete' AND COALESCE(a.qty_attributable, 0) > 0"
+        )
+    }
+    hull_of = {
+        line["line_id"]: line["type_id"] for line in store.special_order_lines(conn)
+    }
+    out: dict[int, tuple[int, int, bool]] = {}
+    for entry in engine.order_hull_runs(conn):
+        line_id, units = entry["line_id"], int(entry["started"])
+        if units <= 0 or line_id not in hull_of:
+            continue
+        early = min(units, int(entry.get("early") or 0))
+        taken, plain, shared = out.get(line_id, (0, 0, False))
+        plain += early
+        key = (entry["index_run_id"], hull_of[line_id])
+        if key in counted:
+            taken += units - early
+            shared = shared or (units > early and counted[key] > 1)
+        else:
+            plain += units - early
+        out[line_id] = (taken, plain, shared)
+    return out
+
+
+def _orders_context(conn, ref, settings_, today, quote_of, invention_rows) -> dict:
+    """Everything the Special Orders tab renders: the orders (open ones
+    first) with their lines, the forward commitments by index, and
+    whether the open run's lists already carry the schedule shown."""
+    run_number = engine.planning_run_number(conn)
+    started = engine.order_started(conn)
+    runs = {
+        row["run_number"]: row
+        for row in conn.execute(
+            "SELECT index_run_id, run_number, status, orders_removed FROM index_run"
+        )
+    }
+    shares: dict[int, list] = {}
+    for row in store.order_run_rows(conn):
+        shares.setdefault(row["line_id"], []).append(row)
+    ledger: dict[int, list] = {}
+    for row in store.order_commitments(conn):
+        ledger.setdefault(row["line_id"], []).append(row)
+    invention = {row["line_id"]: row for row in invention_rows}
+    lines: dict[int, list] = {}
+    for line in store.special_order_lines(conn):
+        lines.setdefault(line["order_id"], []).append(line)
+
+    hull_state = _order_hull_state(conn, ref, lines)
+    books = _order_hull_books(conn)
+
+    orders_out = []
+    for order in store.special_orders(conn):
+        views = [
+            _order_line_view(
+                conn, ref, settings_, line, run_number, started,
+                shares.get(line["line_id"], []), ledger.get(line["line_id"], []),
+                runs, today, quote_of(line["type_id"]), invention,
+            )
+            for line in lines.get(order["order_id"], [])
+        ]
+        priced = [v for v in views if v["line_profit"] is not None]
+        for v in views:
+            # Of the line's started hulls: the ones a pipeline's count
+            # takes when the order is cancelled, and the ones no
+            # pipeline's does (_order_hull_books).
+            taken, plain, shared = books.get(v["line"]["line_id"], (0, 0, False))
+            v["pipeline_hull"] = (
+                "all" if taken and not plain else "some" if taken else "none"
+            )
+            v["books_taken"], v["books_shared"] = taken, shared
+        # The hulls executed runs started for the order, by hull — what
+        # "reopen" would set aside again (every started unit: a quantity
+        # lowered since hands none back).
+        started_hulls: dict[str, int] = {}
+        for line in lines.get(order["order_id"], []):
+            units = started.get(line["line_id"], 0)
+            if units > 0:
+                name = ref.type_info(line["type_id"]).name
+                started_hulls[name] = started_hulls.get(name, 0) + units
+        orders_out.append(
+            {
+                "order": order,
+                "lines": views,
+                "started_hulls": sorted(started_hulls.items()),
+                # ... and of them, the units a cancel puts on a
+                # pipeline's books (and a reopen takes off again).
+                "books_units": sum(
+                    books.get(line["line_id"], (0, 0, False))[0]
+                    for line in lines.get(order["order_id"], [])
+                ),
+                # (two pipelines share a hull's row: the cards move by
+                # each one's share, rounded up — not by that count)
+                "books_shared": any(
+                    books.get(line["line_id"], (0, 0, False))[2]
+                    for line in lines.get(order["order_id"], [])
+                ),
+                # Whether an EXECUTED run recorded anything for the order
+                # (a cancelled order with none has nothing "spent").
+                "has_record": any(
+                    row["run_status"] == "complete"
+                    for line in lines.get(order["order_id"], [])
+                    for row in shares.get(line["line_id"], [])
+                ),
+                "cost": sum(v["line_cost"] for v in views),
+                "sale": sum(v["line_sale"] for v in priced),
+                "profit": sum(v["line_profit"] for v in priced),
+                "unpriced": len(views) - len(priced),
+                "estimate": any(v["cost"].is_estimate for v in views),
+                "excludes_blueprint": any(v["cost"].excludes_blueprint for v in views),
+                # User ruling 2026-12-20: what every index the order
+                # could be moved to would force.
+                "target_options": _target_options_view(order),
+                "warnings": sum(len(v["warnings"]) for v in views),
+                # Of the hulls set aside for the order: the ones the last
+                # ESI update no longer shows ([(name, units, sure, [the
+                # other open orders the rest may belong to])]) and the
+                # ones still in build ([(name, units)]) — open orders
+                # only. `_sure`: what of them must be this order's own;
+                # `_others`: whose the rest may be; `ships_finished`:
+                # every hull the order has out of its jobs.
+                "ships_gone": hull_state.get(order["order_id"], {}).get("gone", []),
+                "ships_gone_units": sum(
+                    units for _name, units, _sure, _others
+                    in hull_state.get(order["order_id"], {}).get("gone", [])
+                ),
+                "ships_gone_sure": sum(
+                    sure for _name, _units, sure, _others
+                    in hull_state.get(order["order_id"], {}).get("gone", [])
+                ),
+                "ships_gone_others": sorted(
+                    {
+                        other
+                        for _name, _units, _sure, others
+                        in hull_state.get(order["order_id"], {}).get("gone", [])
+                        for other in others
+                    }
+                ),
+                "ships_finished": hull_state.get(order["order_id"], {}).get("finished", 0),
+                "ships_in_build": hull_state.get(order["order_id"], {}).get("in_build", []),
+            }
+        )
+    orders_out.sort(
+        key=lambda o: (o["order"]["status"] != "open", -o["order"]["order_id"])
+    )
+    for entry in orders_out:
+        cost = entry["cost"] if not entry["unpriced"] else sum(
+            v["line_cost"] for v in entry["lines"] if v["line_profit"] is not None
+        )
+        entry["margin_pct"] = entry["profit"] / cost * 100 if cost else None
+
+    # The forward ledger by index: the slots and the stock the open
+    # orders commit in the run being planned and in every run after it.
+    names = {
+        line["line_id"]: line["order_name"]
+        for group in lines.values() for line in group
+    }
+    commitments: dict[int, dict] = {}
+    all_rows = [row for rows in ledger.values() for row in rows]
+    for row in all_rows:
+        entry = commitments.setdefault(
+            row["run_number"],
+            {"run": row["run_number"], "mfg_jobs": 0, "reaction_jobs": 0,
+             "builds": 0, "bought": 0, "from_stock": 0, "raws": 0,
+             "buy_isk": 0.0, "unpriced": 0, "orders": set(), "held": 0},
+        )
+        entry["orders"].add(names.get(row["line_id"], "?"))
+        role = row["role"]
+        if role in ("hull", "build"):
+            key = (
+                "reaction_jobs" if row["activity_id"] == config.ACTIVITY_REACTION
+                else "mfg_jobs"
+            )
+            entry[key] += int(row["jobs"])
+            entry["builds"] += 1
+        elif role in ("buy", "raw"):
+            entry["bought" if role == "buy" else "raws"] += 1
+            price = today.prices.get(row["type_id"])
+            if price is None:
+                entry["unpriced"] += 1
+            else:
+                entry["buy_isk"] += price * int(row["qty"])
+        elif role in ("stock", "spare", "own"):
+            entry["from_stock"] += 1
+    # Units held through each run for a later one (the stock side).
+    for entry in commitments.values():
+        run = entry["run"]
+        for row in all_rows:
+            if row["role"] == "build":
+                held = row["run_number"] <= run < row["need_run"]
+            elif row["role"] in ("own", "spare"):
+                held = row["run_number"] > run
+            else:
+                held = False
+            if held:
+                entry["held"] += 1
+    forward = [commitments[number] for number in sorted(commitments)]
+    for entry in forward:
+        entry["orders"] = sorted(entry["orders"])
+
+    # Does the open run's plan already carry what the ledger says is due
+    # in it? Saving an order never re-plans a run (user ruling 2026-12-04).
+    open_run = next(
+        (r for r in runs.values() if r["status"] != "complete"
+         and r["run_number"] == max(runs)), None,
+    ) if runs else None
+    stale = False
+    if open_run is not None:
+        planned = {
+            (row["line_id"], row["type_id"], row["role"], row["need_run"], row["qty"])
+            for rows in shares.values() for row in rows
+            if row["run_number"] == open_run["run_number"]
+        }
+        due = {
+            (row["line_id"], row["type_id"], row["role"], row["need_run"], row["qty"])
+            for row in all_rows if row["run_number"] == open_run["run_number"]
+        } | {
+            # spare stock claimed for a later index: the open run's record
+            # keeps it as 'held' until then
+            (row["line_id"], row["type_id"], "held", row["run_number"], row["qty"])
+            for row in all_rows
+            if row["role"] == "spare" and row["run_number"] > open_run["run_number"]
+        }
+        # ... or still lists an order (or a hull) deleted since it was
+        # planned: the delete cascades away the very shares compared
+        # here, so it leaves a mark on the run instead (review
+        # 2026-12-18 — 254B of purchases stayed on a run's Buy list for
+        # an order that no longer existed, and this banner said nothing).
+        removed = bool(open_run["orders_removed"])
+        stale = planned != due or removed
+    else:
+        removed = False
+    open_lines = [
+        v for o in orders_out if o["order"]["status"] == "open" for v in o["lines"]
+    ]
+    # (the lines a schedule is worked out FOR: still owed a hull. Once
+    # every open line's hulls have started there is nothing to schedule
+    # — nothing is stamped, and nothing here may nag: second check
+    # 2026-12-19)
+    owed = [v for v in open_lines if v["outstanding"] > 0]
+    scheduled_at = max(
+        (v["line"]["scheduled_at"] for v in owed if v["line"]["scheduled_at"]),
+        default=None,
+    )
+    # Is the schedule shown older than what it is worked out from? It is
+    # written by an order save, Recalculate and a plan, and read here as
+    # stored (review 2026-12-18): say so when the index it was worked out
+    # for has since been executed, when an ESI update has come in since
+    # (an update never re-plans anything — user ruling 2026-12-04), or
+    # when an order was saved and the schedule could not be worked out.
+    outdated: list[str] = []
+    needs_update = False
+    if owed:
+        first = min(
+            (row["run_number"] for rows in ledger.values() for row in rows),
+            default=None,
+        )
+        if first is not None and first < run_number:
+            outdated.append(
+                f"it was worked out for index {first}, which has been executed since"
+            )
+        pulled = conn.execute("SELECT MAX(fetched_at) FROM esi_snapshot").fetchone()[0]
+        if scheduled_at and pulled and _stamp(pulled) > _stamp(scheduled_at):
+            outdated.append("an ESI update has come in since it was worked out")
+        # (any order, whatever became of it: a cancel, a delivery or a
+        # deleted hull changes the schedule too, and where the refresh
+        # after it failed the page must go on saying so)
+        # (but not an order just opened, with no hull yet: it has
+        # changed no schedule — third check 2026-12-19. One whose last
+        # hull was deleted has been modified since it was created.)
+        saved = max(
+            (
+                o["order"]["modified_at"] for o in orders_out
+                if o["order"]["modified_at"] and (
+                    o["lines"]
+                    or o["order"]["modified_at"] != o["order"]["created_at"]
+                )
+            ),
+            default=None,
+        )
+        if scheduled_at and saved and _stamp(saved) > _stamp(scheduled_at):
+            outdated.append("an order was saved since it was worked out")
+        elif store.orders_dirty(conn):
+            # (a change no surviving order shows: a whole order deleted,
+            # a run executed or reopened — and the refresh after it failed)
+            outdated.append("a change since could not be worked into it")
+        # Mark executed works the next index's schedule out at once —
+        # from the hangar as the last ESI update saw it, BEFORE the
+        # sitting's installs. Until the next update it counts stock the
+        # sitting used.
+        executed = conn.execute(
+            "SELECT index_run_id, run_number, completed_at FROM index_run "
+            "WHERE status = 'complete' AND completed_at IS NOT NULL "
+            "ORDER BY index_run_id DESC LIMIT 1"
+        ).fetchone()
+        # ... unless that update already showed the sitting's jobs (an
+        # update between the installs and Mark executed: the schedule
+        # was worked out after them — third check 2026-12-19, the
+        # reason was stated as fact whenever no update followed).
+        if (
+            open_run is None and executed is not None
+            and (not pulled or _stamp(pulled) < _stamp(executed["completed_at"]))
+            and not _update_saw_sitting(conn, executed["index_run_id"])
+        ):
+            needs_update = True
+            outdated.append(
+                f"no ESI update has come in since index {executed['run_number']} "
+                "was executed, and the last one shows none of that sitting's "
+                "jobs — the schedule still counts the stock they used"
+            )
+    if not owed and store.orders_dirty(conn) and (
+        ledger or store.order_prebuild(conn)
+    ):
+        # (nothing is owed a hull — a delivered order the open run still
+        # carries — yet a schedule is on record that a change could not
+        # be worked into: third check 2026-12-19)
+        outdated.append("a change since could not be worked into it")
+    return {
+        "orders": orders_out,
+        "run_number": run_number,
+        "open_run": open_run,
+        "stale": stale,
+        "stale_removed": removed,
+        "outdated": outdated,
+        "outdated_needs_update": needs_update,
+        "schedule_prices": _schedule_prices(conn, open_run),
+        "forward": forward,
+        "open_count": sum(1 for o in orders_out if o["order"]["status"] == "open"),
+        "open_profit": sum(
+            o["profit"] for o in orders_out if o["order"]["status"] == "open"
+        ),
+        "open_cost": sum(
+            o["cost"] for o in orders_out if o["order"]["status"] == "open"
+        ),
+        # Profit ÷ cost over the open lines that have a sale price — the
+        # Profit tab's margin, and each order's own figure summed the
+        # same way.
+        "open_margin_pct": _margin_pct(
+            sum(v["line_profit"] for v in open_lines if v["line_profit"] is not None),
+            sum(v["line_cost"] for v in open_lines if v["line_profit"] is not None),
+        ),
+        "open_warnings": sum(len(v["warnings"]) for v in open_lines),
+        "prebuild_in_build": _order_in_build_view(conn, ref),
+        "prebuild": _order_prebuild_view(
+            conn, ref,
+            {line["line_id"]: line for group in lines.values() for line in group},
+        ),
+        "hulls_owed": sum(v["outstanding"] for v in open_lines),
+        "scheduled_at": scheduled_at,
+    }
+
+
+def _stamp(text) -> str:
+    """A stored UTC timestamp in one comparable shape (YYYY-MM-DD
+    HH:MM:SS), whichever writer made it."""
+    return str(text).replace("T", " ").rstrip("Z")[:19]
+
+
 def _replan_diff(ref, current_rows, plan) -> dict:
     """What `plan` (the open run decided again at today's prices, not
     persisted) changes against `current_rows` (the run's persisted
@@ -2006,7 +3285,19 @@ def _required_of(row) -> int:
     the one place it is derived. Every buildable row the tab lists has a
     positive deficit (a buildable buys only out of one), so the fallback
     reaches raws with nothing to buy and the alchemy-route edge only.
-    NULLs read as 0 (a hand-built row)."""
+    NULLs read as 0 (a hand-built row).
+
+    A row the pipelines BUY and only a special order's hull keeps
+    buildable (order_std_bought): the pipelines' need — target_stock_qty,
+    the just-in-time rule of a raw — plus the order's hulls (order_qty).
+    Its deficit_qty is the order's part alone (fifth check 2026-12-20:
+    read as a built row's, a 2-hull order took the pipelines' 79 hulls
+    out of Required and Required ISK)."""
+    if _row_value(row, "order_std_bought"):
+        return (
+            int(_row_value(row, "target_stock_qty") or 0)
+            + int(_row_value(row, "order_qty") or 0)
+        )
     deficit = int(_row_value(row, "deficit_qty") or 0)
     if deficit > 0:
         return (
@@ -2170,6 +3461,25 @@ def _buy_tab_context(
             or bool(_row_value(item, "alchemy_for_type_id"))
         )
 
+    def priced_of(item):
+        # Are the row's purchases the PLAN's — the lines realized costing
+        # prices? Every row the plan does not build; and of the built
+        # ones, a row a special order BUYS on and one the pipelines buy
+        # although an order's hull made it buildable (order_std_bought)
+        # — second check 2026-12-19: counted as "outside the plan", 81
+        # bought Covetors left the Purchased total, and so would every
+        # date-forced purchase of an order. Only THIS is decided here:
+        # the units such a row builds stay out of Required ISK like any
+        # built row's (third check — folded into built_of, a row an
+        # order bought one unit of priced its whole build at the ladder:
+        # Required read 1,848B for 1,214B over 38 rows of the user's
+        # three orders).
+        return (
+            not built_of(item)
+            or bool(_row_value(item, "order_std_bought"))
+            or (_row_value(item, "order_buy_qty") or 0) > 0
+        )
+
     def shares_of(type_id) -> tuple[int, int]:
         # The plan's (Jita, structure) units — the Multibuy lines as they
         # are, nothing taken off (contract review A15).
@@ -2186,13 +3496,14 @@ def _buy_tab_context(
                 demand_of(i) > 0 if i["group_id"] in raw_groups
                 else (i["recommended_buy_qty"] or 0) > 0
             )
-            or (i["type_id"] in purchases and not built_of(i))
+            or (i["type_id"] in purchases and priced_of(i))
         )
     ]
-    # The lines costing uses: every table row but a built one, and the
-    # ores (C14.3: an ore's lines are plan purchases).
+    # The lines costing uses: every table row whose purchases are the
+    # plan's (priced_of), and the ores (C14.3: an ore's lines are plan
+    # purchases).
     in_plan = {
-        i["type_id"] for i in table_rows if not built_of(i)
+        i["type_id"] for i in table_rows if priced_of(i)
     } | {o for o in ore_ids if o in by_type}
 
     # An ore is filed in ONE group — the one covering the most of its
@@ -2254,10 +3565,15 @@ def _buy_tab_context(
         in_jobs = int(_row_value(item, "in_progress_qty") or 0)
         on_hand = hangar_and_ore + in_jobs
         hub_qty, structure_qty = shares_of(type_id)
-        unsourced_qty = (
+        ready_qty = _ready_qty(item)
+        # (the Buy list's own unsourced units: the row's figure less the
+        # build-ahead list's part of it)
+        listed_unfilled = max(
+            0,
             int(_row_value(item, "unfilled_qty") or 0)
-            if type_id in bc["unsourced"] else 0
+            - _ready_qty(item, "order_ready_unfilled_qty"),
         )
+        unsourced_qty = listed_unfilled if type_id in bc["unsourced"] else 0
         build_qty = int(_row_value(item, "recommended_build_qty") or 0)
         alchemy_out = int(_row_value(item, "alchemy_output_qty") or 0)
         ladder_unit = cell.ladder_unit
@@ -2269,7 +3585,19 @@ def _buy_tab_context(
             "type_id": type_id,
             "name": item["name"],
             "built": built,
+            # ... and whether its purchases are costed all the same (a
+            # special order buys on it — priced_of).
+            "priced": priced_of(item),
+            # ... and the row the pipelines BUY while an order's hulls are
+            # built on it (order_std_bought): its own wording, and the
+            # order's hulls named in Required (fifth check 2026-12-20).
+            "std_bought": bool(_row_value(item, "order_std_bought")),
+            "order_units": int(_row_value(item, "order_qty") or 0),
             "direct_qty": direct_qty,
+            # User ruling 2026-12-20: units of this item the special
+            # orders need by this index that are on their build-ahead
+            # list — not on this one.
+            "ready": ready_qty,
             "covered_qty": covered_qty,
             "cell": cell,
             "lines": lines,
@@ -2277,7 +3605,10 @@ def _buy_tab_context(
             # Required and what it is made of (the title names the basis).
             "required": required,
             "target": target,
-            "draw": required - target if deficit > 0 else 0,
+            "draw": (
+                required - target
+                if deficit > 0 or _row_value(item, "order_std_bought") else 0
+            ),
             "cycle_need": int(
                 _row_value(item, "cycle_need_qty")
                 or _row_value(item, "merged_min_qty") or 0
@@ -2306,9 +3637,24 @@ def _buy_tab_context(
             "structure_qty": structure_qty,
             # Purchased: the units past what realized costing prices this
             # cycle (costing.purchase_basis, R5) are next cycle's stock.
+            # (a row the pipelines BUY and only an order's hull keeps
+            # buildable — order_std_bought — is a bought row here: its
+            # basis holds the pipelines' need, and what is past it is
+            # ordinary over-buying; fourth check 2026-12-19)
             "over_bought": (
-                0 if built
+                0 if built and not _row_value(item, "order_std_bought")
                 else max(0, cell.bought_qty - costing.purchase_basis(item))
+            ),
+            # On a BUILT row an order buys on, the units bought past the
+            # orders' own (costing.purchase_basis) are the pipelines'
+            # purchase on a row the plan builds: recorded, priced for
+            # nobody — and so not in the Purchased total (third check
+            # 2026-12-19: they were, a few percent over what realized
+            # costing carries, with nothing on the page saying so).
+            "uncosted": (
+                max(0, cell.bought_qty - costing.purchase_basis(item))
+                if built and priced_of(item)
+                and not _row_value(item, "order_std_bought") else 0
             ),
             # B2: bought, yet the live plan still lists units — some may
             # be on their way (ESI shows no stock in transit). An executed
@@ -2331,8 +3677,10 @@ def _buy_tab_context(
                 min(required, min(on_hand, required) + remaining)
                 if built else required
             ),
+            # (what the orders' build-ahead list brings is neither
+            # built nor bought here: off both figures)
             "built_share": (
-                max(0, required - min(on_hand, required) - remaining)
+                max(0, required - min(on_hand, required) - remaining - ready_qty)
                 if built else 0
             ),
             "on_hand_isk": price * min(on_hand, required),
@@ -2344,7 +3692,7 @@ def _buy_tab_context(
             # plan did not pick) is the only place a group names one.
             "ores": [o["name"] for o in ore_list],
             "unsourced": type_id in bc["unsourced"],
-            "unfilled_qty": int(_row_value(item, "unfilled_qty") or 0),
+            "unfilled_qty": listed_unfilled,
             "unfilled_price": _row_value(item, "unfilled_price"),
             "effective_unit_cost": _row_value(item, "effective_unit_cost"),
             "missing_price": ladder_unit is None and (required or remaining) > 0,
@@ -2361,9 +3709,12 @@ def _buy_tab_context(
         ):
             group[key] += value
             totals[key] += value
-        if not built:
-            group["purchased_total"] += cell.bought_landed
-            totals["purchased_total"] += cell.bought_landed
+        if priced_of(item):
+            costed = cell.bought_landed
+            if row["uncosted"] and cell.bought_qty:
+                costed *= (cell.bought_qty - row["uncosted"]) / cell.bought_qty
+            group["purchased_total"] += costed
+            totals["purchased_total"] += costed
 
     # -- the ores: every plan-chosen ore at its plan quantity (A15) ------
     # Revision 8's R2b (user ruling 2026-09-29): an ore is a line in
@@ -2512,6 +3863,15 @@ def _buy_tab_context(
                 if r["plan_structure"] > 0 and r["plan_hub"] == 0
             ),
             "unsourced": sum(1 for r in rendered if r["unsourced"]),
+            # User ruling 2026-12-20: what this plan counts on from the
+            # special orders' build-ahead list ("To have ready by index
+            # N") — on no row's Remaining and in no total of this tab.
+            "ready_rows": len(bc.get("order_ready", ())),
+            "ready_units": sum(_ready_qty(i) for i in bc.get("order_ready", ())),
+            "ready_isk": sum(
+                _ready_qty(i) * (i["price_snapshot"] or 0.0)
+                for i in bc.get("order_ready", ())
+            ),
             "compressed": len(ore_ids),
             "compressed_covered": len(bc["compressed_covered"]),
             "outside_units": outside_units,
@@ -2704,12 +4064,17 @@ def _final_ids(c, items) -> set:
     history) unioned with the live ACTIVE finals, which covers a dual-role
     final whose merged depth is >= 1 because another chain consumes it.
     m.item_button reads it for the deficit dialog's wording, so the Buy
-    tab needs it as much as the Industry Jobs tab does (v1.29)."""
+    tab needs it as much as the Industry Jobs tab does (v1.29). A row a
+    special order's hull was due on (order_qty, schema 16) reads as a
+    final too: its units are this run's job, built whatever the stock."""
     return {i["type_id"] for i in items if i["depth"] == 0} | {
         row["final_product_type_id"]
         for row in c.execute(
             "SELECT final_product_type_id FROM pipeline WHERE is_active = 1"
         )
+    } | {
+        i["type_id"] for i in items
+        if "order_qty" in i.keys() and i["order_qty"]
     }
 
 
@@ -3388,6 +4753,20 @@ def create_app() -> Flask:
     @app.template_filter("hours")
     def hours(seconds):
         return f"{seconds / 3600:.1f}h" if seconds else "—"
+
+    @app.template_filter("span")
+    def span(hours_):
+        """Job time in HOURS -> '40m' / '5h 20m' / '3d 5h'; '—' for None."""
+        if hours_ is None:
+            return "—"
+        minutes = int(round(hours_ * 60))
+        if minutes < 60:
+            return f"{minutes}m"
+        h, m = divmod(minutes, 60)
+        if h < 48:
+            return f"{h}h {m:02d}m"
+        d, h = divmod(h, 24)
+        return f"{d:,}d {h}h"
 
     STALE_SECONDS = 24 * 3600
 
@@ -5007,7 +6386,7 @@ def create_app() -> Flask:
         r = ref()
         # Empty states first — no pricing for a tab with nothing to show,
         # and "enabled but inactive/stale" named as such (review 2026-09-01).
-        if not engine._invention_configs(c, r):
+        if not engine._invention_configs(c, r) and not engine._order_invention_demand(c, r)[0]:
             enabled = c.execute(
                 "SELECT SUM(is_active = 0) AS inactive, "
                 "SUM(is_active = 1) AS active FROM pipeline "
@@ -5048,7 +6427,9 @@ def create_app() -> Flask:
             return empty("no ESI data yet — run an ESI update first")
         return render_template(
             "invention.html",
-            data=engine.invention_stockpile(c, r, snapshot),
+            data=engine.invention_stockpile(
+                c, r, snapshot, cycle_cut=_cycle_cut(c)
+            ),
             settings=settings_,
             reason=None,
         )
@@ -5191,7 +6572,8 @@ def create_app() -> Flask:
         # empty run.
         type_ids = engine.demand_type_ids(c, r)
         active = store.active_pipelines(c)
-        if not active:
+        # An open special order is something to plan too (2026-12-17).
+        if not active and not engine.order_plan_lines(c):
             return None, ("pipelines", "no active pipelines — add one first"), []
         # v1.10: per type, the cheaper LANDED of the hub quote and the
         # structure market's sell ladder (finals always keep the hub quote).
@@ -5306,7 +6688,7 @@ def create_app() -> Flask:
             ).fetchone()
         if not sde_ready():
             blocked = "download the game data first — step 1 of setup"
-        elif not store.active_pipelines(c):
+        elif not store.active_pipelines(c) and not engine.order_plan_lines(c):
             blocked = "add an active pipeline first"
         elif store.latest_esi_snapshot(c) is None:
             blocked = "run an ESI update first"
@@ -5406,7 +6788,7 @@ def create_app() -> Flask:
             if saved is not None:
                 try:
                     decision, gaps = engine.with_price_inputs(
-                        snapshot, saved["payload"]
+                        snapshot, saved["payload"], priced_at=saved["priced_at"]
                     )
                     fill = snapshot
                 except ValueError:
@@ -5890,6 +7272,8 @@ def create_app() -> Flask:
             " WHERE index_run_id = ?)",
             (index_run_id,),
         )
+        # Schema 16: the run's special-order shares reference its items.
+        store.delete_run_order_rows(c, index_run_id)
         c.execute(
             "DELETE FROM index_run_item WHERE index_run_id = ?",
             (index_run_id,),
@@ -5910,6 +7294,7 @@ def create_app() -> Flask:
         match_message, ok = _assign_purchases(c)
         if not ok and match_message:
             message += f" — {match_message}"
+        message += _orders_follow_run(c)
         flash(message)
         return redirect(url_for("runs"))
 
@@ -6173,7 +7558,10 @@ def create_app() -> Flask:
             )
         items = c.execute(
             "SELECT i.*, t.name, t.group_id, t.category_id, "
-            "g.name AS category FROM index_run_item i "
+            # (the units the special orders buy on the row — the Buy
+            # tab's over-bought cue reads costing.purchase_basis)
+            f"g.name AS category, {costing.order_buy_qty_sql('i')} "
+            "FROM index_run_item i "
             "JOIN ref_type t ON t.type_id = i.type_id "
             "JOIN ref_group g ON g.group_id = t.group_id "
             "WHERE i.index_run_id = ? ORDER BY i.depth, t.name",
@@ -6181,6 +7569,9 @@ def create_app() -> Flask:
         ).fetchall()
         settings_ = store.get_settings(c)
         bc = _buy_context(items, ref())
+        # Special orders (2026-12-17): which orders share which rows — the
+        # tag on the Industry Jobs, Buy and Stockpile lines.
+        order_tags = _order_tags(c, index_run_id)
         if request.args.get("view") == "buy":
             # §4 / C1: a run with no derived lines is matched on view —
             # only when there is anything to match and the inputs moved
@@ -6195,6 +7586,7 @@ def create_app() -> Flask:
                     _purchases_owner(c, index_run_id) if superseded else None
                 ),
                 settings=settings_,
+                order_tags=order_tags,
                 **_buy_tab_context(
                     run, items, ref(), settings_, c, bc,
                     esi_records=_run_purchase_records(c, index_run_id),
@@ -6270,6 +7662,7 @@ def create_app() -> Flask:
             superseded=superseded,
             final_ids=final_ids,
             items=items,
+            order_tags=order_tags,
             final_net_margin=final_net_margin,
             # v1.29 (ruling 2026-09-24): purchasing lives on the Buy tab.
             # `buys` survives here for the wallet stat alone (its count and
@@ -6299,6 +7692,9 @@ def create_app() -> Flask:
             unmet=unmet,
             low_stock=[i for i in items if i["low_stock"]],
             buy_total=bc["buy_total"],
+            # User ruling 2026-12-20: the special orders' "To have ready"
+            # items this plan counts on — not in the Buy total.
+            order_ready=bc["order_ready"],
             settings=settings_,
             # v1.27.1: the strip counts the jobs to RUN NOW, the plan's
             # allocation beside it where stock feeds fewer — against the
@@ -6349,6 +7745,595 @@ def create_app() -> Flask:
         return ledger.final_quote(c, ref(), settings_, type_id)
 
     # -- ledger ------------------------------------------------------------
+
+    # -- special orders (schema 16, user rulings 2026-12-17) ----------------
+    #
+    # One-off ship orders, built beside the pipelines. The tab issues no
+    # buy or build instruction of its own: what an order needs in a run is
+    # on that run's Industry Jobs and Buy lists, tagged with its name.
+    # Saving an order re-works the SCHEDULE (the forward ledger and each
+    # line's earliest index, scheduled index and warnings) and never a
+    # run — the open run takes a change in on its next ▶ Update stock or
+    # Re-Plan @ Today's $$$ (user ruling 2026-12-04).
+
+    def _order_prices(c, r, settings_) -> costing.OrderPrices:
+        """Today's cached prices for everything planning may price —
+        what the stages still ahead are estimated at."""
+        type_ids = engine.demand_type_ids(c, r)
+        prices, venues, _units, _region_wide, adjusted = _price_maps(
+            c, r, settings_, type_ids
+        )
+        # ... and the cached order books, so a purchase still ahead is
+        # priced at the fill of what the open orders buy (review
+        # 2026-12-18) — the same walk the plan's sourcing pass makes.
+        fill = None
+        snapshot, skip, _notes = _plan_inputs(c, r, settings_)
+        if skip is None:
+            ladders = engine._LadderLookup(snapshot, settings_, r)
+
+            def fill(type_id, units):
+                if not ladders.has_ladder(type_id):
+                    return None
+                return ladders.direct_fill(type_id, units)
+
+        return costing.OrderPrices(
+            prices=prices, adjusted=adjusted, venues=venues, fill=fill,
+            buy_totals=costing.order_estimate_totals(c),
+        )
+
+    def _refresh_orders(c) -> str | None:
+        """Work the open orders' schedule out again and write it. None on
+        success, else why it could not be done (nothing was written)."""
+        # (the open orders, and a delivered one the open run still
+        # carries — engine.order_plan_lines)
+        if not engine.order_plan_lines(c):
+            engine.write_order_ledger(c, None)
+            c.commit()
+            return None
+        if not sde_ready():
+            return _behind(c, "download the game data first")
+        r = ref()
+        snapshot, skip, _notes = _plan_inputs(c, r, store.get_settings(c))
+        if skip is not None:
+            return _behind(c, f"the schedule is not worked out yet — {skip[1]}")
+        snapshot = _at_run_prices(c, snapshot)
+        try:
+            engine.refresh_order_schedule(c, r, snapshot, cycle_cut=_cycle_cut(c))
+        except Exception as exc:  # noqa: BLE001 — a save must not 500 on it
+            log.exception("special-order schedule failed")
+            try:
+                c.rollback()
+            except sqlite3.Error:
+                pass
+            return _behind(c, f"the schedule could not be worked out ({exc})")
+        return None
+
+    def _behind(c, note: str) -> str:
+        """The schedule could not be worked out after a change: leave the
+        mark the Special Orders page reads (store.set_orders_dirty), so
+        the stored schedule and build-ahead list are not shown as
+        current once the message is gone (third check 2026-12-19: a
+        whole order deleted with the refresh failing left no trace —
+        the reasons on the page are read from the orders that remain).
+        Returns `note`."""
+        try:
+            store.set_orders_dirty(c)
+            c.commit()
+        except sqlite3.Error:
+            log.exception("could not mark the special-order schedule as behind")
+        return note
+
+    def _at_run_prices(c, snapshot):
+        """`snapshot` priced as the open run was last DECIDED — the set
+        ▶ Update stock decides at (engine.with_price_inputs) — or as it
+        is where no run is open or the run has no readable set (a plan
+        made now would be decided at today's prices too).
+
+        The orders' schedule is a decision of the run like any other:
+        which units the market beats building is judged against the
+        chain cost and the order book of those prices. Worked out at
+        today's prices instead, Recalculate and every order save
+        disagreed with the run's own ▶ Update stock whenever the two
+        price sets differed at all — once "the market beats building" is
+        counted in units of book depth, on the user's own data with no
+        price move — and the "not on the run yet" banner came back after
+        every save (second check of the 2026-12-18 review's fixes).
+        Only Re-Plan @ Today's $$$ moves the run, and the schedule with
+        it, to today's prices (user ruling 2026-12-11) — kept by the
+        user's ruling of 2026-12-20 (review question B)."""
+        open_id = buying.collecting_run_id(c)
+        saved = store.run_price_set(c, open_id) if open_id is not None else None
+        if saved is None:
+            return snapshot
+        try:
+            decision, _gaps = engine.with_price_inputs(
+                snapshot, saved["payload"], priced_at=saved["priced_at"]
+            )
+        except ValueError:
+            return snapshot  # unreadable: today's, as the next plan decides
+        return decision
+
+    def _mark_removed(c, line_ids) -> tuple[int | None, bool]:
+        """Before order lines are deleted: mark the NEWEST run where its
+        plan holds a share of any of them (the delete cascades those
+        shares away). (the open run's id, does the OPEN run carry them)
+        — an executed newest run is marked too: reopened, it is open
+        again with the deleted order still on its lists (second check
+        2026-12-19), and the mark is read only while a run is open."""
+        newest = c.execute(
+            "SELECT index_run_id FROM index_run ORDER BY index_run_id DESC LIMIT 1"
+        ).fetchone()
+        open_id = buying.collecting_run_id(c)
+        if newest is None:
+            return open_id, False
+        # (every run that carries them: with the next run already
+        # planned, the executed one before it holds the order's shares
+        # too — discard the new run and reopen that one, and its lists
+        # still carry what was deleted; third check 2026-12-19)
+        for run in c.execute("SELECT index_run_id FROM index_run").fetchall():
+            if store.run_carries_lines(c, run["index_run_id"], line_ids):
+                store.set_orders_removed(c, run["index_run_id"], True)
+        carried = store.run_carries_lines(c, newest["index_run_id"], line_ids)
+        return open_id, carried and open_id == newest["index_run_id"]
+
+    def _still_listed(c, open_id, carried: bool) -> str:
+        """What a delete adds to its message when the open run's lists
+        carry what was deleted (they are not touched: saving an order
+        never re-plans a run)."""
+        if not carried:
+            return ""
+        number = c.execute(
+            "SELECT run_number FROM index_run WHERE index_run_id = ?", (open_id,)
+        ).fetchone()["run_number"]
+        return (
+            f" — index run {number} still lists its jobs and purchases until "
+            "▶ Update stock on the run page"
+        )
+
+    def _orders_follow_run(c) -> str:
+        """After a run is executed, reopened or discarded the index a
+        plan would be made for has changed: work the open orders'
+        schedule out again, so the forward ledger, the build-ahead list
+        and the lines' costs do not go on describing the run as it was
+        (review 2026-12-18). The schedule only — no run is re-planned.
+        What to add to the route's message when that could not be done.
+        The run's own change is committed by now: nothing here may turn
+        it into an error page."""
+        try:
+            note = _refresh_orders(c)
+        except Exception as exc:  # noqa: BLE001 — the route has succeeded
+            log.exception("special-order schedule failed after a run change")
+            try:
+                c.rollback()
+            except sqlite3.Error:
+                pass
+            note = _behind(c, f"the schedule could not be worked out ({exc})")
+        return f" — special orders: {note}" if note else ""
+
+    def _order_hull(r, name) -> int:
+        """The ship a line names; ValueError saying what is wrong."""
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("name the hull")
+        try:
+            type_id = r.type_id(name)
+        except KeyError:
+            raise ValueError(f"unknown item {name!r} — use the name as in game")
+        info = r.type_info(type_id)
+        if (
+            info.category_id != config.CATEGORY_SHIP
+            or r.blueprint_for_product(type_id) is None
+        ):
+            raise ValueError(f"{info.name} is not a ship that can be built")
+        return type_id
+
+    def _order_number(form, key, cast=float, minimum=None):
+        """An optional numeric field: None when blank; ValueError naming
+        the field when it is not a number or below `minimum`."""
+        if not (form.get(key) or "").strip():
+            return None
+        value = _form_number(form, key, cast)
+        if minimum is not None and value < minimum:
+            raise ValueError(key)
+        return value
+
+    def _order_blueprint_setup(c, r, line_id, new: bool = False) -> None:
+        """Give a line the blueprint figures it starts from. Every one of
+        them is the LINE's own from then on (user ruling 2026-12-18): an
+        order reads nothing from the Pipelines page after this, and it
+        writes nothing there or on the blueprint's own setting — an
+        explicit blueprint_setting beats the intermediate defaults for
+        every plan, so a pin written from an order changed the standard
+        runs and outlived the order (review 2026-12-17).
+
+        A NEW line of a hull one of the pipelines makes starts from that
+        pipeline's figures — its invention choice, or its Runs / BPC and
+        BPC cost — copied once: the likeliest blueprint for the same
+        hull. Any line: an invented hull with more than one source (a
+        relic tier) starts from the first, highest-chance one — what the
+        Invention select shows — so it resolves from the start; a bought
+        copy with nothing entered takes the figures last entered for
+        that hull; and ME / TE are written where the line has none
+        (engine.order_default_me_te)."""
+        line = store.special_order_line(c, line_id)
+        if line is None:
+            return
+        pipeline = engine.order_hull_pipeline(c, line["type_id"]) if new else None
+        if pipeline is not None:
+            capable = bool(r.invention_sources_for_product(line["type_id"]))
+            fill: dict = {}
+            if costing.resolve_invention(r, pipeline) is not None:
+                fill["blueprint_mode"] = "invented"
+                fill["decryptor_type_id"] = pipeline["decryptor_type_id"]
+                fill["invention_source_blueprint_id"] = pipeline[
+                    "invention_source_blueprint_id"
+                ]
+            else:
+                if line["runs_per_bpc"] is None and pipeline["runs_per_bpc"]:
+                    fill["runs_per_bpc"] = pipeline["runs_per_bpc"]
+                if line["bpc_cost_isk"] is None and pipeline["bpc_cost_isk"]:
+                    fill["bpc_cost_isk"] = pipeline["bpc_cost_isk"]
+                cost_now = fill.get("bpc_cost_isk", line["bpc_cost_isk"])
+                mode = "bpc" if (cost_now or 0) > 0 else ("bpo" if capable else None)
+                if mode is not None:
+                    fill["blueprint_mode"] = mode
+            if fill:
+                store.update_special_order_line(c, line_id, **fill)
+                line = store.special_order_line(c, line_id)
+        mode = engine.order_blueprint_mode(r, line)
+        fill = {}
+        if mode == "invented" and line["invention_source_blueprint_id"] is None:
+            sources = r.invention_sources_for_product(line["type_id"])
+            if len(sources) > 1:
+                fill["invention_source_blueprint_id"] = sources[0].t1_blueprint_id
+        if mode == "bpc":
+            remembered = store.order_bpc_default(c, line["type_id"])
+            if remembered is not None:
+                fill.update(
+                    {
+                        key: remembered[key]
+                        for key in ("bpc_cost_isk", "runs_per_bpc")
+                        if line[key] is None and remembered[key] is not None
+                    }
+                )
+        if line["me"] is None or line["te"] is None:
+            me, te = engine.order_default_me_te(c, r, line)
+            if line["me"] is None:
+                fill["me"] = me
+            if line["te"] is None:
+                fill["te"] = te
+        if fill:
+            store.update_special_order_line(c, line_id, **fill)
+
+    def _order_line_from_form(c, r, order_id, form) -> int:
+        """Add the hull a form describes to an order — the ship and the
+        quantity; the line takes the order's target index (user ruling
+        2026-12-17). The new line's id."""
+        type_id = _order_hull(r, form.get("hull"))
+        quantity = _order_number(form, "quantity", int, 1)
+        if quantity is None:
+            raise ValueError("quantity")
+        bpc_cost = _order_number(form, "bpc_cost", float, 0)
+        runs_per_bpc = _order_number(form, "runs_per_bpc", int, 1)
+        line_id = store.add_special_order_line(
+            c, order_id, type_id, quantity,
+            sale_price_isk=_order_number(form, "sale_price", float, 0),
+            bpc_cost_isk=bpc_cost,
+            runs_per_bpc=runs_per_bpc,
+        )
+        if bpc_cost is not None or runs_per_bpc is not None:
+            store.remember_order_bpc_default(c, type_id, bpc_cost, runs_per_bpc)
+        _order_blueprint_setup(c, r, line_id, new=True)
+        return line_id
+
+    def _orders_done(message, note=None, anchor=None):
+        flash(message + (f" — {note}" if note else ""))
+        return redirect(url_for("special_orders", _anchor=anchor))
+
+    def _bad_field(exc) -> str:
+        words = {
+            "quantity": "the quantity must be a whole number of at least 1",
+            "target": "the target index must be a whole number of at least 1",
+            "sale_price": "the sale price must be a number, 0 or more",
+            "bpc_cost": "the BPC cost must be a number, 0 or more",
+            "decryptor": "pick a decryptor from the list",
+            "runs_per_bpc": "runs per BPC must be a whole number of at least 1",
+            "me": "ME must be 0 to 10",
+            "te": "TE must be 0 to 20",
+        }
+        return words.get(str(exc), str(exc))
+
+    @app.get("/orders", endpoint="special_orders")
+    def special_orders_tab():
+        c = conn()
+        if not sde_ready():
+            return render_template("special_orders.html", ready=False)
+        r = ref()
+        settings_ = store.get_settings(c)
+        today = _order_prices(c, r, settings_)
+        invention_rows = []
+        if engine._order_invention_demand(c, r)[0]:
+            snapshot = engine.snapshot_from_state(
+                c, prices=today.prices, adjusted=today.adjusted,
+                buy_venue=today.venues,
+            )
+            if snapshot is not None:
+                invention_rows = engine.invention_stockpile(
+                    c, r, snapshot, cycle_cut=_cycle_cut(c)
+                )["orders"]
+        return render_template(
+            "special_orders.html",
+            ready=True,
+            settings=settings_,
+            decryptors=r.decryptors(),
+            blueprint_names={
+                source.t1_blueprint_id: r.type_info(source.t1_blueprint_id).name
+                for line in store.special_order_lines(c)
+                for source in r.invention_sources_for_product(line["type_id"])
+            },
+            **_orders_context(
+                c, r, settings_, today,
+                lambda type_id: sell_quote(c, settings_, type_id)[0],
+                invention_rows,
+            ),
+        )
+
+    @app.post("/orders")
+    def special_order_create():
+        """Open an order: its name, its nickname and its target index
+        (user ruling 2026-12-17). Its hulls are added afterwards, on the
+        order itself — an order with none yet commits nothing."""
+        c = conn()
+        if not sde_ready():
+            return _orders_done("download the game data first")
+        try:
+            target = _order_number(request.form, "target", int, 1)
+            if target is None:
+                raise ValueError("target")
+            order_id = store.create_special_order(
+                c, request.form.get("name"), request.form.get("note"),
+                nickname=request.form.get("nickname"), target_run_number=target,
+            )
+        except ValueError as exc:
+            c.rollback()
+            return _orders_done(f"order not added — {_bad_field(exc)}")
+        c.commit()
+        return _orders_done(
+            "order added — now add its hulls", anchor=f"order-{order_id}"
+        )
+
+    @app.post("/orders/<int:order_id>/lines")
+    def special_order_line_add(order_id):
+        c = conn()
+        if store.special_order(c, order_id) is None:
+            abort(404)
+        try:
+            _order_line_from_form(c, ref(), order_id, request.form)
+        except ValueError as exc:
+            c.rollback()
+            return _orders_done(
+                f"hull not added — {_bad_field(exc)}", anchor=f"order-{order_id}"
+            )
+        c.commit()
+        return _orders_done("hull added", _refresh_orders(c), f"order-{order_id}")
+
+    @app.post("/orders/lines/<int:line_id>")
+    def special_order_line_save(line_id):
+        c = conn()
+        line = store.special_order_line(c, line_id)
+        if line is None:
+            abort(404)
+        r = ref()
+        form = request.form
+        anchor = f"order-{line['order_id']}"
+        try:
+            quantity = _order_number(form, "quantity", int, 1)
+            if quantity is None:
+                raise ValueError("quantity")
+            bpc_cost = _order_number(form, "bpc_cost", float, 0)
+            runs_per_bpc = _order_number(form, "runs_per_bpc", int, 1)
+            me = _order_number(form, "me", int, 0)
+            te = _order_number(form, "te", int, 0)
+            if me is not None and me > 10:
+                raise ValueError("me")
+            if te is not None and te > 20:
+                raise ValueError("te")
+            fields = {
+                "quantity": quantity,
+                "sale_price_isk": _order_number(form, "sale_price", float, 0),
+            }
+            # The blueprint, set up like a Pipelines row (user ruling
+            # 2026-12-17) and the LINE's own in every figure (user ruling
+            # 2026-12-18 — nothing is read from a pipeline of the same
+            # hull, and nothing is written there or on the blueprint's
+            # own setting): the Invention select decides — a decryptor
+            # (or none) = invented, its runs / ME / TE and cost computed;
+            # Off = the figures typed beside it, a bought copy where a
+            # BPC cost is entered, else an original. A control the form
+            # did not carry (disabled while invention is on, or an older
+            # page) leaves its figure as it is; so does a blank ME / TE.
+            capable = bool(r.invention_sources_for_product(line["type_id"]))
+            choice = (form.get("decryptor") or "").strip()
+            if "bpc_cost" in form:
+                fields["bpc_cost_isk"] = bpc_cost
+            if "runs_per_bpc" in form:
+                fields["runs_per_bpc"] = runs_per_bpc
+            if me is not None:
+                fields["me"] = me
+            if te is not None:
+                fields["te"] = te
+            cost_now = bpc_cost if "bpc_cost" in form else line["bpc_cost_isk"]
+            manual = "bpc" if (cost_now or 0) > 0 else ("bpo" if capable else None)
+            if capable and "decryptor" in form and choice != "off":
+                fields["blueprint_mode"] = "invented"
+                try:
+                    fields["decryptor_type_id"] = (
+                        None if choice in ("", "none") else int(choice)
+                    )
+                except ValueError:
+                    raise ValueError("decryptor") from None
+                source = _order_number(form, "source", int, 1)
+                if source is not None:
+                    fields["invention_source_blueprint_id"] = source
+            elif capable and "decryptor" in form:
+                fields["blueprint_mode"] = manual
+                fields["decryptor_type_id"] = None
+            elif "bpc_cost" in form and (
+                engine.order_blueprint_mode(r, line) != "invented"
+            ):
+                fields["blueprint_mode"] = manual
+            store.update_special_order_line(c, line_id, **fields)
+        except ValueError as exc:
+            c.rollback()
+            return _orders_done(f"line not saved — {_bad_field(exc)}", anchor=anchor)
+        if bpc_cost is not None or runs_per_bpc is not None:
+            store.remember_order_bpc_default(
+                c, line["type_id"], bpc_cost, runs_per_bpc
+            )
+        _order_blueprint_setup(c, r, line_id)
+        c.commit()
+        return _orders_done("line saved", _refresh_orders(c), anchor)
+
+    @app.post("/orders/lines/<int:line_id>/delete")
+    def special_order_line_delete(line_id):
+        c = conn()
+        line = store.special_order_line(c, line_id)
+        if line is None:
+            abort(404)
+        open_id, carried = _mark_removed(c, [line_id])
+        store.delete_special_order_line(c, line_id)
+        c.commit()
+        return _orders_done(
+            "line removed" + _still_listed(c, open_id, carried),
+            _refresh_orders(c), f"order-{line['order_id']}",
+        )
+
+    @app.post("/orders/<int:order_id>")
+    def special_order_save(order_id):
+        c = conn()
+        if store.special_order(c, order_id) is None:
+            abort(404)
+        status = (request.form.get("status") or "").strip() or None
+        try:
+            # The target index is the order's (user ruling 2026-12-17):
+            # changing it moves every hull of the order. A form that does
+            # not carry the field (a closed order's) leaves it alone; one
+            # that posts it blank is refused — an order always has one.
+            target = _order_number(request.form, "target", int, 1)
+            if target is None and "target" in request.form:
+                raise ValueError("target")
+            store.update_special_order(
+                c, order_id,
+                name=request.form.get("name"),
+                note=request.form.get("note"),
+                nickname=request.form.get("nickname"),
+                status=status,
+                target_run_number=target,
+            )
+        except ValueError as exc:
+            c.rollback()
+            return _orders_done(
+                f"order not saved — {_bad_field(exc)}", anchor=f"order-{order_id}"
+            )
+        c.commit()
+        words = {
+            "delivered": "order marked delivered — it commits nothing more",
+            "cancelled": "order cancelled — its slots and stock are released",
+            "open": "order reopened",
+        }.get(status, "order saved")
+        if status == "cancelled":
+            # User ruling 2026-12-20 (question I): the books only — and
+            # only the hulls a pipeline was making in the run that
+            # started them (_order_hull_books).
+            books = _order_hull_books(c)
+            taken = plain = 0
+            shared = False
+            for line in store.special_order_lines(c):
+                if line["order_id"] == order_id:
+                    units = books.get(line["line_id"], (0, 0, False))
+                    taken += units[0]
+                    plain += units[1]
+                    shared = shared or units[2]
+            both = taken + plain
+
+            def one(count, singular, plural):
+                return singular if count == 1 else plural
+
+            if taken and not plain:
+                words += (
+                    f"; its {taken:,} started hull{one(taken, '', 's')} now "
+                    f"count{one(taken, 's', '')} as the pipelines' on the Profit "
+                    "tab and the Index Runs list"
+                )
+            elif taken:
+                words += (
+                    f"; of its {both:,} started hulls, {taken:,} now "
+                    f"count{one(taken, 's', '')} as the pipelines' on the Profit "
+                    f"tab and the Index Runs list — the other {plain:,} "
+                    f"{one(plain, 'is', 'are')} on no pipeline's books for the run "
+                    f"that started {one(plain, 'it', 'them')}, and "
+                    f"stay{one(plain, 's', '')} plain hangar stock"
+                )
+            elif plain:
+                words += (
+                    f"; its {plain:,} started hull{one(plain, '', 's')} "
+                    f"{one(plain, 'is', 'are')} on no pipeline's books for the run "
+                    f"that started {one(plain, 'it', 'them')}: plain hangar stock, "
+                    "in no pipeline's figures"
+                )
+            if taken and shared:
+                words += (
+                    " (another pipeline shares that hull's row: each pipeline "
+                    "that makes the hull counts its share of them, so the cards "
+                    "can move by more or by fewer)"
+                )
+        if status == "delivered":
+            # The open run keeps what it already lists for the order
+            # (engine.order_plan_lines) — its record of the order's cost.
+            carried = {line["order_id"] for line in engine.order_plan_lines(c)}
+            if order_id in carried:
+                words += (
+                    f"; index run {engine.planning_run_number(c)} keeps what it "
+                    "lists for it until it is executed"
+                )
+        return _orders_done(words, _refresh_orders(c), f"order-{order_id}")
+
+    @app.post("/orders/<int:order_id>/delete")
+    def special_order_delete(order_id):
+        c = conn()
+        if store.special_order(c, order_id) is None:
+            abort(404)
+        open_id, carried = _mark_removed(
+            c,
+            [line["line_id"] for line in store.special_order_lines(c)
+             if line["order_id"] == order_id],
+        )
+        store.delete_special_order(c, order_id)
+        c.commit()
+        return _orders_done(
+            "order deleted" + _still_listed(c, open_id, carried), _refresh_orders(c)
+        )
+
+    @app.post("/orders/recalculate")
+    def special_orders_recalculate():
+        c = conn()
+        note = _refresh_orders(c)
+        open_id = buying.collecting_run_id(c)
+        used = _schedule_prices(
+            c,
+            c.execute(
+                "SELECT * FROM index_run WHERE index_run_id = ?", (open_id,)
+            ).fetchone() if open_id is not None else None,
+        )
+        prices = (
+            f"the prices index {used['run_number']} was decided at" if used
+            else "today's prices"
+        )
+        return _orders_done(
+            f"schedule recalculated from the last ESI update and {prices}"
+            if note is None else "schedule not recalculated",
+            note,
+        )
 
     @app.route("/ledger", endpoint="ledger")
     def ledger_tab():
@@ -6709,6 +8694,10 @@ def create_app() -> Flask:
         # review #125).
         _matched, settle_clause = _settle_holds(c)
         before = _live_holds(c)
+        # What the run built as the orders' stages, kept with the run
+        # (store.run_stage_built): the shares it is read from go with an
+        # order that is deleted later.
+        store.stamp_run_stages(c, index_run_id)
         c.execute(
             "UPDATE index_run SET status = 'complete', "
             "completed_at = datetime('now'), "
@@ -6744,6 +8733,7 @@ def create_app() -> Flask:
         match_message, ok = _assign_purchases(c)
         if not ok:
             message += f" — {match_message}"
+        message += _orders_follow_run(c)
         flash(message)
         return redirect(url_for("run_detail", index_run_id=index_run_id))
 
@@ -6819,6 +8809,7 @@ def create_app() -> Flask:
         match_message, ok = _assign_purchases(c)
         if not ok:
             message += f" — {match_message}"
+        message += _orders_follow_run(c)
         flash(message)
         return redirect(url_for("run_detail", index_run_id=index_run_id))
 

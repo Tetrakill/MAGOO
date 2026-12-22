@@ -309,6 +309,17 @@ CREATE TABLE ref_type (
     -- per this many input units: ore / moon ore 100, gas and ice 1)
     portion_size     INTEGER NOT NULL DEFAULT 1
 );
+-- Special orders (2026-12-17): the market group of every type CCP lists
+-- on the market. A BLUEPRINT type in here is NPC-seeded — an original
+-- can be bought — so a hull whose blueprint is absent and has no
+-- invention source is built from bought copies only (navy and pirate
+-- faction hulls, Triglavian and EDENCOM hulls, the special editions).
+-- Its own table, not a ref_type column: every positional INSERT into
+-- ref_type stays as it was.
+CREATE TABLE ref_type_market_group (
+    type_id         INTEGER PRIMARY KEY,
+    market_group_id INTEGER NOT NULL
+);
 CREATE TABLE ref_blueprint (
     blueprint_id INTEGER NOT NULL,
     activity_id  INTEGER NOT NULL,
@@ -422,6 +433,7 @@ REF_TABLES = (
     "ref_category",
     "ref_group",
     "ref_type",
+    "ref_type_market_group",
     "ref_blueprint",
     "ref_blueprint_material",
     "ref_blueprint_skill",
@@ -486,9 +498,13 @@ def _import_types(conn, records) -> int:
         conn.execute("SELECT group_id, category_id FROM ref_group").fetchall()
     )
     rows = []
+    market_groups = []
     for r in records:
         type_id = _record_id(r, "typeID")
         group_id = int(_first(r, "groupID", "group_id", default=0))
+        market_group = _first(r, "marketGroupID", "market_group_id")
+        if market_group is not None:
+            market_groups.append((type_id, int(market_group)))
         rows.append(
             (
                 type_id,
@@ -503,6 +519,9 @@ def _import_types(conn, records) -> int:
         )
     conn.executemany(
         "INSERT INTO ref_type VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows
+    )
+    conn.executemany(
+        "INSERT INTO ref_type_market_group VALUES (?, ?)", market_groups
     )
     return len(rows)
 

@@ -136,6 +136,8 @@ class Refdata:
         self._max_runs: dict[int, int] = {}
         self._invention_products: set[int] | None = None
         self._compressed_sources: dict[int, CompressedSource] | None = None
+        self._market_groups: dict[int, int | None] = {}
+        self._market_groups_known: bool | None = None
 
     def close(self) -> None:
         self.conn.close()
@@ -198,6 +200,47 @@ class Refdata:
                 raise KeyError(f"unknown type name {name!r}")
             type_id = self._type_ids[name] = row["type_id"]
         return type_id
+
+    def market_groups_known(self) -> bool:
+        """False on reference data imported before ref_type_market_group
+        existed (re-import to populate): nothing can then be said about
+        which blueprints are NPC-seeded."""
+        if self._market_groups_known is None:
+            try:
+                self._market_groups_known = (
+                    self.conn.execute(
+                        "SELECT 1 FROM ref_type_market_group LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+            except sqlite3.OperationalError:
+                self._market_groups_known = False
+        return self._market_groups_known
+
+    def market_group_id(self, type_id: int) -> int | None:
+        """The market group CCP lists the type in, None when it is not
+        on the market (or the table is not imported yet)."""
+        if type_id not in self._market_groups:
+            row = None
+            if self.market_groups_known():
+                row = self.conn.execute(
+                    "SELECT market_group_id FROM ref_type_market_group "
+                    "WHERE type_id = ?",
+                    (type_id,),
+                ).fetchone()
+            self._market_groups[type_id] = row[0] if row else None
+        return self._market_groups[type_id]
+
+    def blueprint_seeded(self, product_type_id: int) -> bool | None:
+        """Whether the blueprint that makes `product_type_id` is
+        NPC-seeded — an original can be bought on the market (special
+        orders: a hull that is neither seeded nor invented is built from
+        bought copies). None when the product has no blueprint or the
+        reference data predates the market-group table."""
+        blueprint = self.blueprint_for_product(product_type_id)
+        if blueprint is None or not self.market_groups_known():
+            return None
+        return self.market_group_id(blueprint.blueprint_id) is not None
 
     def is_skill(self, type_id: int) -> bool:
         return self.type_info(type_id).category_id == config.CATEGORY_SKILL

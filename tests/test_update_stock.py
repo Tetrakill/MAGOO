@@ -342,12 +342,13 @@ _SPLIT_COLUMNS = ("recommended_action", "market_buy_qty", "recommended_buy_qty",
                   "recommended_build_qty", "jobs_allocated")
 
 
-def _split_world(client, ref):
+def _split_world(client, ref, cheap_of=(1, 3)):
     """Run 1 decided with ONE row split by the fill-aware rule: a built
     manufacturing stage gets a Jita book of one cheap rung (a third of
-    its need, far below its build cost) and a deep dear one, so the plan
-    buys the cheap third and builds the rest. Returns (connection, type
-    id, cheap units, the cheap price, the decided row)."""
+    its need — `cheap_of`, as a fraction — far below its build cost) and
+    a deep dear one, so the plan buys the cheap part and builds the
+    rest. Returns (connection, type id, cheap units, the cheap price,
+    the decided row)."""
     _plan(client)
     c = _state()
     rows = _rows(c)
@@ -362,7 +363,8 @@ def _split_world(client, ref):
     )
     type_id = stage["type_id"]
     units = stage["total_runs_needed"] * stage["portion_size"]
-    cheap_units, cheap = units // 3, stage["unit_chain_cost"] * 0.2
+    cheap_units = units * cheap_of[0] // cheap_of[1]
+    cheap = stage["unit_chain_cost"] * 0.2
     region = store.get_settings(c).price_region_id
     c.executemany(
         "INSERT INTO hub_sell_order (region_id, type_id, price, volume_remain) VALUES (?, ?, ?, ?)",
@@ -450,6 +452,104 @@ def test_a_split_rows_jobs_installed_leave_only_its_purchase(seeded_client, ref)
     assert (row["in_progress_qty"], row["installed_qty"]) == (built, built)
     assert row["jobs_allocated"] == 0 and row["recommended_build_qty"] == 0
     assert 0 < row["recommended_buy_qty"] <= cheap_units
+    c.close()
+
+
+def test_a_split_row_that_buys_more_than_it_builds_is_not_bought_again(seeded_client, ref):
+    """Third check of the special-order review (2026-12-19), in the rule
+    as shipped: the cheap units the cycle's purchases took were counted
+    over TODAY's deficit. On a row whose bought share exceeds its build
+    share the deficit, once the whole purchase has landed, is the build
+    share alone — so only that many cheap units were skipped, the walk
+    found as many "new" ones behind them, bought those and dropped the
+    build (Capital Sensor Cluster, 134 bought and 18 to build: 18 more
+    bought, none built). The decided build stands, press after press —
+    and so it does on any row that was over-bought."""
+    c, type_id, cheap_units, _cheap, decided = _split_world(
+        seeded_client, ref, cheap_of=(2, 3)
+    )
+    build = decided["total_runs_needed"] * decided["portion_size"]
+    assert cheap_units > build > 0
+    store.save_esi_snapshot(c, {type_id: cheap_units}, {}, {}, 0.0, 0.0)
+    c.commit()
+    for _press in range(3):
+        assert "stock updated" in _plan(seeded_client, "stock")
+        row = _rows(c)[type_id]
+        assert (row["recommended_action"], row["market_buy_qty"], row["recommended_buy_qty"]) == (
+            "build", 0, 0,
+        )
+        assert (row["recommended_build_qty"], row["jobs_allocated"]) == (
+            decided["recommended_build_qty"], decided["jobs_allocated"],
+        )
+    # Half the build share bought on top of the list: still nothing more
+    # to buy, and the jobs are sized for what is left.
+    store.save_esi_snapshot(c, {type_id: cheap_units + build // 2}, {}, {}, 0.0, 0.0)
+    c.commit()
+    _plan(seeded_client, "stock")
+    row = _rows(c)[type_id]
+    assert (row["market_buy_qty"], row["recommended_buy_qty"]) == (0, 0)
+    assert 0 < row["recommended_build_qty"] <= decided["recommended_build_qty"]
+    c.close()
+
+
+def test_a_row_first_split_by_update_stock_keeps_that_split(seeded_client, ref):
+    """Third check of the special-order review (2026-12-19). A row with
+    no split on record — bought outright when the run was decided, or
+    not in the plan at all — that ▶ Update stock splits (its need
+    outgrew the book's cheap units: a line raised, a special order
+    added) was decided at that press, at the run's saved prices. With
+    nothing recorded the saved book was walked from the top at every
+    later press, so each purchase that landed was found there again and
+    took a unit off the BUILD (Capital Capacitor Battery under the
+    user's orders: 233 to buy and 227 to build, 123 still asked after
+    337 were bought, none built). The split joins the run's price set
+    and is kept like the ones made when the run was decided."""
+    _plan(seeded_client)
+    c = _state()
+    rows = _rows(c)
+    hulk = ref.type_id("Hulk")
+    stage = max(
+        (row for t, row in rows.items()
+         if row["recommended_action"] == "build" and t != hulk and row["activity_id"] == 1
+         and row["alchemy_for_type_id"] is None and row["unit_chain_cost"]
+         and "Fuel Block" not in ref.type_info(t).name
+         and row["total_runs_needed"] * row["portion_size"] >= 30),
+        key=lambda row: row["total_runs_needed"] * row["portion_size"],
+    )
+    type_id = stage["type_id"]
+    units = stage["total_runs_needed"] * stage["portion_size"]
+    cheap_units, cheap = units * 2, stage["unit_chain_cost"] * 0.2
+    region = store.get_settings(c).price_region_id
+    c.executemany(
+        "INSERT INTO hub_sell_order (region_id, type_id, price, volume_remain) VALUES (?, ?, ?, ?)",
+        [(region, type_id, cheap, cheap_units), (region, type_id, stage["price_snapshot"], units * 100)],
+    )
+    c.commit()
+    _plan(seeded_client, "prices")
+    decided = _rows(c)[type_id]
+    assert (decided["recommended_action"], decided["recommended_build_qty"]) == ("buy", 0)
+    assert str(type_id) not in json.loads(_price_set(c)["payload"])["splits"]
+
+    # The line is raised: the row needs more than the cheap rung holds.
+    c.execute("UPDATE pipeline SET output_qty_per_run = output_qty_per_run * 4")
+    c.commit()
+    _plan(seeded_client, "stock")
+    split = _rows(c)[type_id]
+    assert split["recommended_action"] == "both"
+    assert split["market_buy_qty"] == cheap_units and split["recommended_build_qty"] > 0
+    build = split["total_runs_needed"] * split["portion_size"]
+    saved = json.loads(_price_set(c)["payload"])["splits"]
+    assert saved[str(type_id)][0] == cheap_units and saved[str(type_id)][1] > 0
+
+    # The cheap units are bought and land.
+    store.save_esi_snapshot(c, {type_id: cheap_units}, {}, {}, 0.0, 0.0)
+    c.commit()
+    for _press in range(2):
+        _plan(seeded_client, "stock")
+        row = _rows(c)[type_id]
+        assert (row["market_buy_qty"], row["recommended_buy_qty"]) == (0, 0)
+        assert row["total_runs_needed"] * row["portion_size"] == build
+        assert json.loads(_price_set(c)["payload"])["splits"][str(type_id)] == saved[str(type_id)]
     c.close()
 
 

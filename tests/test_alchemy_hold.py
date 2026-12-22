@@ -743,6 +743,54 @@ def test_an_executed_uncovered_window_is_read_from_the_record_where_it_shows_for
     assert holds.bites(conn, ref, settings)[route.composite_id].remaining == installed
 
 
+def test_a_bite_says_which_part_is_the_open_runs(conn, ref):
+    """Review of the special orders' fixes (2026-12-19/20): the special
+    orders' schedule tells the credit a hold has hidden of THIS cycle's
+    for-sale formulas — the open run's hold, as far as its formulas are
+    still in flight — from a pile's (engine._order_plan,
+    Bite.open_in_flight): an older run's pile, or the open run's own
+    once ESI shows the formula delivered (sixth check: counted whole, a
+    for-sale formula delivered before Mark executed took its hide off
+    the chain formulas still in flight)."""
+    route = _a_route(ref)
+    settings = store.get_settings(conn)
+    store.save_industry_jobs(conn, [], pulled_at=T0 - timedelta(hours=1))
+    run1 = seed_run(conn, 1, T0)
+    seed_hold(conn, run1, route.composite_id, planned=500)
+    start, _end = install_jobs(conn, run1, route.unrefined_id, 3, 100)
+    installed = _expected_qty(300, route)
+    bite = holds.bites(conn, ref, settings)[route.composite_id]
+    assert (bite.remaining, bite.open_in_flight) == (installed, installed)
+    # One of the three jobs is delivered while the run is still open:
+    # its pile is hidden like the rest, but it is in flight no longer.
+    deliver_jobs(conn, [90000], start + timedelta(days=2))
+    bite = holds.bites(conn, ref, settings)[route.composite_id]
+    assert (bite.remaining, bite.open_in_flight) == (
+        installed, installed - _expected_qty(100, route)
+    )
+    deliver_jobs(conn, [90001, 90002], start + timedelta(days=3))
+    bite = holds.bites(conn, ref, settings)[route.composite_id]
+    assert (bite.remaining, bite.open_in_flight) == (installed, 0)
+    complete_run(conn, run1, start + timedelta(days=5))
+    bite = holds.bites(conn, ref, settings)[route.composite_id]
+    assert (bite.remaining, bite.open_in_flight) == (installed, 0)
+
+
+def test_an_in_flight_hold_of_an_executed_run_is_no_open_one(conn, ref):
+    """... and a hold still in flight is the open run's only while its
+    run is not executed."""
+    route = _a_route(ref)
+    settings = store.get_settings(conn)
+    store.save_industry_jobs(conn, [], pulled_at=T0 - timedelta(hours=1))
+    run1 = seed_run(conn, 1, T0)
+    seed_hold(conn, run1, route.composite_id, planned=500)
+    start, _end = install_jobs(conn, run1, route.unrefined_id, 3, 100)
+    installed = _expected_qty(300, route)
+    complete_run(conn, run1, start + timedelta(days=5))
+    bite = holds.bites(conn, ref, settings)[route.composite_id]
+    assert (bite.remaining, bite.open_in_flight) == (installed, 0)
+
+
 def test_an_executed_uncovered_window_a_pull_reaches_into_is_read_not_a_plan_figure(conn, ref):
     """D1 refined (review 2026-10-31): the record shows jobs of the formula,
     all the chain's read against chain_units, and a pull inside the window

@@ -179,8 +179,10 @@ def membership(**corp_of):
 
 
 def test_schema_15_tables_toggles_and_the_pinned_stamp(conn):
-    """The one place the schema number is pinned."""
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION == 15
+    """Schema 15's tables and toggles. The schema NUMBER is pinned in one
+    place only, and that moved on with schema 16
+    (test_special_orders_engine.test_schema_16_tables_columns_and_the_pinned_stamp)."""
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION >= 15
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"net_worth_snapshot", "net_worth_value", "net_worth_holding"} <= tables
     add_character(conn, A)
@@ -207,7 +209,7 @@ def test_a_fourteen_stamped_database_upgrades_in_place_with_a_backup(tmp_path, m
     c.commit()
     c.execute("PRAGMA user_version = 14")
     store.ensure_schema(c)
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert c.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
     row = c.execute("SELECT * FROM pool_character").fetchone()
     assert (row["count_sales"], row["count_net_worth"]) == (0, 1)
     row = c.execute("SELECT * FROM esi_corp").fetchone()

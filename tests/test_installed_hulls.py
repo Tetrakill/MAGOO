@@ -241,8 +241,9 @@ def test_refresh_state_records_every_manufacturing_job_it_sees(conn, ref, monkey
         corp_wallets={2001: 0.0},
     )
     state = esi.refresh_state(conn, ref)
+    # (the delivered job's entry carries the delivered mark — 2026-12-19)
     assert state["job_starts"] == {
-        hulk: [["2026-09-25T09:30:00Z", 2], ["2026-09-25T09:40:00Z", 3]],
+        hulk: [["2026-09-25T09:30:00Z", 2], ["2026-09-25T09:40:00Z", 3, 1]],
     }
     # The maps' contract is untouched: live jobs credit in_progress (the
     # start-less job too — it is stock in flight, it just belongs to no
@@ -552,6 +553,12 @@ def test_profit_tab_says_units_are_the_esi_installs():
     assert ">5</td>" in html and ">short</span>" in html
     assert "ESI shows jobs for 5 of the 8 planned hulls started this cycle" in html
     assert "the plan sized 8 this cycle; ESI shows jobs for 5 started inside it" in html
+    # (an order's hulls and input hulls on the row come off before the
+    # pipeline's — the note says so where the count is short)
+    assert (
+        "and what is left once the hulls and input hulls a special order has on "
+        "the row are taken off first"
+    ) in html
     assert "Units are the hulls whose jobs ESI shows started inside this run" in html
     assert "as of the last ESI update" in html and " ago)" in html
     assert "the plan wanted" not in html and "short on stock" not in html
@@ -566,6 +573,8 @@ def test_profit_tab_tooltips_installs_beyond_the_plan_without_a_badge():
     assert 'planned hulls started this cycle">short</span>' not in html
     assert 'could start — Units and the cycle figures count those; cost per unit is unchanged">short</span>' not in html
     assert "ESI shows jobs for 10 started inside it as of the last ESI update — more than the plan sized" in html
+    # (ruling I, 2026-12-20: a cancelled order's hulls are one way there)
+    assert "or hulls started for a special order that was cancelled since" in html
 
 
 def test_profit_tab_keeps_the_older_wording_on_the_fallback():
